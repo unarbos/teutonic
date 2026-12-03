@@ -364,7 +364,9 @@
     var next = (specialists || []).find(function (s) { return (s.key === "main2" || s.key === "main3") && s.active !== false; });
     if (!next) return d;
     var view = next.dashboard || {};
-    return Object.assign({}, d, view, { king: view.king || next.startingKing || null,
+    var king = view.king || (next.startingKing && TeutonicDashboardV1.pinnedKingPresentation(
+      next.startingKing, [d].concat(specialists.map(function (s) { return s.dashboard; }))));
+    return Object.assign({}, d, view, { king: king || null,
       history: view.history || [], primaryCompetition: next.key.toUpperCase() });
   }
   function renderHeader(d) {
@@ -535,6 +537,7 @@
   }
   function renderReigns() {
     var body = el("reigns-body"), rows = [], sources = competitionSources();
+    var dashboards = sources.map(function (source) { return source.dashboard; });
     sources.forEach(function (source) {
       var rewardState = mainMixState && mainMixState.rewardTransition || {};
       var rewardShares = TeutonicDashboardV1.competitionRewardShares(rewardState);
@@ -555,7 +558,9 @@
         rows.push(Object.assign({}, d.king, d.king_payout || {}, { competition: source.key },
           rewardShares ? { weight: rewardShares[source.key] || 0 } : {}));
       } else if (source.startingKing) {
-        rows.push(Object.assign({}, source.startingKing, { competition: source.key, pinned: true },
+        var rewardHotkey = (rewardState.kings || {})[source.key];
+        var pinned = TeutonicDashboardV1.pinnedKingPresentation(source.startingKing, dashboards, rewardHotkey);
+        rows.push(Object.assign(pinned, { competition: source.key, pinned: true },
           rewardShares ? { weight: rewardShares[source.key] || 0 } : {}));
       } else {
         rows.push({ competition: source.key, awaitingWinner: true });

@@ -163,6 +163,28 @@
         return record && (record.loss_unit === "bits/byte" || record.policy_version === "horizon-deficit-bpb" || record.policy_version === "horizon-deficit-active-bpb") ? "bits/byte" : "nats/token";
     }
 
+    function pinnedKingPresentation(pinned, dashboards, rewardHotkey) {
+        var matches = dashboards.filter(Boolean).slice().sort(function (a, b) {
+            return Date.parse(b.generated_at) - Date.parse(a.generated_at);
+        }).flatMap(function (dashboard) {
+            return (dashboard.king_chain || []).filter(function (reign) {
+                return reign.hotkey === pinned.hotkey && reign.model_digest === pinned.model_digest
+                    && reign.reign_number === pinned.reign_number;
+            });
+        });
+        var identity = matches.find(function (reign) { return reign.coldkey; });
+        var coronation = matches.find(function (reign) { return reign.crowned_at; });
+        var payout = pinned.hotkey && pinned.hotkey === rewardHotkey
+            ? matches.find(function (reign) { return Number.isFinite(reign.alpha_per_hour); })
+            : null;
+        return Object.assign({}, pinned, {
+            coldkey: pinned.coldkey || (identity ? identity.coldkey : null),
+            crowned_at: pinned.crowned_at || (coronation ? coronation.crowned_at : null),
+            alpha_per_hour: payout ? payout.alpha_per_hour : null,
+            usd_per_hour: payout ? payout.usd_per_hour : null
+        });
+    }
+
     function combinedMainHistory(main, main2, main3) {
         main = main || {};
         main2 = main2 || {};
@@ -729,6 +751,7 @@
     return {
         HIDDEN: HIDDEN,
         competitionRewardShares: competitionRewardShares,
+        pinnedKingPresentation: pinnedKingPresentation,
         validate: validate,
         validateLive: validateLive,
         liveEvaluationSources: liveEvaluationSources,

@@ -36,6 +36,23 @@ const idle = dashboard.presentation(base());
 assert.strictEqual(idle.idle, true);
 assert.strictEqual(idle.historyEmpty, true);
 
+const pinned = { hotkey: "king-hotkey", model_digest: "a".repeat(64), reign_number: 6, coldkey: null };
+const priorReign = {
+    ...pinned, coldkey: "king-coldkey", crowned_at: "2026-11-30T05:43:10Z",
+    alpha_per_hour: 43.2, usd_per_hour: 132.4
+};
+const kingChain = [{ ...base(), king_chain: [
+    { ...priorReign, reign_number: 7, coldkey: "other-coldkey" },
+    priorReign
+] }];
+assert.deepStrictEqual(dashboard.pinnedKingPresentation(pinned, kingChain, pinned.hotkey), priorReign);
+assert.deepStrictEqual(dashboard.pinnedKingPresentation(pinned, kingChain, "new-reward-recipient"), {
+    ...priorReign, alpha_per_hour: null, usd_per_hour: null
+});
+assert.deepStrictEqual(dashboard.pinnedKingPresentation(pinned, [null], pinned.hotkey), {
+    ...pinned, crowned_at: null, alpha_per_hour: null, usd_per_hour: null
+});
+
 const queuedPayload = base();
 queuedPayload.queue = [hiddenRecord()];
 const queued = dashboard.presentation(queuedPayload);
