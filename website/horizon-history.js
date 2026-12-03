@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var data = null, loading = null, selected = null, main2 = [], refineCodeCutover = false;
+  var data = null, loading = null, selected = null, main2 = [], main3 = [], refineCodeCutover = false;
   var root = document.getElementById('horizon-content');
   function escape(s) { return String(s).replace(/[&<>"']/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function number(n) { return n.toLocaleString('en-GB'); }
@@ -8,7 +8,7 @@
   function signed(n) { return (n >= 0 ? '+' : '') + n.toFixed(5); }
   function draw() {
     if (!data) return;
-    var rows = window.HorizonHistoryData.merge(data.kings, main2).filter(function(r) { return Number.isFinite(r.king) && Number.isFinite(r.horizon); }).map(function(r) { return Object.assign({},r,{gap:r.king-r.horizon}); });
+    var rows = window.HorizonHistoryData.merge(data.kings, main2.concat(main3)).filter(function(r) { return Number.isFinite(r.king) && Number.isFinite(r.horizon); }).map(function(r) { return Object.assign({},r,{gap:r.king-r.horizon}); });
     if (!rows.length) { root.textContent = 'No matched historical results available.'; return; }
     if (selected === null) selected = rows.length - 1;
     selected=Math.min(selected,rows.length-1);
@@ -27,7 +27,7 @@
     function x(i) { return rows.length === 1 ? (left+plotEnd)/2 : left+i/(rows.length-1)*(plotEnd-left); }
     function y(v) { return floor-(v-low)/(high-low)*(floor-top); }
     var partial=rows.some(function(r) {return !r.complete;});
-    var html='<svg class="horizon-history" viewBox="0 0 '+width+' '+height+'" role="group" aria-label="MAIN and MAIN2 kings and Horizon loss" aria-describedby="horizon-guidance">';
+    var html='<svg class="horizon-history" viewBox="0 0 '+width+' '+height+'" role="group" aria-label="MAIN, MAIN2 and MAIN3 kings and Horizon loss" aria-describedby="horizon-guidance">';
     for(var v=low;v<=high+step/10;v+=step) {
       var yy=y(v);
       html+='<line class="trend-grid" x1="'+left+'" x2="'+right+'" y1="'+yy+'" y2="'+yy+'"/><text class="trend-tick" x="'+(left-8)+'" y="'+(yy+3)+'" text-anchor="end">'+v.toFixed(3)+'</text>';
@@ -84,8 +84,9 @@
   }
   window.HorizonComparison={
     render:render,
-    updateMain2:function(payload) {
-      main2=window.HorizonHistoryData.main2Kings(payload);
+    updateMain2:function(payload, competition) {
+      if (competition === "main3") main3=window.HorizonHistoryData.main2Kings(payload, competition);
+      else main2=window.HorizonHistoryData.main2Kings(payload);
       draw();
     },
     markRefineCodeCutover:function() {

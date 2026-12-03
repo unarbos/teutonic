@@ -8,7 +8,7 @@
     // Packed-document verdicts store their completed population in n_sequences.
     return row.n_sequences_evaluated == null ? row.n_sequences : row.n_sequences_evaluated;
   }
-  function main2Kings(payload) {
+  function main2Kings(payload, competition) {
     var seen = new Set(), reigns = payload.king_chain || [];
     return (payload.history || []).filter(function (row) {
       // Accepted uploads awaiting promotion are not kings. Never substitute the
@@ -23,14 +23,14 @@
     }).map(function (row) {
       var reign = reigns.find(function (r) { return r.model_digest === row.challenger_digest; });
       return {
-        competition: 'main2', challenge_id: row.challenge_id,
+        competition: competition || 'main2', challenge_id: row.challenge_id,
         model: row.challenger_repo || row.challenger_digest, model_digest: row.challenger_digest,
         timestamp: reign && reign.crowned_at || row.timestamp,
         documents: evaluated(row), expected_documents: row.n_sequences,
         coverage: 1, complete: true, king: row.avg_challenger_loss,
         horizon: row.avg_reference_loss, gap: row.avg_challenger_loss - row.avg_reference_loss,
         dataset_version: row.dataset_version,
-        source: 'Published MAIN2 coronation evaluation; all selected documents'
+        source: 'Published ' + (competition || 'main2').toUpperCase() + ' coronation evaluation; all selected documents'
       };
     }).sort(function (a, b) {
       return Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.challenge_id.localeCompare(b.challenge_id);

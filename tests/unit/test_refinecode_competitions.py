@@ -12,7 +12,7 @@ from teutonic.access.contracts import ready_signal_payload, ReadySignal
 from teutonic.competitions import ACTIVE_COMPETITIONS, normalize_competition
 from teutonic.evaluation.mixes import validate_definitions
 from teutonic.evaluation.packed_text import (
-    COLLECTION_FORMAT, DTYPE, DatasetReader, PackedDataset, build_catalog, canonical, digest, validate_pin,
+    COLLECTION_FORMAT, DTYPE, STACK_EDU_DTYPE, DatasetReader, PackedDataset, build_catalog, canonical, digest, validate_pin,
 )
 from teutonic.evaluator.text_sampling import sample_documents
 from teutonic.weights.policy import (
@@ -23,7 +23,7 @@ from teutonic.weights.policy import (
 
 def test_weights_and_baselines():
     validate_definitions()
-    assert ACTIVE_COMPETITIONS == ("main2", "mix07", "mix08", "mix09")
+    assert ACTIVE_COMPETITIONS == ("main3", "mix07", "mix08", "mix09")
     specs, registry = chain_config.COMPETITION_DEFAULTS, chain_config.CATEGORY_REGISTRY
     total = sum(registry[c]["tokens"] for c in specs["main2"]["categories"])
     assert set(specs["main2"]["categories"]) == set(specs["main"]["categories"]) | {"the-stack-v2"}
@@ -34,7 +34,7 @@ def test_weights_and_baselines():
     for key in ("mix08", "mix09"):
         assert specs[key]["starting_king_model"] == "teutonic-II-110B-A7B-5Eez-v9"
     for key in ACTIVE_COMPETITIONS:
-        assert specs[key]["incentive"] == (.4 if key == "main2" else .2)
+        assert specs[key]["incentive"] == (.4 if key == "main3" else .2)
         assert specs[key]["delta_threshold"] == .0005
         assert specs[key]["long_document_tokens"] == 60_000_000
     assert all(specs[k]["incentive"] == 0 for k in ("main", "mix01", "mix06"))
@@ -48,13 +48,13 @@ def test_ready_signal_round_trip():
     assert ReadySignal.parse(payload, signalling_hotkey="miner", block_number=1, extrinsic_index=0, event_index=0).competition == "main2"
 
 
-def test_miner_defaults_to_main2_and_rejects_retired_admission():
+def test_miner_defaults_to_main3_and_rejects_retired_admission():
     from miner.cli import build_parser
     parser = build_parser()
-    assert parser.parse_args(["ready"]).competition == "main2"
+    assert parser.parse_args(["ready"]).competition == "main3"
     for key in ACTIVE_COMPETITIONS:
         assert parser.parse_args(["ready", "--competition", key.upper()]).competition == key
-    for key in ("main", "mix01", "mix06"):
+    for key in ("main", "main2", "mix01", "mix06"):
         with pytest.raises(SystemExit):
             parser.parse_args(["ready", "--competition", key])
 
@@ -75,7 +75,7 @@ def test_new_reward_roster_and_historical_replay():
     state = begin_refinecode_policy(old, kings)
     assert old == saved
     assert dict(zip(*replacement_rewards(state))) == pytest.approx({"old": .4, "seven": .2, "v9": .4})
-    for key in ACTIVE_COMPETITIONS:
+    for key in kings:
         state = replacement_after_win(state, key, key)
         rewards = dict(zip(*replacement_rewards(state)))
         assert rewards[key] == pytest.approx(.4 if key == "main2" else .2)
@@ -142,12 +142,15 @@ class TwoBuckets:
                 "ContentRange": f"bytes {lo}-{hi}/{len(raw)}"}
 
 
-def collection_fixture():
+def collection_fixture(include_stack=False):
     client, sources = TwoBuckets(), {}
-    for name, bucket, prefix, fmt in [
+    sources_to_build = [
         ("original", "dataset", "teutonic-text/", "teutonic-packed-text-v2"),
         ("refinecode", "code", "refinecode-text-v2/", "refinecode-packed-text-v2"),
-    ]:
+    ]
+    if include_stack:
+        sources_to_build.append(("stack-edu", "code", "stack-edu/", "refinecode-packed-text-v2"))
+    for name, bucket, prefix, fmt in sources_to_build:
         rows, blob = [], b""
         for i in range(80):
             text = f"{name}:{i} żółw".encode()
@@ -156,11 +159,15 @@ def collection_fixture():
             blob += text
         rows.sort(key=lambda r: (r[4], r[0]))
         data = io.BytesIO()
-        np.save(data, np.array(rows, dtype=DTYPE), allow_pickle=False)
+        dtype = DTYPE
+        if name == "stack-edu":
+            dtype = STACK_EDU_DTYPE
+            rows = [(*r, len(blob[r[2]:r[2]+r[3]].decode())) for r in rows]
+        np.save(data, np.array(rows, dtype=dtype), allow_pickle=False)
         objects = []
         for path, raw, role in [("same/documents.npy", data.getvalue(), "index"), ("same/text.utf8", blob, "text")]:
             pin = client.add(bucket, prefix+path, raw)
-            objects.append({"path": path, "role": role, "dataset": name, "category": name,
+            objects.append({"path": path, "role": role, "dataset": name, "category": "Python" if name == "stack-edu" else name,
                             "shard_id": 0, "document_count": 80, "min_tokens": 2000, "max_tokens": 5000,
                             "size_bytes": len(raw), "sha256": pin["sha256"],
                             "etag": '"'+hashlib.md5(raw).hexdigest()+'"'})
@@ -196,3 +203,60 @@ def test_collection_routes_colliding_shards_and_samples_deterministically(tmp_pa
 def test_unapproved_roots_rejected(bucket, key):
     with pytest.raises(ValueError):
         validate_pin({"bucket": bucket, "key": key, "sha256": "a"*64})
+
+
+def test_stack_edu_three_source_budget_and_replay(tmp_path):
+    from teutonic.evaluation.packed_catalog import partition_rows
+
+    client, dataset = collection_fixture(include_stack=True)
+    source = dataset.sources["stack-edu"]
+    obj = next(o for o in source.objects.values() if o["role"] == "index")
+    assert partition_rows(source.reader, obj) == build_catalog(source)["partitions"]
+    spec = {"main3": {"categories": {"stack-edu": 1.0}, "long_document_tokens": 40_000}}
+    prepare(dataset, spec, {"stack-edu": {"dataset": "stack-edu"}}, tmp_path)
+    _, catalog, (mix,) = validate_bundle(tmp_path)
+    assert run(tmp_path, client, publish=False)["state"] == "validated-read-only"
+    from scripts.prepare_packed_evaluation import previous_source_catalogs
+    reused = previous_source_catalogs(tmp_path, dataset.manifest["sources"])
+    assert reused["stack-edu"] == build_catalog(source)
+
+    def measure(doc):
+        assert doc.category == "Python" and dataset.text(doc).startswith("stack-edu:")
+        if doc.row % 3 == 0:
+            return None
+        # Both directions cross the estimated bucket boundary.
+        return 4200 if doc.original_mimo_token_count <= 4096 else 2000
+
+    docs, meta = sample_documents(dataset, catalog, mix, 17, measure_tokens=measure)
+    assert (docs, meta) == sample_documents(dataset, catalog, mix, 17, index_workers=1,
+                                            candidate_batch_size=1, measure_tokens=measure)
+    short, long = meta["categories"]
+    assert (short["sampled_tokens"], long["sampled_tokens"]) == (16800, 24000)
+    assert (short["estimated_tokens"], long["estimated_tokens"]) == (8000, 60000)
+    assert short["context_rejections"] + long["context_rejections"] > 0
+    assert meta["input_tokens"] == 40800 and len(docs) == 16
+
+
+def test_main3_weights_and_cutover_preserve_recipients():
+    from scripts.activate_main3 import plan_cutover
+    from teutonic.weights.policy import begin_refinecode_replacement
+
+    defs = chain_config.COMPETITION_DEFAULTS
+    weights = defs["main3"]["categories"]
+    assert set(weights) == set(defs["main2"]["categories"]) | {"stack-edu", "3", "4plus"}
+    total = sum(chain_config.CATEGORY_REGISTRY[c]["tokens"] for c in weights)
+    assert weights == {c: chain_config.CATEGORY_REGISTRY[c]["tokens"]/total for c in weights}
+    state = begin_refinecode_replacement(old_policy(), {"main2": "old", "mix07": "seven"}, [
+        {"id": key, "hotkey": hotkey, "reign_id": key, "crowned_block": block}
+        for key, hotkey, block in (("mix01", "one", 1), ("mix06", "six", 2))])
+    state = replacement_after_win(state, "mix08", "eight")
+    rows = [{"competition_key": k, "competition_id": k, "main_competition_id": "main",
+             "active": True, "baseline": k, "king_hotkey": state["kings"].get(k)}
+            for k in ("main2", "mix07", "mix08", "mix09")]
+    rows.append({"competition_key": "main", "competition_id": "main", "active": False,
+                 "reward_transition": state})
+    _, previous, new = plan_cutover(rows)
+    assert previous["baseline"] == "main2" and replacement_rewards(new) == replacement_rewards(state)
+    assert dict(zip(*replacement_rewards(replacement_after_win(new, "main3", "next"))))["next"] == .4
+    with pytest.raises(ValueError, match="retired"):
+        replacement_after_win(new, "main2", "later")

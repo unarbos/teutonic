@@ -75,10 +75,10 @@ def prepare(rows, publication, seed, uid_by_hotkey):
             "normalized_weights": list(weights), "payload_sha256": weight_payload_digest(uids, weights)}
 
 
-def configurations(directory):
+def configurations(directory, expected=NEW):
     artifacts, _, mixes = validate_bundle(directory)
-    if {m["competition"] for m in mixes} != NEW:
-        raise ValueError("cutover bundle must contain MAIN2, MIX08 and MIX09 only; MIX07 stays unchanged")
+    if {m["competition"] for m in mixes} != expected:
+        raise ValueError("unexpected competitions in cutover bundle")
     result = {}
     for mix in mixes:
         key = mix["competition"]

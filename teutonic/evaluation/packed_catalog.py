@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from teutonic.evaluation.packed_text import BUCKETS, CATALOG_FORMAT, DTYPE, canonical, digest
+from teutonic.evaluation.packed_text import BUCKETS, CATALOG_FORMAT, canonical, digest, index_dtype
 
 
 def partition_rows(reader, obj, *, page_bytes=4096):
@@ -34,13 +34,13 @@ def partition_rows(reader, obj, *, page_bytes=4096):
     else:
         raise ValueError('unsupported NPY version')
     offset = header.tell()
-    if (dtype != DTYPE or fortran or len(shape) != 1 or shape[0] != obj['document_count']
-            or offset + shape[0]*DTYPE.itemsize != obj['size_bytes'] or not shape[0]):
+    if (dtype != index_dtype(obj) or fortran or len(shape) != 1 or shape[0] != obj['document_count']
+            or offset + shape[0]*dtype.itemsize != obj['size_bytes'] or not shape[0]):
         raise ValueError('index layout differs from pinned manifest')
     count = shape[0]
-    field = DTYPE.fields['original_mimo_token_count'][1]
+    field = dtype.fields['original_mimo_token_count'][1]
     def length(number):
-        start = offset + number*DTYPE.itemsize + field
+        start = offset + number*dtype.itemsize + field
         first, last = start//page_bytes, (start+7)//page_bytes
         data = b''.join(page(i) for i in range(first,last+1))
         return int.from_bytes(data[start%page_bytes:start%page_bytes+8], 'little', signed=True)

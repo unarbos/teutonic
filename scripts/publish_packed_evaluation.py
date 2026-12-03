@@ -19,10 +19,12 @@ from teutonic.evaluation.packed_text import (
     PREFIX,
     DatasetReader,
     PackedDataset,
+    private_catalog_pins,
     read_client,
+    sampling_category,
+    validate_collection,
     validate_mix,
     validate_pin,
-    validate_collection,
 )
 
 
@@ -72,6 +74,7 @@ def validate_bundle(directory):
     catalog_pin, catalog = catalogs[0]
     if len(collections) > 1 or (collections and catalog["dataset"] != collections[0][0]):
         raise ValueError("collection and catalog pins differ")
+    private_catalog_pins(collections[0][1] if collections else {}, catalog)
     for mix in mixes:
         if mix["sampling"] != catalog_pin or mix["dataset"] != catalog["dataset"]:
             raise ValueError("bundle dependency pins differ")
@@ -86,7 +89,7 @@ def run(directory, client, *, publish=True):
             validate_pin(pin)
             raw = local.get((pin['bucket'], pin['key'], pin['sha256']))
             return json.loads(raw) if raw is not None else super().json(pin)
-    dataset = PackedDataset(Reader(client), catalog["dataset"])
+    dataset = PackedDataset(Reader(client), catalog["dataset"], public_only=True)
     available, seen = set(), set()
     for row in catalog["partitions"]:
         obj = dataset.objects.get(row["path"], {})
@@ -99,9 +102,11 @@ def run(directory, client, *, publish=True):
                 or not 0 <= row["lo"] < row["hi"] <= obj["document_count"]):
             raise ValueError("catalog partition differs from pinned inventory")
         seen.add(key)
-        available.add(identity)
+        available.add((row["dataset"], sampling_category(row["dataset"], row["category"]), row["bucket"]))
     for mix in mixes:
         for category in mix["categories"]:
+            if category["dataset"] in catalog.get("private_catalogs", {}):
+                continue  # Validated against the pinned private catalog during preparation.
             if any((category["dataset"], category["category"], b[0]) not in available for b in BUCKETS):
                 raise ValueError("missing category length bucket")
     # All local content/dependencies are checked before the first conditional PUT.

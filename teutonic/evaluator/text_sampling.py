@@ -11,11 +11,18 @@ from dataclasses import asdict
 import numpy as np
 
 from teutonic.evaluation.categories import apportion, category_seed
-from teutonic.evaluation.packed_text import BUCKETS, CATALOG_FORMAT, digest, validate_mix
+from teutonic.evaluation.packed_text import (
+    BUCKETS,
+    ESTIMATED_DATASETS,
+    CATALOG_FORMAT,
+    digest,
+    sampling_category,
+    validate_mix,
+)
 
 
 def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_documents=256,
-                            candidate_batch_size=64, index_workers=64):
+                            candidate_batch_size=64, index_workers=64, measure_tokens=None):
     """Yield accepted documents in category/bucket/draw order, without a final shuffle."""
     if min(candidate_batch_size, batch_documents) < 1 or not 1 <= index_workers <= 64:
         raise ValueError("invalid sampling read bounds")
@@ -37,12 +44,16 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
         if any(type(row[x]) is not int for x in ("lo", "hi")) or not 0 <= row["lo"] < row["hi"] <= obj["document_count"]:
             raise ValueError("catalog row range out of bounds")
         seen.add(key)
-        intervals.setdefault(identity, []).append(row)
+        dataset_name, physical_category, bucket = identity
+        intervals.setdefault((dataset_name, sampling_category(dataset_name, physical_category), bucket), []).append(row)
     categories = sorted(mix["categories"], key=lambda c: (c["dataset"], c["category"]))
     quotas = apportion(mix["token_budget"], len(categories), [c["weight"] for c in categories])
     def sample_category(item):
         category, quota = item
         document_ids = set()
+        measured = category["dataset"] in ESTIMATED_DATASETS
+        if measured and measure_tokens is None:
+            raise ValueError("Estimated-length sampling requires actual MiMo tokenization")
         rng = np.random.default_rng(category_seed(seed, f"documents|{category['dataset']}|{category['category']}"))
         targets = apportion(quota, len(BUCKETS), [b[3] for b in BUCKETS])
         for (name, minimum, maximum, _weight), target in zip(BUCKETS, targets, strict=True):
@@ -54,6 +65,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
             if not population:
                 raise ValueError(f"empty required bucket: {category}/{name}")
             used, tokens, count = set(), 0, 0
+            estimated = rejected = 0
             while count == 0 or tokens < target:
                 if len(used) == population:
                     raise ValueError("not enough documents to meet token quota")
@@ -81,7 +93,13 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
                         raise ValueError("catalog does not match index length bucket")
                     if not doc.byte_length:
                         raise ValueError("sampled empty text cannot be scored in bits/byte")
-                    if count and abs(length - (target - tokens)) >= target - tokens:
+                    estimate = length
+                    if measured:
+                        length = measure_tokens(doc)
+                        if length is None:
+                            rejected += 1
+                            continue
+                    if not measured and count and abs(length - (target - tokens)) >= target - tokens:
                         finished = True
                     else:
                         if doc.doc_id in document_ids:
@@ -89,6 +107,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
                         document_ids.add(doc.doc_id)
                         count += 1
                         tokens += length
+                        estimated += estimate
                         finished = tokens >= target
                         yield doc
                     if finished:
@@ -96,8 +115,11 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
                         break
                 if finished:
                     break
-            summaries.append({**category, "bucket": name, "population": population,
-                              "target_tokens": target, "sampled_tokens": tokens, "documents": count})
+            summary = {**category, "bucket": name, "population": population,
+                       "target_tokens": target, "sampled_tokens": tokens, "documents": count}
+            if measured:
+                summary.update(estimated_tokens=estimated, context_rejections=rejected)
+            summaries.append(summary)
 
     # One category at a time keeps streaming order independent of request timing.
     # Its candidate reads still share the full bounded index executor.
@@ -119,16 +141,16 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
 def sampling_metadata(documents, summaries):
     return {"digest": digest([asdict(d) for d in documents]), "categories": summaries,
             "n_documents": len(documents),
-            "input_tokens": sum(d.original_mimo_token_count for d in documents),
+            "input_tokens": sum(row["sampled_tokens"] for row in summaries),
             "sampling_order": "category-bucket-draw"}
 
 
-def sample_documents(dataset, catalog, mix, seed, *, candidate_batch_size=64, index_workers=64):
+def sample_documents(dataset, catalog, mix, seed, *, candidate_batch_size=64, index_workers=64, measure_tokens=None):
     """Collect the same streaming selection for callers needing a complete list."""
     summaries = []
     documents = [doc for group in sample_document_batches(
         dataset, catalog, mix, seed, summaries=summaries,
-        candidate_batch_size=candidate_batch_size, index_workers=index_workers) for doc in group]
+        candidate_batch_size=candidate_batch_size, index_workers=index_workers, measure_tokens=measure_tokens) for doc in group]
     return documents, sampling_metadata(documents, summaries)
 
 

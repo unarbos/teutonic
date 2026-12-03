@@ -9,7 +9,7 @@ globalThis.fetch = async (url, options) => {
     return new Response('{"status":"running"}', {headers: {"Content-Type": "application/json"}});
 };
 try {
-    for (const scope of ["king-benchmark-daily", "competitions/main2", ...Array.from({length: 9}, (_, i) => "competitions/mix0" + (i + 1))]) {
+    for (const scope of ["king-benchmark-daily", "competitions/main2", "competitions/main3", ...Array.from({length: 9}, (_, i) => "competitions/mix0" + (i + 1))]) {
         for (const feed of ["all-kings/results.json", "all-kings/latest.json", "kings/reign-000001/results.json"]) {
             const path = "/benchmarks/" + scope + "/" + feed;
             for (const method of ["GET", "HEAD"]) {

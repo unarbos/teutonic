@@ -11,10 +11,12 @@ from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
+from itertools import groupby, islice
 from pathlib import Path
 
 from teutonic.evaluation.masking import DOCUMENT_EOS_TOKEN_ID
-from teutonic.evaluation.packed_text import DatasetReader, PackedDataset, digest, read_client
+from teutonic.evaluation.packed_text import DatasetReader, PackedDataset, ESTIMATED_DATASETS, digest, read_client, resolve_catalog
+from teutonic.evaluation.sample_receipts import sample_receipt
 from teutonic.evaluation.reference_policy import reference_verdict
 from teutonic.evaluator.document_progress import DocumentProgress
 from teutonic.evaluator.gpu_profile import parallel_strategy
@@ -57,6 +59,18 @@ def reference_batches(dataset, documents, tokenizer):
                 total += len(tokens)
             if chunk_docs:
                 yield chunk_docs, chunk_tokens
+
+
+def paired_batches(dataset, documents, tokenizer, cached, max_tokens):
+    """Use the pretokenized document IDs directly, preserving selected document order."""
+    for measured, group in groupby(documents, key=lambda doc: doc.doc_id in cached):
+        if measured:
+            while batch := list(islice(group, 128)):
+                yield batch, [cached[doc.doc_id] for doc in batch]
+        else:
+            with closing(prepared_batches(dataset, group, tokenizer, batch_documents=128,
+                                          max_tokens=max_tokens)) as batches:
+                yield from batches
 
 
 class ReferenceCache:
@@ -140,14 +154,49 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     reader = DatasetReader(read_client(max_pool_connections=96))
     mix = req.packed_dataset
     dataset = PackedDataset(reader, mix["dataset"], text_cache=cache_dir)
-    catalog = reader.json(mix["sampling"])
+    catalog = resolve_catalog(dataset, reader.json(mix["sampling"]))
     documents, summaries, keys = [], [], []
     sampling_timing = {"seconds": 0.0}
-    batches = sample_document_batches(dataset, catalog, mix, base.dataset_seed(req), summaries=summaries)
     on_phase({"phase": "sampling_documents"})
     check()
     horizon = base._horizon_downloader.wait_ready(on_phase)
     tokenizer_hash = file_hash(horizon / "tokenizer.json")
+    measured_sequences = {}
+    sampling_tokenizer = None
+    horizon_tokenizer = None
+
+    preparation_wait = 0.0
+
+    def ensure_models():
+        nonlocal prepare_models, king_snapshot, challenger_snapshot, preparation_wait
+        if prepare_models is not None:
+            started = time.monotonic()
+            king_snapshot, challenger_snapshot = prepare_models()
+            validate_tokenizers(king_snapshot, challenger_snapshot)
+            preparation_wait += time.monotonic() - started
+            prepare_models = None
+
+    def measure_tokens(doc):
+        nonlocal sampling_tokenizer, horizon_tokenizer
+        if sampling_tokenizer is None:
+            # Earlier categories can already be scored while verified snapshots download.
+            ensure_models()
+            sampling_tokenizer = TextTokenizer(king_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
+                                               backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"))
+            horizon_tokenizer = TextTokenizer(horizon, backend=os.environ.get("TEUTONIC_REFERENCE_TOKENIZER_BACKEND", "gigatoken"))
+        if doc.byte_length > 64 * 1024 * 1024:
+            return None
+        text = dataset.text(doc)
+        tokens = sampling_tokenizer.encode([text])[0]
+        if not 2 <= len(tokens) < req.max_document_tokens:
+            return None
+        if not 2 <= len(horizon_tokenizer.encode([text])[0]) <= min(524287, MAX_REQUEST_TOKENS):
+            return None
+        measured_sequences[doc.doc_id] = tokens
+        return len(tokens)
+
+    batches = sample_document_batches(dataset, catalog, mix, base.dataset_seed(req), summaries=summaries,
+                                      measure_tokens=measure_tokens)
     runtime = runtime_identity()
     reference_runtime = reference_runtime_identity()
     if len(base._gpu_ids) != 8 or len(set(base._gpu_ids)) != 8:
@@ -186,12 +235,14 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
                 key_tokens = Counter()
                 pending = {}
                 for doc, key in zip(batch, batch_keys, strict=True):
-                    key_tokens[key] += doc.original_mimo_token_count
+                    input_tokens = (len(measured_sequences[doc.doc_id]) if doc.dataset in ESTIMATED_DATASETS
+                                    else doc.original_mimo_token_count)
+                    key_tokens[key] += input_tokens
                     if cache.get(key) is None:
                         pending.setdefault(key, doc)
                     else:
                         reference_done += 1
-                        reference_tokens += doc.original_mimo_token_count
+                        reference_tokens += input_tokens
                 if pending:
                     missing.update(pending)
                     if worker is None:
@@ -243,13 +294,11 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     # Horizon has released every GPU. Only now may the verified MiMo snapshots
     # and their config/tokenizer/duplicate-policy checks open the paired phase.
     check()
-    preparation_started = time.monotonic()
     if prepare_models is not None:
         on_phase({"phase": "waiting_for_models"})
-        king_snapshot, challenger_snapshot = prepare_models()
-        validate_tokenizers(king_snapshot, challenger_snapshot)
-    metadata["model_preparation_wait_seconds"] = time.monotonic() - preparation_started
-    tokenizer = TextTokenizer(king_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
+        ensure_models()
+    metadata["model_preparation_wait_seconds"] = preparation_wait
+    tokenizer = sampling_tokenizer or TextTokenizer(king_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
                               backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"))
     king, challenger, counts = [], [], []
     maximum_length = 0
@@ -259,8 +308,8 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     started = time.monotonic()
     with MiMoPool(king_snapshot, challenger_snapshot, base._gpu_ids,
                   cache_dir, runtime, on_phase) as pool:
-        with closing(prepared_batches(dataset, documents, tokenizer, batch_documents=128,
-                                      max_tokens=req.max_document_tokens - 1)) as batches:
+        with closing(paired_batches(dataset, documents, tokenizer, measured_sequences,
+                                    req.max_document_tokens - 1)) as batches:
             for group, sequences in batches:
                 maximum_length = max(maximum_length, max(map(len, sequences)))
                 k, c = pool.score(group, sequences)
@@ -319,4 +368,5 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
             loss / (math.log(2) * doc.byte_length)
             for loss, doc in zip(losses, documents, strict=True)
         ]
+    verdict["sample_receipt"] = sample_receipt(dataset, documents)
     return verdict, metadata, workers

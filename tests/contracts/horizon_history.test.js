@@ -71,6 +71,7 @@ const merged = historyData.merge(data.kings, liveKings);
 assert.equal(merged.length, 16);
 assert.deepEqual(historyData.merge(merged, liveKings), merged); // Refresh cannot duplicate kings.
 assert.equal(historyData.merge([{...liveKings[0], competition: 'main'}], liveKings).length, 3);
-assert.ok(app.includes('if (state.key === "main2") window.HorizonComparison.updateMain2(d);'));
+assert.equal(historyData.main2Kings(payload, 'main3')[0].competition, 'main3');
+assert.ok(app.includes('window.HorizonComparison.updateMain2(d, state.key)'));
 assert.ok(!chart.includes("'>#'+(i+1)"));
 console.log('New MAIN2 crowned winners append automatically; rejected/incomplete/missing-reference rows are excluded; no numbered axis labels.');

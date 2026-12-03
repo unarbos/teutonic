@@ -37,9 +37,9 @@
     }
 
     function competitionRewardShares(state) {
-        if (!state || ["refinecode-competitions-v5", "refinecode-replacement-v6"].indexOf(state.version) < 0) return null;
+        if (!state || ["refinecode-competitions-v5", "refinecode-replacement-v6", "stack-edu-main3-v7"].indexOf(state.version) < 0) return null;
         var shares = {};
-        Object.keys(state.kings || {}).forEach(function(key) { shares[key] = key === "main2" ? 0.4 : 0.2; });
+        Object.keys(state.kings || {}).forEach(function(key) { shares[key] = (key === "main2" || key === "main3") ? 0.4 : 0.2; });
         (state.legacy || []).forEach(function(entry) { shares[entry.id] = 0.2; });
         return shares;
     }
@@ -71,7 +71,7 @@
         }
         var keys = new Set(), active = 0;
         payload.competitions.forEach(function(item) {
-            if (!item || !/^(main|main2|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
+            if (!item || !/^(main|main2|main3|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
                 || typeof item.name !== "string" || !Array.isArray(item.queue)
                 || !Object.prototype.hasOwnProperty.call(item, "current_eval")
                 || !item.service_status || typeof item.service_status !== "object") {
@@ -163,12 +163,13 @@
         return record && (record.loss_unit === "bits/byte" || record.policy_version === "horizon-deficit-bpb" || record.policy_version === "horizon-deficit-active-bpb") ? "bits/byte" : "nats/token";
     }
 
-    function combinedMainHistory(main, main2) {
+    function combinedMainHistory(main, main2, main3) {
         main = main || {};
         main2 = main2 || {};
+        main3 = main3 || {};
         return {
-            history: (main.history || []).concat(main2.history || []),
-            dataset_versions: (main.dataset_versions || []).concat(main2.dataset_versions || [])
+            history: (main.history || []).concat(main2.history || [], main3.history || []),
+            dataset_versions: (main.dataset_versions || []).concat(main2.dataset_versions || [], main3.dataset_versions || [])
         };
     }
 
@@ -559,7 +560,7 @@
     }
 
     function benchmarkDetailsKey(competition, kingId, key) {
-        if (!/^(main|main2|mix0[1-9])$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
+        if (!/^(main|main2|main3|mix0[1-9])$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
         var prefix = competition === "main" ? "king-benchmark-daily" : "competitions/" + competition;
         var expected = prefix + "/kings/" + kingId + "/results.json";
         return !key || key === expected ? expected : null;
@@ -585,7 +586,7 @@
         var merged = new Map(), generatedAt = null;
         sources.forEach(function(source) {
             var competition = source.competition, payload = source.results || {}, latest = source.latest || {};
-            if (!/^(main|main2|mix0[1-9])$/.test(competition || "")) throw new Error("unsupported benchmark competition");
+            if (!/^(main|main2|main3|mix0[1-9])$/.test(competition || "")) throw new Error("unsupported benchmark competition");
             if (source.results && (["teutonic-king-benchmark-all-results.v1", "teutonic-king-benchmark-all-results.v2"].indexOf(payload.schema_version) === -1 || !Array.isArray(payload.kings))) throw new Error("unsupported benchmark results schema");
             var candidates = (payload.kings || []).filter(function(item) { return item && typeof item === "object"; });
             var latestResult = latest.latest_result;
@@ -648,7 +649,7 @@
             var result = item.result || {};
             var model = result.model || {};
             var competition = item.competition || model.competition_key || model.competition || "main";
-            if (!/^(main|main2|mix0[1-9])$/.test(competition)) competition = "main";
+            if (!/^(main|main2|main3|mix0[1-9])$/.test(competition)) competition = "main";
             var byName = {};
             (Array.isArray(result.benchmarks) ? result.benchmarks : []).forEach(function(row) {
                 if (row && typeof row.name === "string") byName[benchmarkKey(row.name)] = row;

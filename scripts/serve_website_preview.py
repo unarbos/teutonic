@@ -101,14 +101,14 @@ def public_data_url(path: str) -> str | None:
     if path == "/benchmarks/results.json":
         return PUBLIC_BENCHMARK_URL
     if re.fullmatch(
-        r"/benchmarks/(?:king-benchmark-daily|competitions/(?:main2|mix0[1-9]))/"
+        r"/benchmarks/(?:king-benchmark-daily|competitions/(?:main2|main3|mix0[1-9]))/"
         r"(?:all-kings/(?:results|latest)|kings/[A-Za-z0-9_-]+/results)\.json", path
     ):
         return PUBLIC_BENCHMARK_ORIGIN + path.removeprefix("/benchmarks")
     if path in {"/dashboard.json", "/competitions.json", "/datasets/manifest.json"}:
         return PUBLIC_DASHBOARD_ORIGIN + path
     if re.fullmatch(
-        r"/competitions/(main|main2|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/"
+        r"/competitions/(main|main2|main3|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/"
         r"(dashboard\.json|datasets/manifest\.json)", path
     ):
         return PUBLIC_DASHBOARD_ORIGIN + path
@@ -215,7 +215,7 @@ def preview_payloads(established: int, *, rollout: bool = False) -> dict:
                 "name": category, "dataset": inventory["dataset"], "proportion": weight, "enabled": True,
                 "total_tokens": inventory["tokens"], "sequence_length": 2048,
                 "total_shards": preview_inventory().get(category, {}).get("total_shards"),
-                "manifest_url": config["category_datasets"][inventory["dataset"]]["manifest_url"],
+                "manifest_url": config["category_datasets"].get(inventory["dataset"], {}).get("manifest_url"),
                 "source": inventory["dataset"],
             })
             if rollout:
@@ -259,7 +259,18 @@ def main() -> None:
                         help="synthetic four-competition, 60M, packed-text rollout preview")
     parser.add_argument("--mix-kings", type=int, choices=range(7), default=2,
                         help="number of MIX kings in the synthetic transition; requires --demo (0–6)")
+    parser.add_argument("--receipt-preview", type=Path, help="preview a completed MAIN3 row with this local receipt directory")
     args = parser.parse_args()
+    receipt = receipt_bytes = None
+    if args.receipt_preview:
+        args.rollout_demo = True
+        metadata = json.loads((args.receipt_preview / "metadata.json").read_bytes())
+        receipt_bytes = (args.receipt_preview / "samples.jsonl.gz").read_bytes()
+        if hashlib.sha256(receipt_bytes).hexdigest() != metadata["sha256"]:
+            parser.error("preview receipt SHA-256 mismatch")
+        eid = "00000000-0000-4000-8000-000000000003"
+        receipt = {**metadata, "evaluation_id": eid, "url":
+                   f"/competitions/main3/evaluations/{eid}/samples/{metadata['sha256']}.jsonl.gz"}
     args.demo = args.demo or args.rollout_demo
     public_feeds = PublicFeedCache()
 
@@ -274,6 +285,16 @@ def main() -> None:
             path = url.path
             upstream = public_data_url(path)
             payloads = preview_payloads(args.mix_kings, rollout=args.rollout_demo) if args.demo else {}
+            if receipt:
+                if path == receipt["url"]:
+                    self.respond(receipt_bytes, "application/gzip")
+                    return
+                for item in payloads["/competitions.json"]["competitions"]:
+                    item["active"] = item["competition"] in {"main3", "mix07", "mix08", "mix09"}
+                example = dict(payloads["/dashboard.json"]["history"][-1], challenge_id="0000000000000003",
+                               timestamp=datetime.now(timezone.utc).isoformat(), sample_receipt=receipt,
+                               n_sequences=receipt["documents"], n_sequences_evaluated=receipt["documents"])
+                payloads["/competitions/main3/dashboard.json"]["history"] = [example]
             if args.demo and path in payloads:
                 self.respond(json.dumps(payloads[path]).encode(), "application/json")
             elif not args.demo and upstream:

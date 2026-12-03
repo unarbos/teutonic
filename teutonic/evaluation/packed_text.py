@@ -27,8 +27,17 @@ MIX_FORMAT = "teutonic-packed-text-mix"
 CATALOG_FORMAT = "teutonic-packed-text-sampling"
 BUCKET = "dataset"
 PREFIX = "teutonic-text/"
-DATASET_ROOTS = {BUCKET: PREFIX, "code": "refinecode-text-v2/"}
+DATASET_ROOTS = {BUCKET: (PREFIX,), "code": ("refinecode-text-v2/", "stack-edu/")}
 DATASET_FORMATS = {BUCKET: FORMAT, "code": "refinecode-packed-text-v2"}
+PRIVATE_CATALOGS = {
+    "nemotron-cc-math-v1": {
+        "bucket": "dataset-priv", "key": "nemotron-cc-math-v1/sampling.json",
+        "sha256": "12ec1cc24865e52d2b296de358f62e4ead0e1fca905983488b855fc2e4472a13",
+    },
+}
+DATASET_ROOTS["dataset-priv"] = tuple(name + "/" for name in PRIVATE_CATALOGS)
+DATASET_FORMATS["dataset-priv"] = FORMAT
+ESTIMATED_DATASETS = {"stack-edu", *PRIVATE_CATALOGS}
 COLLECTION_FORMAT = "teutonic-packed-text-collection-v1"
 BUCKETS = (("2-4096", 2, 4096, 0.4), ("4097-16384", 4097, 16384, 0.6))
 DTYPE = np.dtype([
@@ -36,6 +45,18 @@ DTYPE = np.dtype([
     ("byte_length", "<u8"), ("original_mimo_token_count", "<i8"),
     ("text_sha256", "V32"),
 ])
+STACK_EDU_DTYPE = np.dtype(DTYPE.descr + [("char_count", "<u8")])
+
+
+def index_dtype(obj):
+    return STACK_EDU_DTYPE if obj.get("dataset") == "stack-edu" else DTYPE
+
+
+def sampling_category(dataset, category):
+    """All Stack-Edu languages share one duel quota; retain physical categories on documents."""
+    return "stack-edu" if dataset == "stack-edu" else category
+
+
 SHA = re.compile(r"^[0-9a-f]{64}$")
 INDEX_PAGE_BYTES = 65536
 
@@ -111,7 +132,7 @@ def validate_pin(pin):
         raise ValueError("dataset pin needs bucket, key and SHA-256")
     prefix = DATASET_ROOTS.get(pin["bucket"])
     if prefix is None or not isinstance(pin["key"], str) or not pin["key"].startswith(prefix):
-        raise ValueError("evaluation data must be under dataset/teutonic-text/ or code/refinecode-text-v2/")
+        raise ValueError("evaluation data must be under dataset/teutonic-text/ or an approved code/ prefix")
     relative_path(pin["key"])
     if not isinstance(pin["sha256"], str) or not SHA.fullmatch(pin["sha256"]):
         raise ValueError("invalid dataset SHA-256")
@@ -165,11 +186,14 @@ def read_client(*, max_pool_connections=32):
 
 
 class DatasetReader:
-    def __init__(self, client, *, bucket=BUCKET):
+    def __init__(self, client, *, bucket=BUCKET, prefix=None):
         if bucket not in DATASET_ROOTS:
             raise ValueError("unsupported dataset bucket")
         self.client = client
-        self.bucket, self.prefix = bucket, DATASET_ROOTS[bucket]
+        self.bucket = bucket
+        self.prefix = prefix or DATASET_ROOTS[bucket][0]
+        if self.prefix not in DATASET_ROOTS[bucket]:
+            raise ValueError("unsupported dataset prefix")
         self._guard = threading.Lock()
         self._objects = {}
 
@@ -255,7 +279,7 @@ class DatasetReader:
 class Partition:
     """Sparse NPY reads pinned by the completed export's object ETag."""
 
-    def __init__(self, reader, obj, *, pages=None):
+    def __init__(self, reader, obj, *, pages=None, dtype=None):
         self.reader, self.obj = reader, obj
         self.pages = pages if pages is not None else IndexPages(reader, 16 * INDEX_PAGE_BYTES)
         # Fixed-width records; never allow object arrays or pickle payloads.
@@ -267,10 +291,11 @@ class Partition:
             shape, fortran, dtype = np.lib.format.read_array_header_2_0(header)
         else:
             raise ValueError("unsupported index NPY version")
-        if dtype != DTYPE or fortran or len(shape) != 1:
+        self.dtype = index_dtype(obj) if dtype is None else dtype
+        if dtype != self.dtype or fortran or len(shape) != 1:
             raise ValueError("invalid packed-text index layout")
         self.count, self.offset = shape[0], header.tell()
-        if self.count != obj["document_count"] or self.offset + self.count * DTYPE.itemsize != obj["size_bytes"]:
+        if self.count != obj["document_count"] or self.offset + self.count * self.dtype.itemsize != obj["size_bytes"]:
             raise ValueError("index count/size mismatch")
     def row(self, number):
         return self.rows([number])[0]
@@ -280,15 +305,15 @@ class Partition:
         for number in numbers:
             if not 0 <= number < self.count:
                 raise IndexError(number)
-            offset = self.offset + number * DTYPE.itemsize
-            first, last = offset // INDEX_PAGE_BYTES, (offset + DTYPE.itemsize - 1) // INDEX_PAGE_BYTES
+            offset = self.offset + number * self.dtype.itemsize
+            first, last = offset // INDEX_PAGE_BYTES, (offset + self.dtype.itemsize - 1) // INDEX_PAGE_BYTES
             locations.append((offset % INDEX_PAGE_BYTES, first, last))
             required.update(range(first, last + 1))
         pages = self.pages.read(self.obj, required)
         result = []
         for offset, first, last in locations:
             raw = b"".join(pages[i] for i in range(first, last + 1))
-            result.append(np.frombuffer(raw[offset:offset + DTYPE.itemsize], dtype=DTYPE)[0])
+            result.append(np.frombuffer(raw[offset:offset + self.dtype.itemsize], dtype=self.dtype)[0])
         return result
 
     def bound(self, length, right=False):
@@ -318,19 +343,20 @@ class Document:
 
 
 class PackedDataset:
-    def __init__(self, reader, pin, *, text_cache=None, _allow_collection=True):
+    def __init__(self, reader, pin, *, text_cache=None, _allow_collection=True, public_only=False):
         self.reader, self.pin = reader, validate_pin(pin)
         self.text_cache = Path(text_cache) if text_cache is not None else None
         if self.text_cache is not None:
             self.text_cache.mkdir(parents=True, exist_ok=True)
         self.manifest = reader.json(pin)
-        if getattr(reader, "bucket", BUCKET) != pin["bucket"]:
-            self.reader = reader = DatasetReader(reader.client, bucket=pin["bucket"])
+        prefix = next(p for p in DATASET_ROOTS[pin["bucket"]] if pin["key"].startswith(p))
+        if getattr(reader, "bucket", BUCKET) != pin["bucket"] or getattr(reader, "prefix", PREFIX) != prefix:
+            self.reader = reader = DatasetReader(reader.client, bucket=pin["bucket"], prefix=prefix)
         self.sources = {}
         if self.manifest.get("format") == COLLECTION_FORMAT:
             if not _allow_collection or pin["bucket"] != BUCKET:
                 raise ValueError("nested or misplaced dataset collection")
-            self._collection(reader)
+            self._collection(reader, public_only)
             return
         if self.manifest.get("format") != DATASET_FORMATS[pin["bucket"]]:
             raise ValueError("unsupported packed-text dataset")
@@ -429,11 +455,13 @@ class PackedDataset:
         name, local = relative_path(path).split("/", 1)
         return self.sources[name], local
 
-    def _collection(self, reader):
+    def _collection(self, reader, public_only):
         """Namespaced indexes preserve native shard IDs and byte offsets per source."""
         pins = validate_collection(self.manifest)
         self.objects, identities = {}, set()
         for name, pin in sorted(pins.items()):
+            if public_only and pin["bucket"] == "dataset-priv":
+                continue
             source = PackedDataset(reader, pin, text_cache=self.text_cache, _allow_collection=False)
             categories = {(o["dataset"], o["category"]) for o in source.objects.values()
                           if o["role"] == "index"}
@@ -448,12 +476,14 @@ class PackedDataset:
 def validate_collection(value):
     if (not isinstance(value, dict) or set(value) != {"format", "sources"}
             or value["format"] != COLLECTION_FORMAT or not isinstance(value["sources"], dict)
-            or not 1 <= len(value["sources"]) <= len(DATASET_ROOTS)):
+            or not 1 <= len(value["sources"]) <= sum(map(len, DATASET_ROOTS.values()))):
         raise ValueError("invalid packed-text collection")
     for name, pin in value["sources"].items():
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
             raise ValueError("invalid collection source name")
         validate_pin(pin)
+        if pin["bucket"] == "dataset-priv" and (name not in PRIVATE_CATALOGS or pin["key"] != name + "/manifest.json"):
+            raise ValueError("unregistered private release")
     if len({digest(p) for p in value["sources"].values()}) != len(value["sources"]):
         raise ValueError("duplicate collection source")
     return value["sources"]
@@ -484,12 +514,42 @@ def combine_catalogs(pin, collection, catalogs):
     pins = validate_collection(collection)
     if set(catalogs) != set(pins):
         raise ValueError("collection needs every source catalog")
-    rows = []
+    rows, private = [], {}
     for name, source_pin in sorted(pins.items()):
         catalog = catalogs[name]
         if (catalog.get("format") != CATALOG_FORMAT or catalog.get("dataset") != source_pin
                 or catalog.get("buckets") != [list(b) for b in BUCKETS]):
             raise ValueError("source catalog differs from collection pin or bucket policy")
+        if source_pin["bucket"] == "dataset-priv":
+            private[name] = PRIVATE_CATALOGS[name]
+            continue
         rows.extend({**row, "path": f"{name}/{relative_path(row['path'])}"} for row in catalog["partitions"])
-    return {"format": CATALOG_FORMAT, "dataset": validate_pin(pin),
+    return {**({"private_catalogs": private} if private else {}),
+            "format": CATALOG_FORMAT, "dataset": validate_pin(pin),
             "buckets": [list(b) for b in BUCKETS], "partitions": rows}
+
+
+def private_catalog_pins(collection, catalog):
+    sources = collection.get("sources", {})
+    expected = {name: PRIVATE_CATALOGS[name] for name, pin in sources.items()
+                if pin["bucket"] == "dataset-priv"}
+    if catalog.get("private_catalogs", {}) != expected:
+        raise ValueError("private sampling catalog pins differ from reviewed sources")
+    if expected and any(row["path"].split("/", 1)[0] in expected or row["dataset"] in expected
+                        for row in catalog["partitions"]):
+        raise ValueError("private partitions in public catalog")
+    return expected
+
+
+def resolve_catalog(dataset, catalog):
+    pins = private_catalog_pins(dataset.manifest, catalog)
+    if not pins:
+        return catalog
+    partitions = list(catalog["partitions"])
+    for name, pin in pins.items():
+        native = dataset.reader.json(pin)
+        if (native["dataset"] != dataset.sources[name].pin or native["format"] != CATALOG_FORMAT
+                or native["buckets"] != catalog["buckets"]):
+            raise ValueError("invalid private sampling catalog")
+        partitions.extend({**r, "path": name + "/" + relative_path(r["path"])} for r in native["partitions"])
+    return {**catalog, "partitions": partitions}

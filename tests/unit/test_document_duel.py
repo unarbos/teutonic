@@ -253,3 +253,87 @@ def test_mismatched_tokenizers_rejected_before_dataset_reads(tmp_path):
     (b/'tokenizer.json').write_text('b')
     with pytest.raises(ValueError, match='tokenizer mismatch'):
         duel.run_document_duel(None, None, a, b, None)
+
+
+def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch):
+    from test_refinecode_competitions import collection_fixture
+
+    from teutonic.evaluation.packed_text import MIX_FORMAT, build_catalog
+
+    client, dataset = collection_fixture(include_stack=True)
+    catalog = build_catalog(dataset)
+    pin = client.add("dataset", "teutonic-text/sampling/fixture.json", canonical(catalog))
+    mix = dict(format=MIX_FORMAT, competition="main3", dataset=dataset.pin, sampling=pin,
+               token_budget=30, categories=[dict(dataset="stack-edu", category="stack-edu", weight=1.)])
+    req = SimpleNamespace(packed_dataset=mix, max_document_tokens=64, bootstrap_seed=0,
+                          n_bootstrap=100, alpha=.05, delta_threshold=.0005)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    encoded = []
+    class Tokenizer:
+        def __init__(self, path, *, backend, eos_token_id=None):
+            self.mimo = eos_token_id is not None
+
+        def encode(self, texts):
+            if self.mimo:
+                encoded.extend(texts)
+            return [[2, 3, 151645] for _ in texts]
+
+        def status(self):
+            return {}
+
+    class Worker:
+        report = {}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def score(self, docs, sequences):
+            return [{"id": d.doc_id, "nll": 1., "scored_tokens": len(t)-1}
+                    for d, t in zip(docs, sequences, strict=True)]
+
+    class Pair(Worker):
+        reports = {}
+
+        def score(self, docs, sequences):
+            rows = super().score(docs, sequences)
+            return [{**r, "nll": 2.} for r in rows], rows
+
+    monkeypatch.setattr(duel, "read_client", lambda **kw: client)
+    monkeypatch.setattr(duel, "runtime_identity", lambda: {})
+    monkeypatch.setattr(duel, "reference_runtime_identity", lambda: {})
+    monkeypatch.setattr(duel, "TextTokenizer", Tokenizer)
+    monkeypatch.setattr(duel, "HorizonWorker", Worker)
+    monkeypatch.setattr(duel, "MiMoPool", Pair)
+    monkeypatch.setattr(duel, "wait_for_gpu_release", lambda ids: None)
+    prepared = []
+    def models():
+        prepared.append(True)
+        return tmp_path, tmp_path
+    base = SimpleNamespace(_model_worker_pool=None, _gpu_ids=list(range(8)),
+                           _horizon_downloader=SimpleNamespace(root=tmp_path, wait_ready=lambda cb: tmp_path),
+                           dataset_seed=lambda req: 2)
+    result, metadata, _ = duel.run_document_duel(base, req, None, None, lambda e: None,
+                                                 prepare_models=models)
+    assert prepared == [True]
+    assert len(set(encoded)) == len(encoded) == metadata["n_documents"] == 10
+    assert metadata["input_tokens"] == 30
+    assert result["sample_results"]["scored_tokens"] == [2] * 10
+    import base64
+    import gzip
+    import hashlib
+    import json
+    receipt = result["sample_receipt"]
+    body = base64.b64decode(receipt["gzip_base64"])
+    assert hashlib.sha256(body).hexdigest() == receipt["metadata"]["sha256"]
+    records = list(map(json.loads, gzip.decompress(body).splitlines()))
+    assert [r["doc_id"] for r in records] == [d["doc_id"] for d in result["sample_results"]["documents"]]
+    assert receipt["metadata"]["sources"] == {"stack-edu": 10}
+    assert [r["sample"] for r in records] == list(range(1, 11))
+    assert all(r["packed"]["url"].startswith("https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/stack-edu/")
+               for r in records)

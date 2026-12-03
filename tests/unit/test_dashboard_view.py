@@ -491,7 +491,7 @@ class MarketTests(unittest.TestCase):
 class DashboardStorageTests(unittest.TestCase):
     def test_refinecode_competition_objects_use_separate_prefixes(self):
         s3 = FakeS3()
-        for key in ("main2", "mix07", "mix08", "mix09"):
+        for key in ("main2", "main3", "mix07", "mix08", "mix09"):
             with self.subTest(competition=key):
                 prefix = f"competitions/{key}/"
                 store = DashboardObjectStore(s3, bucket="teutonic-dash", prefix=prefix)
@@ -505,7 +505,7 @@ class DashboardStorageTests(unittest.TestCase):
         self.assertNotIn(("teutonic-dash", "dashboard.json"), s3.objects)
 
     def test_invalid_competition_prefixes_remain_rejected(self):
-        for prefix in ("competitions/main3/", "competitions/main2/../", "competitions/mix00/"):
+        for prefix in ("competitions/main4/", "competitions/main2/../", "competitions/mix00/"):
             with self.subTest(prefix=prefix), self.assertRaises(ValueError):
                 DashboardObjectStore(FakeS3(), bucket="teutonic-dash", prefix=prefix)
 
@@ -664,3 +664,31 @@ class DashboardServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_receipt_publication_is_immutable_and_rejects_extra_fields():
+    import base64
+    import gzip
+    import hashlib
+    import pytest
+    from test_packed_text import fixture
+    from teutonic.evaluation.sample_receipts import sample_receipt
+
+    _, dataset, catalog, _ = fixture()
+    part = catalog["partitions"][0]
+    doc = dataset.document(part["path"], part["lo"])
+    receipt = sample_receipt(dataset, [doc])
+    meta = dict(receipt["metadata"], evaluation_id="11111111-1111-4111-8111-111111111111")
+    client = FakeS3()
+    store = DashboardObjectStore(client, bucket="dashboard", prefix="competitions/main3/")
+    path = store.publish_sample_receipt(meta, lambda _: receipt["gzip_base64"])
+    record = client.objects["dashboard", path.lstrip("/")]
+    assert record["IfNoneMatch"] == "*" and record["ContentType"] == "application/gzip"
+    assert path == store.publish_sample_receipt(meta, lambda _: pytest.fail("read saved payload twice"))
+    row = json.loads(gzip.decompress(record["Body"]))
+    row["content"] = "excluded field"
+    raw = gzip.compress(json.dumps(row).encode() + b"\n")
+    with pytest.raises(ValueError, match="unapproved"):
+        store.publish_sample_receipt({**meta, "sha256": hashlib.sha256(raw).hexdigest()},
+                                     lambda _: base64.b64encode(raw))
+    assert client.put_calls == 1

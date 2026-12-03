@@ -22,8 +22,8 @@ DASHBOARD_LOCK_ID = 6_082_759_349_011_801
 # across repository instances, never the large private per-sample audit arrays.
 _CATEGORY_SCORE_CACHE: OrderedDict[tuple, list[dict[str, Any]]] = OrderedDict()
 _CATEGORY_SCORE_CACHE_LIMIT = 4096
-_CATEGORY_AUDITS_PER_POLL = 2
-_CATEGORY_QUERY_TIMEOUT_MS = 1000
+_CATEGORY_AUDITS_PER_POLL = 2000
+_CATEGORY_QUERY_TIMEOUT_MS = 10000
 log = logging.getLogger(__name__)
 
 PUBLIC_ERROR_MESSAGES = {
@@ -505,6 +505,7 @@ class DashboardProjectionRepository:
                                encode(public.digest(e.upload_id::text, 'sha256'), 'hex')
                                FROM 1 FOR 16
                            ) AS challenge_id,
+                           e.verdict_summary #> '{sample_receipt,metadata}' AS sample_receipt,
                            e.verdict_summary -> 'source_scores' AS source_scores,
                            e.verdict_summary ->> 'avg_reference_loss' AS avg_reference_loss,
                            e.verdict_summary ->> 'avg_king_token_loss' AS avg_king_token_loss,
@@ -557,9 +558,14 @@ class DashboardProjectionRepository:
                 ("avg_reference_loss", "avg_king_token_loss", "avg_challenger_token_loss")
             } for row in source_score_rows
         }
+        receipts = {
+            (r["challenge_id"], r["completed_at"]): {"sample_receipt": {
+                **r["sample_receipt"], "evaluation_id": str(r["evaluation_id"]),
+            }} for r in source_score_rows if r.get("sample_receipt")
+        }
         history_entries = [
             self._history(
-                {**row, **loss_diagnostics.get((row["challenge_id"], row["completed_at"]), {})},
+                {**row, **receipts.get((row["challenge_id"], row["completed_at"]), {}), **loss_diagnostics.get((row["challenge_id"], row["completed_at"]), {})},
                 source_scores_by_evaluation.get((row["challenge_id"], row["completed_at"]), []),
                 category_scores_by_evaluation.get((row["challenge_id"], row["completed_at"]), []),
                 ((row["challenge_id"], row["completed_at"]) in source_scores_by_evaluation
@@ -725,6 +731,15 @@ class DashboardProjectionRepository:
             "delta_threshold": _float(row["delta_threshold"]),
         }
 
+    def receipt_payload(self, evaluation_id):
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            row = cursor.execute(
+                """SELECT verdict_summary #>> '{sample_receipt,gzip_base64}' AS encoded
+                   FROM control_plane.evaluations WHERE evaluation_id=%s AND state='completed'""",
+                (evaluation_id,),
+            ).fetchone()
+        return row["encoded"]
+
     def _history(
         self, row, source_scores: list[dict[str, Any]], category_scores: list[dict[str, Any]],
         category_scores_pending: bool = False,
@@ -750,6 +765,7 @@ class DashboardProjectionRepository:
             "n_sequences": _int(row["n_sequences"]),
             "early_stopped": _bool(row["early_stopped"]),
             "shards_used": _shards_used(row.get("shards_used")),
+            **({"sample_receipt": row["sample_receipt"]} if row.get("sample_receipt") else {}),
             "source_scores": source_scores,
             "category_scores": category_scores,
             "category_scores_pending": category_scores_pending,

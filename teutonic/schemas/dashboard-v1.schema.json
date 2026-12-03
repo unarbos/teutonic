@@ -300,6 +300,17 @@
             }
           }
         },
+        "sample_receipt": {
+          "type": "object", "additionalProperties": false,
+          "required": ["schema_version", "evaluation_id", "documents", "sources", "sha256", "url"],
+          "properties": {
+            "schema_version": {"const": 1}, "evaluation_id": {"type": "string", "format": "uuid"},
+            "documents": {"type": "integer", "minimum": 1},
+            "sources": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+            "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "url": {"type": "string", "pattern": "^/(competitions/[a-z0-9_-]+/)?evaluations/[a-f0-9-]+/samples/[a-f0-9]{64}\\.jsonl\\.gz$"}
+          }
+        },
         "category_scores": { "$ref": "#/$defs/history_entry/properties/source_scores" },
         "category_scores_pending": { "type": "boolean" },
         "error_code": { "$ref": "#/$defs/nullable_string" },

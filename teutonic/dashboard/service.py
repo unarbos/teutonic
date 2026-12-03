@@ -84,6 +84,18 @@ class DashboardViewService:
         payload = self.repository.project(now=current)
         dataset_manifest = self.repository.project_dataset_manifest(now=current)
         previous = self.store.previous_payload()
+        previous_receipts = {
+            r["sample_receipt"]["evaluation_id"]: r["sample_receipt"]
+            for r in (previous or {}).get("history", []) if r.get("sample_receipt")
+        }
+        for row in payload.get("history", []):
+            receipt = row.get("sample_receipt")
+            if receipt:
+                prior = previous_receipts.get(receipt["evaluation_id"], {})
+                if prior.get("url") and prior["sha256"] == receipt["sha256"]:
+                    receipt["url"] = prior["url"]
+                else:
+                    receipt["url"] = self.store.publish_sample_receipt(receipt, self.repository.receipt_payload)
         payload["market"] = self._market(previous, now=current)
         self._apply_payouts(payload, now=current)
         dataset_result = self.store.publish_dataset_manifest(

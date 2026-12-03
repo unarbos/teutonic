@@ -151,7 +151,10 @@ def category_fixtures():
             for path in index_paths(name, category).values():
                 files[path] = {"etag": '"abcd"', "size_bytes": 100, "sha256": "b" * 64}
     raw = canonical_manifest_bytes({"format": INDEX_FORMAT, "token_format": TOKEN_FORMAT, "datasets": datasets, "files": files})
-    return build_mix_manifests(sources), pin_index_manifest(raw, "https://datasets.example/doc_index/new.json")
+    # These migrations predate packed text, RefineCode and Stack-Edu.
+    keys = (*admin.BOOTSTRAP_COMPETITIONS, "mix07")
+    definitions = {key: chain_config.COMPETITION_DEFAULTS[key] for key in keys}
+    return build_mix_manifests(sources, definitions), pin_index_manifest(raw, "https://datasets.example/doc_index/new.json")
 
 
 def seed_rewards(database):

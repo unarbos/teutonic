@@ -176,30 +176,25 @@ teutonic-miner status
 
 ## Competitions
 
-For the RefineCode rollout, miners can select `MAIN2`, `MIX07`, `MIX08` or `MIX09`
+After the Stack-Edu cutover, miners can select `MAIN3`, `MIX07`, `MIX08` or `MIX09`
 with `teutonic-miner ready --competition MIX08` (also supported by `submit`).
-Omission selects MAIN2. One ready submission per hotkey is shared across all competitions.
+Omission selects MAIN3. One ready submission per hotkey is shared across all competitions.
 
 | Competition | Data mixture (MiMo input-token budget) | Starting opponent |
 | --- | --- | --- |
-| MAIN2 | Existing MAIN categories 93.325739%; RefineCode 6.674261% | MAIN king pinned at cutover |
+| MAIN3 | Original MAIN categories 92.094858%, RefineCode 6.586234%, Stack-Edu 0.462690%, Nemotron CC Math 0.856218% | MAIN2 king pinned at cutover |
 | MIX07 | 100% DCLM; existing configuration unchanged | Existing MIX07 king |
 | MIX08 | 50% DCLM, 50% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |
 | MIX09 | 100% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |
 
-MAIN2 uses each category's token inventory divided by the combined inventory,
-including RefineCode, just as MAIN did. MAIN, MIX01 and MIX06 retire from admission
-only; historical definitions and results remain available. Starting opponents
-are pinned once; each competition uses its own king after its first win.
+MAIN3 pools all 15 Stack-Edu languages. Its index estimates select candidates
+for the short and long buckets. The evaluator counts actual MiMo input tokens
+including EOS, drawing more whole documents until each Stack-Edu and Nemotron quota is met.
+MAIN2 remains available in historical results. Its reigning king carries the
+40% main reward position into MAIN3. MIX07, MIX08 and MIX09 each have a 20%
+position, with existing recipients and any pending specialist transitions
+preserved. Shared hotkeys receive their combined shares.
 
-The `refinecode-replacement-v6` reward policy keeps **MAIN2 at 40%** and
-**MIX07 at 20%**. Retired MIX01 and MIX06 kings retain **20% each** until the
-first winning challenger is crowned in MIX08 or MIX09. Each competition's first
-winner takes the oldest remaining retired king's slot, ordered by crown block
-(with reign ID as a tie-breaker). Later wins transfer only that competition's
-20% share. The v9 starting opponents earn no reward merely for being pinned.
-After both first wins, MIX08 and MIX09 have 20% each. Shared hotkeys add together;
-historical reward policies retain their original meaning.
 Each competition retains a **60M original MiMo-token** whole-document budget and
 **0.0005 bits/byte** threshold. Acceptance uses a byte-weighted bootstrap LCB for reduction
 in loss above the fixed Horizon reference, in bits/byte. PostgreSQL holds the live

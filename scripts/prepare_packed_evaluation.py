@@ -18,12 +18,15 @@ from teutonic.evaluation.packed_text import (
     PREFIX,
     DatasetReader,
     PackedDataset,
+    PRIVATE_CATALOGS,
+    resolve_catalog,
     build_catalog,
     canonical,
     combine_catalogs,
     read_client,
-    validate_mix,
+    sampling_category,
     validate_collection,
+    validate_mix,
 )
 
 
@@ -46,7 +49,7 @@ def prepare(dataset, definitions, registry, output, *, catalog=None):
         (output / "collection.json").write_bytes(collection_raw)
         entries.append({"local": "collection.json", **dataset.pin})
     entries.append({"local": "sampling.json", **catalog_pin})
-    available = {(r["dataset"], r["category"], r["bucket"]) for r in catalog["partitions"]}
+    available = {(r["dataset"], sampling_category(r["dataset"], r["category"]), r["bucket"]) for r in resolve_catalog(dataset, catalog)["partitions"]}
     for key, definition in sorted(definitions.items()):
         categories = [{"category": cat, "dataset": registry[cat]["dataset"], "weight": weight}
                       for cat, weight in sorted(definition["categories"].items())]
@@ -68,6 +71,23 @@ def prepare(dataset, definitions, registry, output, *, catalog=None):
     return entries
 
 
+def previous_source_catalogs(directory, sources):
+    """Reuse the pinned, namespaced partitions from a previous competition bundle."""
+    from scripts.publish_packed_evaluation import validate_bundle
+
+    artifacts, catalog, _ = validate_bundle(directory)
+    previous = next((json.loads(raw) for entry, raw in artifacts
+                     if entry["sha256"] == catalog["dataset"]["sha256"]), None)
+    pins = validate_collection(previous)
+    if any(sources.get(name) != pin for name, pin in pins.items()):
+        raise ValueError("previous collection sources differ from the new pins")
+    result = {name: {**catalog, "dataset": pin, "partitions": []} for name, pin in pins.items()}
+    for row in catalog["partitions"]:
+        name, local = row["path"].split("/", 1)
+        result[name]["partitions"].append({**row, "path": local})
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -75,6 +95,7 @@ def main():
     source.add_argument("--collection", type=Path, help="local collection of pinned source datasets")
     parser.add_argument("--source-catalog", action="append", default=[], metavar="NAME=PATH",
                         help="reuse an existing source catalog; missing catalogs are built read-only")
+    parser.add_argument("--reuse-bundle", type=Path, help="reuse catalogs from a verified older collection bundle")
     parser.add_argument("--definitions", type=Path, default=Path("chain.toml"),
                         help="reviewed TOML; use active DB weights for a production migration")
     from teutonic.competitions import ACTIVE_COMPETITIONS
@@ -114,18 +135,19 @@ def main():
         return build_resumable_catalog(source, state, workers=args.workers, page_bytes=args.page_bytes,
             on_progress=lambda event: print(json.dumps(event), flush=True))
     if collection is not None:
-        supplied = {}
+        supplied = previous_source_catalogs(args.reuse_bundle, collection["sources"]) if args.reuse_bundle else {}
         for item in args.source_catalog:
             name, path = item.split("=", 1)
             if name not in dataset.sources or name in supplied:
                 raise ValueError("unknown or duplicate source catalog")
             supplied[name] = json.loads(Path(path).read_text())
-        catalogs = {name: supplied[name] if name in supplied else
+        catalogs = {name: dataset.reader.json(PRIVATE_CATALOGS[name]) if name in PRIVATE_CATALOGS else
+                    supplied[name] if name in supplied else
                     build(source, args.output_dir/f"catalog-{name}.sqlite")
                     for name, source in dataset.sources.items()}
         catalog = combine_catalogs(pin, collection, catalogs)
     else:
-        if args.source_catalog:
+        if args.source_catalog or args.reuse_bundle:
             raise ValueError("source catalogs require a collection")
         catalog = build(dataset, args.catalog_state or args.output_dir/'catalog-state.sqlite')
     entries = prepare(dataset, definitions, config["categories"], args.output_dir, catalog=catalog)

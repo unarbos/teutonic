@@ -17,7 +17,24 @@ FOUR_COMPETITION_POLICY = "four-competition-v3"
 LATEST_KING_POLICY = "latest-king-bonus-v4"
 REFINECODE_POLICY = "refinecode-competitions-v5"
 REFINECODE_REPLACEMENT_POLICY = "refinecode-replacement-v6"
+STACK_EDU_POLICY = "stack-edu-main3-v7"
 REFINECODE_COMPETITIONS = ("main2", "mix07", "mix08", "mix09")
+
+
+def _gradual_competitions(state):
+    primary = "main3" if state["version"] == STACK_EDU_POLICY else "main2"
+    return primary, "mix07", "mix08", "mix09"
+
+
+def begin_main3(state):
+    validate_transition(state)
+    if state["version"] != REFINECODE_REPLACEMENT_POLICY:
+        raise ValueError("MAIN3 requires the MAIN2 replacement policy")
+    result = deepcopy(state)
+    result["version"] = STACK_EDU_POLICY
+    result["kings"]["main3"] = result["kings"].pop("main2")
+    validate_transition(result)
+    return result
 
 
 def competition_rewards(main_history: Sequence[str], split_kings: Mapping[str, str]):
@@ -40,10 +57,11 @@ def competition_rewards(main_history: Sequence[str], split_kings: Mapping[str, s
 
 def validate_transition(state):
     MIX_COMPETITIONS = tuple(f"mix{i:02d}" for i in range(1, 8))  # Historical policies.
-    if isinstance(state, dict) and state.get("version") == REFINECODE_REPLACEMENT_POLICY:
+    if isinstance(state, dict) and state.get("version") in {REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
+        competitions = _gradual_competitions(state)
         kings, legacy, evictions = state.get("kings"), state.get("legacy"), state.get("evictions")
-        if (not isinstance(kings, dict) or not {"main2", "mix07"} <= set(kings)
-                or set(kings) - set(REFINECODE_COMPETITIONS)
+        if (not isinstance(kings, dict) or not set(competitions[:2]) <= set(kings)
+                or set(kings) - set(competitions)
                 or any(not isinstance(h, str) or not h for h in kings.values())
                 or not isinstance(legacy, list) or not isinstance(evictions, list)
                 or len(kings) + len(legacy) != 4 or len(evictions) != len(kings) - 2):
@@ -57,7 +75,7 @@ def validate_transition(state):
                        or not isinstance(e.get("reign_id"), str) or not e["reign_id"]
                        or type(e.get("crowned_block")) is not int or e["crowned_block"] < 0
                        for e in entries)
-                or {e["competition"] for e in evictions} != set(kings) - {"main2", "mix07"}):
+                or {e["competition"] for e in evictions} != set(kings) - set(competitions[:2])):
             raise ValueError("invalid retired RefineCode reward positions")
         ordered = sorted(entries, key=lambda e: (e["crowned_block"], e["reign_id"]))
         if [e["entry"] for e in evictions] + legacy != ordered:
@@ -107,10 +125,11 @@ def validate_transition(state):
 def replacement_rewards(state):
     """Calculate the versioned allocation, retaining historical policy semantics."""
     validate_transition(state)
-    if state["version"] == REFINECODE_REPLACEMENT_POLICY:
+    if state["version"] in {REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
+        competitions = _gradual_competitions(state)
         combined = {}
-        pairs = [(state["kings"][k], .4 if k == "main2" else .2)
-                 for k in REFINECODE_COMPETITIONS if k in state["kings"]]
+        pairs = [(state["kings"][k], .4 if k == competitions[0] else .2)
+                 for k in competitions if k in state["kings"]]
         pairs += [(entry["hotkey"], .2) for entry in state["legacy"]]
         for hotkey, share in pairs:
             combined[hotkey] = combined.get(hotkey, 0) + share
@@ -151,8 +170,8 @@ def replacement_after_win(state, competition, hotkey):
     MIX_COMPETITIONS = tuple(f"mix{i:02d}" for i in range(1, 8))  # Historical policies.
     validate_transition(state)
     result = deepcopy(state)
-    if result["version"] == REFINECODE_REPLACEMENT_POLICY:
-        if competition not in REFINECODE_COMPETITIONS or not isinstance(hotkey, str) or not hotkey:
+    if result["version"] in {REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
+        if competition not in _gradual_competitions(result) or not isinstance(hotkey, str) or not hotkey:
             raise ValueError("retired competition or empty winner cannot receive rewards")
         if competition not in result["kings"]:
             removed = result["legacy"].pop(0)
@@ -204,7 +223,7 @@ def replacement_after_win(state, competition, hotkey):
 def begin_mix07_replacement(state):
     """Retain MIX04's full reward slot until MIX07 is actually crowned."""
     validate_transition(state)
-    if state["version"] in {FOUR_COMPETITION_POLICY, LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY}:
+    if state["version"] in {FOUR_COMPETITION_POLICY, LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
         raise ValueError("MIX07 replacement is already complete; four-competition policy is active")
     result = deepcopy(state)
     if result["version"] == "mix-successor-v2":
@@ -219,7 +238,7 @@ def begin_mix07_replacement(state):
 def begin_four_competition_policy(state):
     """Retire three reward slots without inventing kings or changing old state."""
     validate_transition(state)
-    if state["version"] in {LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY}:
+    if state["version"] in {LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
         raise ValueError("cannot downgrade the latest king policy through the old cutover")
     if state["version"] == FOUR_COMPETITION_POLICY:
         return deepcopy(state)

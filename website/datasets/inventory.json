@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "format": "teutonic-packed-text-inventory-v1",
-  "dataset_label": "Packed-text datasets: original and RefineCode",
+  "dataset_label": "Packed-text datasets: original, RefineCode and Stack-Edu",
   "token_count_basis": "original_mimo_token_count",
   "sources": [
     {
@@ -315,6 +315,42 @@
       "dtype": "utf-8",
       "manifest_url": "s3://code/refinecode-text-v2/provenance-compact/v1/09f3724d1b20eee92d3b8af80ad5aab910f8a488b2eda3f9c586afe9e6856f0e/manifest.json",
       "manifest_sha256": "41adbee1b98e47e3f5788ef061105cdae6cac46dd4a1daf9dab165f21f8527b6"
+    },
+    {
+      "name": "stack-edu",
+      "dataset": "stack-edu",
+      "total_tokens": 72565437502,
+      "total_documents": 88740283,
+      "total_shards": 1802,
+      "total_utf8_bytes": 287966555336,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "s3://code/stack-edu/manifest.json",
+      "manifest_sha256": "0ea786102e54849f54eee75cf3e3d1768eb7ca6c4037ec8d2ea1d8b01eebc83f"
+    },
+    {
+      "name": "3",
+      "dataset": "nemotron-cc-math-v1",
+      "total_tokens": 80463172605,
+      "total_documents": 56046410,
+      "total_shards": 2195,
+      "total_utf8_bytes": 291306132456,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-Math-v1/tree/397a2502f2028c659ba411a6c4935b464a7f03aa",
+      "manifest_sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
+    },
+    {
+      "name": "4plus",
+      "dataset": "nemotron-cc-math-v1",
+      "total_tokens": 53820832106,
+      "total_documents": 45076827,
+      "total_shards": 1334,
+      "total_utf8_bytes": 175714620035,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-Math-v1/tree/397a2502f2028c659ba411a6c4935b464a7f03aa",
+      "manifest_sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
     }
   ],
   "datasets": {
@@ -327,6 +363,16 @@
       "bucket": "code",
       "key": "refinecode-text-v2/provenance-compact/v1/09f3724d1b20eee92d3b8af80ad5aab910f8a488b2eda3f9c586afe9e6856f0e/manifest.json",
       "sha256": "41adbee1b98e47e3f5788ef061105cdae6cac46dd4a1daf9dab165f21f8527b6"
+    },
+    "stack-edu": {
+      "bucket": "code",
+      "key": "stack-edu/manifest.json",
+      "sha256": "0ea786102e54849f54eee75cf3e3d1768eb7ca6c4037ec8d2ea1d8b01eebc83f"
+    },
+    "nemotron-cc-math-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-math-v1/manifest.json",
+      "sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
     }
   }
 }

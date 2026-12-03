@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import uuid
 import json
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 from botocore.exceptions import ClientError
+
+from teutonic.evaluation.sample_receipts import verify_receipt
 
 DASHBOARD_KEY = "dashboard.json"
 DATASET_MANIFEST_KEY = "datasets/manifest.json"
@@ -33,7 +37,7 @@ class DashboardObjectStore:
             raise ValueError("dashboard bucket is required")
         if maximum_bytes < 1024:
             raise ValueError("dashboard maximum object size is too small")
-        if prefix and not re.fullmatch(r"competitions/(main2|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/", prefix):
+        if prefix and not re.fullmatch(r"competitions/(main2|main3|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/", prefix):
             raise ValueError("invalid competition publication prefix")
         self.prefix = prefix
         self.client = client
@@ -97,6 +101,31 @@ class DashboardObjectStore:
         if metadata.get("content-sha256") != digest:
             raise RuntimeError("dashboard content hash metadata verification failed")
         return PublicationResult("published", digest, len(body))
+
+    def publish_sample_receipt(self, receipt, read_payload):
+        evaluation_id = str(uuid.UUID(receipt["evaluation_id"]))
+        sha = receipt["sha256"]
+        if not re.fullmatch(r"[a-f0-9]{64}", sha):
+            raise ValueError("invalid receipt digest")
+        key = f"evaluations/{evaluation_id}/samples/{sha}.jsonl.gz"
+        current = self._head(key)
+        if current is None:
+            raw = base64.b64decode(read_payload(evaluation_id), validate=True)
+            if hashlib.sha256(raw).hexdigest() != sha:
+                raise ValueError("sample receipt digest mismatch")
+            verify_receipt(raw, receipt)
+            try:
+                self.client.put_object(Bucket=self.bucket, Key=self.prefix + key, Body=raw,
+                                       ContentType="application/gzip", IfNoneMatch="*",
+                                       CacheControl="public, max-age=31536000, immutable",
+                                       Metadata={"content-sha256": sha})
+            except ClientError as exc:
+                if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
+                    raise
+            current = self._head(key)
+        if not current or current.get("Metadata", {}).get("content-sha256") != sha:
+            raise ValueError("stored sample receipt digest mismatch")
+        return "/" + self.prefix + key
 
     def publish_dataset_manifest(
         self, body: bytes, *, config_version: str

@@ -150,32 +150,19 @@ Active manifests and thresholds are controlled by PostgreSQL. The public
 dataset summaries reflect those configurations; changing chain.toml alone
 does not change active evaluations.
 
-After the RefineCode cutover, the active competitions are MAIN2, MIX07, MIX08
-and MIX09. Select one using `teutonic-miner ready --competition MIX08` or
-`teutonic-miner submit ... --competition MIX08`. Names are case-insensitive;
-omission means MAIN2. One ready submission per hotkey applies globally.
-MAIN, MIX01 and MIX06 retire, preserving their historical results and models.
-MIX02/03/04/05 and MATH/CODE/TEXT remain retired.
+After the Stack-Edu cutover, the active competitions are MAIN3, MIX07, MIX08
+and MIX09. The miner CLI defaults to MAIN3. One ready submission per hotkey
+applies globally. MAIN3 starts against the reigning MAIN2 king and inherits
+its 40% incentive. MAIN2 results remain in history. MIX07, MIX08 and MIX09
+keep their existing 20% slots and succession rules.
 
-MAIN2 combines MAIN's 24 categories with RefineCode (refinecode/the-stack-v2).
-Weights are proportional to token inventory: 93.325739% original MAIN and
-6.674261% RefineCode. DCLM is not added to MAIN2. MIX07 remains 100% DCLM.
-MIX08 is 50% DCLM / 50% RefineCode. MIX09 is 100% RefineCode.
-These percentages allocate input-token budgets, not fixed score contributions.
-Each evaluation retains the 60M original-MiMo-token budget and 0.0005 bits/byte LCB threshold.
+MAIN3 allocates 92.094858% to original MAIN categories, 6.586234% to RefineCode
+and 0.462690% to Stack-Edu plus 0.856218% to Nemotron CC Math. Stack-Edu’s 15 languages share short and long quotas.
+Estimated MiMo length selects candidates. Actual MiMo input tokens including
+EOS fill each Stack-Edu and Nemotron quota. MIX07 uses DCLM, MIX08 uses equal parts DCLM
+and RefineCode, and MIX09 uses RefineCode. The budget is 60M and the promotion
+threshold is 0.0005 bits/byte.
 
-MAIN2 pins the current MAIN king at cutover. MIX08 and MIX09 pin the verified
-stored model `teutonic-II-110B-A7B-5Eez-v9`. MIX07 keeps its existing king.
-Pins do not follow later source-competition wins. Read `starting_king` in
-`competitions.json` for the exact digest and model reference. After its first
-crown, a new competition uses its own current king. All duels run sequentially.
-
-The `refinecode-replacement-v6` policy keeps MAIN2 at 40% and MIX07 at 20%.
-Retired MIX01 and MIX06 kings keep 20% each until MIX08 or MIX09 crown their
-first winning challenger. Each first crown takes the oldest remaining retired
-king's slot, ordered by crown block and then reign ID. A later win transfers only
-that competition's own share. Pinned v9 starting opponents receive no reward
-merely from setup. After both first crowns MIX08 and MIX09 each have 20%.
 Shared hotkeys receive the sum of their earned or retained positions.
 Uploading or losing does not change incentives. Historical policy versions
 retain their original meaning.
@@ -547,12 +534,12 @@ the coldkey.
   exceeds the competition's threshold in bits/byte (rollout setting 0.0005)
 - sample: 60M original MiMo tokens in whole documents, 40/60 short/long quotas;
   alpha=0.001, B=10000, bootstrap seed 0; no windows or early stopping
-- competitions after RefineCode cutover: MAIN2, MIX07, MIX08, MIX09;
-  MAIN and MIX01–06 are retired, with history preserved.
+- competitions after Stack-Edu cutover: MAIN3, MIX07, MIX08, MIX09;
+  MAIN, MAIN2 and MIX01–06 are retired, with history preserved.
 - submission: `teutonic-miner register` -> `auth` -> `upload` -> `ready`
   (one shot per hotkey, forever)
 - contract: six genesis files byte-locked; weights only; <=250 GB
-- rewards: MAIN2 40%, MIX07 20%; retired MIX01/MIX06 kings keep 20% each until
+- rewards: MAIN3 40%, MIX07 20%; retired MIX01/MIX06 kings keep 20% each until
   MIX08/MIX09 first crown a winning challenger. Each first crown replaces the
   oldest remaining retired king by crown block (reign ID breaks ties). Later
   wins replace only that competition's own 20%; pinned v9 baselines earn no slot;
