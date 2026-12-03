@@ -244,8 +244,12 @@ def test_main3_weights_and_cutover_preserve_recipients():
     defs = chain_config.COMPETITION_DEFAULTS
     weights = defs["main3"]["categories"]
     assert set(weights) == set(defs["main2"]["categories"]) | {"stack-edu", "3", "4plus"}
-    total = sum(chain_config.CATEGORY_REGISTRY[c]["tokens"] for c in weights)
-    assert weights == {c: chain_config.CATEGORY_REGISTRY[c]["tokens"]/total for c in weights}
+    import json
+    from pathlib import Path
+    inventory = json.loads((Path(__file__).resolve().parents[2] / "website/datasets/inventory.json").read_bytes())
+    totals = {row["name"]: row["total_tokens"] for row in inventory["sources"]}
+    total = sum(totals[c] for c in weights)
+    assert weights == {c: totals[c]/total for c in weights}
     state = begin_refinecode_replacement(old_policy(), {"main2": "old", "mix07": "seven"}, [
         {"id": key, "hotkey": hotkey, "reign_id": key, "crowned_block": block}
         for key, hotkey, block in (("mix01", "one", 1), ("mix06", "six", 2))])

@@ -4,7 +4,7 @@
     "original": {
       "bucket": "dataset",
       "key": "teutonic-text/provenance-compact/v1/58ce39daf1a3b5be5860779faaf32245d1d040edad25c9abf17c399369e96448/manifest.json",
-      "sha256": "93e3210ba761b0f9f33a050bcacc81ca53f6703fe39577d3ae58e2ad0f560962"
+      "sha256": "7be417778b6ae29ed7d6e1d0d7b2e97ae877e1d65c70379e6473359197f2405f"
     },
     "refinecode": {
       "bucket": "code",

@@ -156,8 +156,8 @@ applies globally. MAIN3 starts against the reigning MAIN2 king and inherits
 its 40% incentive. MAIN2 results remain in history. MIX07, MIX08 and MIX09
 keep their existing 20% slots and succession rules.
 
-MAIN3 allocates 92.094858% to original MAIN categories, 6.586234% to RefineCode
-and 0.462690% to Stack-Edu plus 0.856218% to Nemotron CC Math. Stack-Edu’s 15 languages share short and long quotas.
+MAIN3 allocates 92.094513% to original MAIN categories, 6.586521% to RefineCode
+and 0.462710% to Stack-Edu plus 0.856256% to Nemotron CC Math. Stack-Edu’s 15 languages share short and long quotas.
 Estimated MiMo length selects candidates. Actual MiMo input tokens including
 EOS fill each Stack-Edu and Nemotron quota. MIX07 uses DCLM, MIX08 uses equal parts DCLM
 and RefineCode, and MIX09 uses RefineCode. The budget is 60M and the promotion

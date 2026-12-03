@@ -182,7 +182,7 @@ Omission selects MAIN3. One ready submission per hotkey is shared across all com
 
 | Competition | Data mixture (MiMo input-token budget) | Starting opponent |
 | --- | --- | --- |
-| MAIN3 | Original MAIN categories 92.094858%, RefineCode 6.586234%, Stack-Edu 0.462690%, Nemotron CC Math 0.856218% | MAIN2 king pinned at cutover |
+| MAIN3 | Original MAIN categories 92.094513%, RefineCode 6.586521%, Stack-Edu 0.462710%, Nemotron CC Math 0.856256% | MAIN2 king pinned at cutover |
 | MIX07 | 100% DCLM; existing configuration unchanged | Existing MIX07 king |
 | MIX08 | 50% DCLM, 50% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |
 | MIX09 | 100% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |

@@ -256,14 +256,14 @@ assert.throws(() => dashboard.datasetPresentation({}, {}), /sources must be an a
 const packedInventory = require("../../website/datasets/inventory.json");
 const packedCorpus = dashboard.mainDatasetPresentation(packedInventory);
 assert.strictEqual(packedCorpus.rows.length, 9);
-assert.strictEqual(packedCorpus.totalTokens, 19208694265566 + 72565437502 + 80463172605 + 53820832106);
-assert.strictEqual(packedCorpus.totalShards, 584155 + 1802 + 2195 + 1334);
+assert.strictEqual(packedCorpus.totalTokens, 19414571969239);
+assert.strictEqual(packedCorpus.totalShards, 589486);
 assert.strictEqual(packedCorpus.tokenCountBasis, "original_mimo_token_count");
 const refineCode = packedCorpus.rows.find(row => row.name === "refinecode");
 assert.strictEqual(refineCode.totalTokens, 1032944291389);
 assert.strictEqual(refineCode.totalShards, 23986);
 const packedCode = packedCorpus.rows.find(row => row.name === "code-reasoning");
-assert.strictEqual(packedCode.totalTokens, 2453219624332);
+assert.strictEqual(packedCode.totalTokens, 2453168714086);
 assert.strictEqual(packedCode.totalShards, 72466);
 assert.ok(packedCorpus.rows.every(row => row.metadataLoaded && row.totalTokens > 0 && row.totalShards > 0));
 
