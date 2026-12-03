@@ -172,19 +172,21 @@ def isolated_score_cache(monkeypatch):
     monkeypatch.setattr(projection, "_CATEGORY_SCORE_CACHE", OrderedDict())
 
 
-def test_thousands_of_history_rows_fetch_only_two_audits_then_reuse_cache():
-    rows = metadata(2000)
+def test_history_rows_respect_the_configured_audit_batch_and_reuse_cache():
+    limit = projection._CATEGORY_AUDITS_PER_POLL
+    rows = metadata(limit + 2)
     audits = {
         row["evaluation_id"]: {"evaluation_id": row["evaluation_id"], **audit()} for row in rows
     }
     cursor = AuditCursor(audits)
     first = projection._category_score_rows(cursor, rows)
-    assert cursor.reads == [["0", "1"]]
-    assert len(first) == 2
-    assert cursor.settings == ["1000", "7s"]
+    expected = [str(i) for i in range(limit)]
+    assert cursor.reads == [expected]
+    assert len(first) == limit
+    assert cursor.settings == [str(projection._CATEGORY_QUERY_TIMEOUT_MS), "7s"]
     second = projection._category_score_rows(cursor, rows)
-    assert cursor.reads == [["0", "1"], ["2", "3"]]
-    assert len(second) == 4
+    assert cursor.reads == [expected, [str(limit), str(limit + 1)]]
+    assert len(second) == limit + 2
     assert first[("same-upload", rows[0]["completed_at"])][0]["source"] == (
         "math-reasoning/math-dialogue"
     )

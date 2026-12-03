@@ -2062,6 +2062,9 @@ class ValidatorSchedulerIntegrationTests(unittest.TestCase):
             (already_crowned,),
         ).fetchone()
         pinned = self._replace_test_king(self.competition_id)
+        self.connection.execute(
+            "UPDATE control_plane.king_reigns SET hotkey='hotkey-3', uid=3 WHERE reign_id=%s", (pinned,)
+        )
         script = (Path(__file__).parents[2] / "scripts/db/pin_mix_starting_kings.sql").read_text()
         script = "\n".join(line for line in script.splitlines() if not line.startswith("\\"))
         self.connection.execute(script)
@@ -2084,6 +2087,7 @@ class ValidatorSchedulerIntegrationTests(unittest.TestCase):
         self.assertFalse(public[0])
         self.assertEqual(public[1]["reign_id"], pinned)
         self.assertEqual(public[1]["model_digest"], "e" * 64)
+        self.assertEqual(public[1]["coldkey"], "coldkey-3")
 
     def test_retired_competition_is_not_claimed(self):
         competition = self._stale_fixture("code")
