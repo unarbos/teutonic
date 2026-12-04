@@ -2325,7 +2325,8 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
 
         verdict, public_dataset_meta, worker_meta = run_document_duel(
             sys.modules[__name__], req, None, None, on_phase,
-            prepare_models=prepare_models, check_preparation=check_preparation,
+            prepare_models=prepare_models, prepare_sampling_tokenizer=downloads.prepare_sampling_tokenizer,
+            check_preparation=check_preparation,
         )
         king_snapshot, challenger_snapshot = prepared["king_snapshot"], prepared["challenger_snapshot"]
         king_artifacts, challenger_artifacts = prepared["king_artifacts"], prepared["challenger_artifacts"]

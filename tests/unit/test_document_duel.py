@@ -255,7 +255,8 @@ def test_mismatched_tokenizers_rejected_before_dataset_reads(tmp_path):
         duel.run_document_duel(None, None, a, b, None)
 
 
-def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tokenizer_only", [False, True])
+def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, tokenizer_only):
     from test_refinecode_competitions import collection_fixture
 
     from teutonic.evaluation.packed_text import MIX_FORMAT, build_catalog
@@ -269,6 +270,7 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch):
                           n_bootstrap=100, alpha=.05, delta_threshold=.0005)
     (tmp_path / "tokenizer.json").write_text("{}")
     encoded = []
+    reference_scored = []
     class Tokenizer:
         def __init__(self, path, *, backend, eos_token_id=None):
             self.mimo = eos_token_id is not None
@@ -294,6 +296,7 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch):
             pass
 
         def score(self, docs, sequences):
+            reference_scored.extend(docs)
             return [{"id": d.doc_id, "nll": 1., "scored_tokens": len(t)-1}
                     for d, t in zip(docs, sequences, strict=True)]
 
@@ -313,13 +316,22 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch):
     monkeypatch.setattr(duel, "wait_for_gpu_release", lambda ids: None)
     prepared = []
     def models():
+        assert bool(reference_scored) == tokenizer_only
         prepared.append(True)
         return tmp_path, tmp_path
+
+    def sampling_inputs(directory):
+        if not tokenizer_only:
+            return None
+        directory.mkdir()
+        (directory / "tokenizer.json").write_text("{}")
+        return directory, 64
+
     base = SimpleNamespace(_model_worker_pool=None, _gpu_ids=list(range(8)),
                            _horizon_downloader=SimpleNamespace(root=tmp_path, wait_ready=lambda cb: tmp_path),
                            dataset_seed=lambda req: 2)
     result, metadata, _ = duel.run_document_duel(base, req, None, None, lambda e: None,
-                                                 prepare_models=models)
+                                                 prepare_models=models, prepare_sampling_tokenizer=sampling_inputs)
     assert prepared == [True]
     assert len(set(encoded)) == len(encoded) == metadata["n_documents"] == 10
     assert metadata["input_tokens"] == 30

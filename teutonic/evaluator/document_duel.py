@@ -121,7 +121,7 @@ def validate_tokenizers(king_snapshot, challenger_snapshot):
 
 
 def run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, *,
-                      prepare_models=None, check_preparation=None):
+                      prepare_models=None, prepare_sampling_tokenizer=None, check_preparation=None):
     if prepare_models is None:
         validate_tokenizers(king_snapshot, challenger_snapshot)
     # One selected corpus on local disk: range-fetch once across the two GPU phases.
@@ -129,7 +129,8 @@ def run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, *
     with tempfile.TemporaryDirectory(prefix="duel-text-", dir=base._horizon_downloader.root) as cache_dir:
         try:
             return _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, cache_dir,
-                                      prepare_models=prepare_models, check_preparation=check_preparation)
+                                      prepare_models=prepare_models, prepare_sampling_tokenizer=prepare_sampling_tokenizer,
+                                      check_preparation=check_preparation)
         except BaseException:
             # Preserve diagnostic logs, but never retain corpus text after a duel.
             destination = base._horizon_downloader.root / "failed-workers" / Path(cache_dir).name
@@ -140,7 +141,7 @@ def run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, *
 
 
 def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, cache_dir, *,
-                       prepare_models=None, check_preparation=None):
+                       prepare_models=None, prepare_sampling_tokenizer=None, check_preparation=None):
     def check():
         if check_preparation is not None:
             check_preparation()
@@ -163,6 +164,7 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     tokenizer_hash = file_hash(horizon / "tokenizer.json")
     measured_sequences = {}
     sampling_tokenizer = None
+    sampling_inputs = None
     horizon_tokenizer = None
 
     preparation_wait = 0.0
@@ -177,18 +179,24 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
             prepare_models = None
 
     def measure_tokens(doc):
-        nonlocal sampling_tokenizer, horizon_tokenizer
+        nonlocal sampling_tokenizer, sampling_inputs, horizon_tokenizer
         if sampling_tokenizer is None:
-            # Earlier categories can already be scored while verified snapshots download.
-            ensure_models()
-            sampling_tokenizer = TextTokenizer(king_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
-                                               backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"))
+            if prepare_sampling_tokenizer is not None:
+                sampling_inputs = prepare_sampling_tokenizer(Path(cache_dir) / "sampling-tokenizer")
+            if sampling_inputs is None:
+                ensure_models()
+            tokenizer_snapshot = sampling_inputs[0] if sampling_inputs is not None else king_snapshot
+            sampling_tokenizer = TextTokenizer(
+                tokenizer_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
+                backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"),
+            )
             horizon_tokenizer = TextTokenizer(horizon, backend=os.environ.get("TEUTONIC_REFERENCE_TOKENIZER_BACKEND", "gigatoken"))
         if doc.byte_length > 64 * 1024 * 1024:
             return None
         text = dataset.text(doc)
         tokens = sampling_tokenizer.encode([text])[0]
-        if not 2 <= len(tokens) < req.max_document_tokens:
+        context_limit = sampling_inputs[1] if sampling_inputs is not None else req.max_document_tokens
+        if not 2 <= len(tokens) < context_limit:
             return None
         if not 2 <= len(horizon_tokenizer.encode([text])[0]) <= min(524287, MAX_REQUEST_TOKENS):
             return None
@@ -297,6 +305,11 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     if prepare_models is not None:
         on_phase({"phase": "waiting_for_models"})
         ensure_models()
+    if sampling_inputs is not None:
+        tokenizer_snapshot, context_limit = sampling_inputs
+        if (context_limit != req.max_document_tokens
+                or file_hash(Path(king_snapshot) / "tokenizer.json") != file_hash(tokenizer_snapshot / "tokenizer.json")):
+            raise ValueError("sampling tokenizer or context limit disagrees with the verified MiMo snapshots")
     metadata["model_preparation_wait_seconds"] = preparation_wait
     tokenizer = sampling_tokenizer or TextTokenizer(king_snapshot, eos_token_id=DOCUMENT_EOS_TOKEN_ID,
                               backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"))

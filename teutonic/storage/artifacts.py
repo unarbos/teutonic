@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Collection
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 if TYPE_CHECKING:
@@ -25,6 +28,7 @@ EVALUATOR_MODEL_BUCKETS = frozenset(
         "teutonic-private-models-enam",
     }
 )
+MODEL_METADATA_MAX_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -124,38 +128,40 @@ class R2ArtifactResolver:
         if not self.allowed_buckets:
             raise ValueError("evaluator model bucket allowlist cannot be empty")
         self._s3_client = s3_client
+        self._s3_client_lock = Lock()
         self.download_profile = download_profile or ArtifactDownloadProfile()
         self._command_runner = command_runner or self._run_command
 
     def _client(self):
-        if self._s3_client is None:
-            import boto3
+        with self._s3_client_lock:
+            if self._s3_client is None:
+                import boto3
 
-            endpoint = os.environ.get("TEUTONIC_EVALUATOR_R2_ENDPOINT", "")
-            access_key = os.environ.get("TEUTONIC_EVALUATOR_R2_ACCESS_KEY_ID", "")
-            secret_key = os.environ.get("TEUTONIC_EVALUATOR_R2_SECRET_ACCESS_KEY", "")
-            if not endpoint or not access_key or not secret_key:
-                raise RuntimeError("evaluator model R2 credentials are not configured")
-            from botocore.config import Config
+                endpoint = os.environ.get("TEUTONIC_EVALUATOR_R2_ENDPOINT", "")
+                access_key = os.environ.get("TEUTONIC_EVALUATOR_R2_ACCESS_KEY_ID", "")
+                secret_key = os.environ.get("TEUTONIC_EVALUATOR_R2_SECRET_ACCESS_KEY", "")
+                if not endpoint or not access_key or not secret_key:
+                    raise RuntimeError("evaluator model R2 credentials are not configured")
+                from botocore.config import Config
 
-            self._s3_client = boto3.client(
-                "s3",
-                endpoint_url=endpoint,
-                aws_access_key_id=access_key,
-                aws_secret_access_key=secret_key,
-                aws_session_token=os.environ.get("TEUTONIC_EVALUATOR_R2_SESSION_TOKEN") or None,
-                region_name=os.environ.get("TEUTONIC_EVALUATOR_R2_REGION", "auto"),
-                config=Config(
-                    signature_version="s3v4",
-                    retries={"max_attempts": 5, "mode": "standard"},
-                    max_pool_connections=(
-                        self.download_profile.file_concurrency
-                        * self.download_profile.streams_per_file
+                self._s3_client = boto3.client(
+                    "s3",
+                    endpoint_url=endpoint,
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                    aws_session_token=os.environ.get("TEUTONIC_EVALUATOR_R2_SESSION_TOKEN") or None,
+                    region_name=os.environ.get("TEUTONIC_EVALUATOR_R2_REGION", "auto"),
+                    config=Config(
+                        signature_version="s3v4",
+                        retries={"max_attempts": 5, "mode": "standard"},
+                        max_pool_connections=(
+                            self.download_profile.file_concurrency
+                            * self.download_profile.streams_per_file
+                        ),
+                        request_checksum_calculation="when_required",
+                        response_checksum_validation="when_required",
                     ),
-                    request_checksum_calculation="when_required",
-                    response_checksum_validation="when_required",
-                ),
-            )
+                )
         return self._s3_client
 
     @staticmethod
@@ -194,6 +200,66 @@ class R2ArtifactResolver:
         if not objects:
             raise ArtifactIntegrityError("immutable R2 artifact prefix is empty")
         return sorted(objects, key=lambda item: item["Key"])
+
+    def _read_object(self, artifact: R2Artifact, filename: str, limit: int) -> bytes:
+        if artifact.bucket not in self.allowed_buckets:
+            raise ArtifactIntegrityError("artifact bucket is outside the evaluator allowlist")
+        response = self._client().get_object(Bucket=artifact.bucket, Key=artifact.prefix + filename)
+        with closing(response["Body"]) as body:
+            return body.read(limit)
+
+    def pinned_file_inventory(self, artifact: R2Artifact) -> dict[str, tuple[int, str]]:
+        """Bind the manifest's file hashes to the requested full snapshot digest."""
+        if artifact.bucket not in self.allowed_buckets:
+            raise ArtifactIntegrityError("artifact bucket is outside the evaluator allowlist")
+        local = self.cache_dir / artifact.expected_digest / "manifest.json"
+        if local.is_file():
+            with local.open("rb") as source:
+                body = source.read(MODEL_METADATA_MAX_BYTES + 1)
+        else:
+            body = self._read_object(artifact, "manifest.json", MODEL_METADATA_MAX_BYTES + 1)
+        if len(body) > MODEL_METADATA_MAX_BYTES:
+            raise ArtifactIntegrityError("model manifest exceeds metadata read limit")
+        try:
+            manifest = json.loads(body)
+            entries = []
+            for record in manifest["files"]:
+                path, size, sha256 = record["path"], record["size"], record["sha256"]
+                if (not isinstance(path, str) or not path or "\0" in path or path == "manifest.json"
+                        or type(size) is not int or size < 0 or not isinstance(sha256, str)):
+                    raise ValueError("invalid inventory entry")
+                entries.append((path, size, sha256))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ArtifactIntegrityError("model manifest has no usable file inventory") from exc
+        if model_digest_from_inventory(entries) != artifact.expected_digest:
+            raise ArtifactIntegrityError("model manifest inventory does not match the pinned digest")
+        return {path: (size, sha256.lower().removeprefix("sha256:")) for path, size, sha256 in entries}
+
+    def read_pinned_file(
+        self, artifact: R2Artifact, filename: str, expected: tuple[int, str], *, reuse_cached: bool = False,
+    ) -> bytes:
+        """Read a small model file, reusing cached bytes only after a size and hash match."""
+        if artifact.bucket not in self.allowed_buckets:
+            raise ArtifactIntegrityError("artifact bucket is outside the evaluator allowlist")
+        size, sha256 = expected
+        if size > MODEL_METADATA_MAX_BYTES:
+            raise ArtifactIntegrityError(f"model file exceeds metadata read limit: {filename}")
+        preferred = self.cache_dir / artifact.expected_digest
+        snapshots = [preferred]
+        if reuse_cached and self.cache_dir.is_dir():
+            snapshots.extend(path for path in sorted(self.cache_dir.iterdir())
+                             if path != preferred and len(path.name) == 64
+                             and all(char in "0123456789abcdef" for char in path.name))
+        for snapshot in snapshots:
+            local = snapshot / filename
+            if local.is_file() and local.stat().st_size == size:
+                raw = local.read_bytes()
+                if len(raw) == size and hashlib.sha256(raw).hexdigest() == sha256:
+                    return raw
+        raw = self._read_object(artifact, filename, size + 1)
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
+            raise ArtifactIntegrityError(f"model file does not match its pinned inventory: {filename}")
+        return raw
 
     def _verify_downloaded_inventory(
         self,
