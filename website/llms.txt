@@ -299,15 +299,39 @@ release; do not keep idle pods.
 
 Published competition summaries remain at https://teutonic.ai/datasets/manifest.json
 and https://teutonic.ai/competitions/<mix>/datasets/manifest.json. They describe the
-active category weights, token budget and immutable packed-data pins. Access to
-`dataset/teutonic-text/` uses authenticated S3-compatible reads; the website does not
-expose credentials. Obtain authorized dataset access separately for exact replay.
+active category weights, token budget and immutable packed-data pins. The evaluator
+uses authenticated S3-compatible reads. Miners can download the public packed
+sources and reconstruct the private Nemotron subset from its upstream source.
 
 Original sources are pretrain-behaviors, math-reasoning, txt360-v2, code-reasoning,
 sft-reasoning and dclm-baseline-1.0. Preserve their source provenance for training.
 Historical token shards and document indexes are not the new evaluator's input.
 Follow the selected competition's category list and pins; weights are sampling
 targets, while evaluation aggregates the selected documents by their UTF-8 bytes.
+
+### 6.1 MAIN3 dataset additions and local replay
+
+MAIN3 introduces the first Nemotron dataset to the subnet. Teutonic uses a
+decontaminated and filtered release of Nemotron-CC-Math-v1 and keeps the packed
+text in a private bucket for licensing reasons.
+[Nemotron-CC-Math-v1 on Hugging Face](https://huggingface.co/datasets/nvidia/Nemotron-CC-Math-v1)
+
+MAIN3 also includes Stack-Edu, a publicly available packed dataset.
+[Stack-Edu manifest](https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/stack-edu/manifest.json)
+
+The retained-document manifest identifies the exact Nemotron documents eligible
+for sampling. Miners with access to the gated Hugging Face source can use the
+reconstruction script and the manifest to recreate that dataset locally.
+
+- [Nemotron retained-document manifest](https://pub-fedac496355c4edc9aed57189e6e190f.r2.dev/dataset-tools/nemotron-cc-math-v1-retained-documents.json)
+- [Nemotron dataset reconstruction script](https://pub-fedac496355c4edc9aed57189e6e190f.r2.dev/dataset-tools/rebuild_nemotron_math.py)
+
+After each completed packed-text evaluation, open its row in **Evaluation
+History** and select **Verify Samples (.jsonl.gz)**. This per-evaluation receipt
+lists the exact documents used, their SHA-256 text hashes, and where to retrieve
+them. Public documents have packed-shard URLs and byte ranges. Private Nemotron
+documents have upstream file and row references. Use the receipt to recover the
+exact sample set and reproduce the evaluation locally.
 
 
 ## 7. Submission contract (every gate, in order)
