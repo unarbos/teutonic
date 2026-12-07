@@ -61,3 +61,5 @@
 .dataset-panels .competition-dataset-table tbody th,.dataset-panels .competition-dataset-table tbody td{vertical-align:middle}
 @media(max-width:1099px){.dataset-panels{grid-template-columns:minmax(0,1fr);max-width:980px;margin-inline:auto}.dataset-panels .dataset-table{height:auto}}
 @media(max-width:640px){.dataset-panels{gap:10px;margin-top:10px}}
+
+#eval-coldkey{ text-transform: none; }

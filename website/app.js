@@ -50,15 +50,23 @@
   function cell(row, value, className, title) { var td = document.createElement("td"); td.textContent = value == null ? "--" : value; if (className) td.className = className; if (title) td.title = title; row.appendChild(td); return td; }
   function hotkeyLink(hotkey, head, tail) { var value = String(hotkey || ""), href = TeutonicDashboardV1.taoMarketCapHotkeyUrl(value), node = document.createElement(href ? "a" : "span"); node.textContent = short(value, head, tail); node.title = value ? "Open " + value + " on Tao Market Cap" : ""; if (href) { node.href = href; node.target = "_blank"; node.rel = "noopener"; } return node; }
   function hotkeyCell(row, hotkey) { var td = cell(row, "", "mono", hotkey); td.appendChild(hotkeyLink(hotkey, 4, 4)); return td; }
-  function coldkeyCell(row, coldkey) { var value = String(coldkey || ""), href = TeutonicDashboardV1.taoMarketCapColdkeyUrl(value), td = cell(row, "", "mono", value), node = document.createElement(href ? "a" : "span"); node.textContent = short(value, 4, 4); node.title = value ? "Open " + value + " on Tao Market Cap" : ""; if (href) { node.href = href; node.target = "_blank"; node.rel = "noopener"; } td.appendChild(node); return td; }
+  function coldkeyLink(coldkey, head, tail) {
+    var value = String(coldkey || ""), href = TeutonicDashboardV1.taoMarketCapColdkeyUrl(value), node = document.createElement(href ? "a" : "span");
+    node.textContent = short(value, head, tail); node.title = value ? "Open " + value + " on Tao Market Cap" : "";
+    if (href) { node.href = href; node.target = "_blank"; node.rel = "noopener"; }
+    return node;
+  }
+  function coldkeyCell(row, coldkey) { var td = cell(row, "", "mono", coldkey); td.appendChild(coldkeyLink(coldkey, 4, 4)); return td; }
   function hotkeyText(id, prefix, hotkey, head, tail) { var node = el(id); clear(node); node.title = hotkey || ""; node.appendChild(document.createTextNode(prefix)); node.appendChild(hotkeyLink(hotkey, head, tail)); }
   function emptyRow(body, columns, message) { clear(body); var row = document.createElement("tr"); var td = cell(row, message, "empty-cell"); td.colSpan = columns; body.appendChild(row); }
   function historyDetailKey(item, index) { return String(item.challenge_id || item.upload_id || item.timestamp || "evaluation-" + index); }
   function historySourceScores(item, byCategory) {
-    var view = byCategory ? TeutonicDashboardV1.categoryScoresPresentation(item) : TeutonicDashboardV1.sourceScoresPresentation(item), section = document.createElement("section"), heading = document.createElement("h3"), wrap = document.createElement("div"), table = document.createElement("table"), head = document.createElement("thead"), headRow = document.createElement("tr"), body = document.createElement("tbody");
+    var view = byCategory ? TeutonicDashboardV1.categoryScoresPresentation(item) : TeutonicDashboardV1.sourceScoresPresentation(item);
+    if (!byCategory && !view.count) return null;
+    var section = document.createElement("section"), heading = document.createElement("h3"), wrap = document.createElement("div"), table = document.createElement("table"), head = document.createElement("thead"), headRow = document.createElement("tr"), body = document.createElement("tbody");
     var unit = TeutonicDashboardV1.lossUnit(item), packed = unit === "bits/byte";
     section.className = "history-source-scores"; section.dataset.breakdown = byCategory ? "category" : "dataset"; heading.textContent = (byCategory ? "LOSS BY CATEGORY · " : "LOSS BY DATASET · ") + view.count + " · " + unit; section.appendChild(heading);
-    if (!view.count) { var empty = document.createElement("p"); empty.className = "history-shards-empty"; empty.textContent = byCategory ? item.category_scores_pending ? "CATEGORY LOSS IS BEING PREPARED" : "CATEGORY LOSS UNAVAILABLE FOR THIS EVALUATION" : "PER-DATASET LOSS UNAVAILABLE FOR THIS EVALUATION"; section.appendChild(empty); return section; }
+    if (!view.count) { var empty = document.createElement("p"); empty.className = "history-shards-empty"; empty.textContent = item.category_scores_pending ? "CATEGORY LOSS IS BEING PREPARED" : "CATEGORY LOSS UNAVAILABLE FOR THIS EVALUATION"; section.appendChild(empty); return section; }
     wrap.className = "history-source-score-wrap"; table.className = "history-source-score-table";
     [byCategory ? "CATEGORY" : "DATASET", "KING LOSS", "CHALL LOSS"].concat(packed ? ["HORIZON LOSS", "DEFICIT REDUCTION"] : ["Δ"]).concat([byCategory ? "DOCUMENTS" : "N"]).forEach(function(label) { var th = document.createElement("th"); th.textContent = label; if (label === "Δ") th.title = "King loss minus challenger loss"; if (label === "DEFICIT REDUCTION") th.title = "Byte-weighted reduction in max(model loss − Horizon loss, 0); positive favors the challenger"; headRow.appendChild(th); });
     head.appendChild(headRow); table.appendChild(head);
@@ -66,7 +74,7 @@
     table.appendChild(body); wrap.appendChild(table); section.appendChild(wrap); return section;
   }
   function historyShardRow(item, index, detailKey) {
-    var view = TeutonicDashboardV1.shardPresentation(item), uploadFailure = TeutonicDashboardV1.uploadFailurePresentation(item), run = TeutonicDashboardV1.evaluationHistoryMetricsPresentation(item), decision = TeutonicDashboardV1.decisionPresentation(item), row = document.createElement("tr"), td = cell(row, "", "history-shards-cell"), panel = document.createElement("div"), reason = document.createElement("div"), reasonLabel = document.createElement("strong"), reasonCopy = document.createElement("div"), reasonSummary = document.createElement("p"), reasonDetail = document.createElement("span"), heading = document.createElement("strong"), detailType = uploadFailure ? "Upload failure" : "Evaluation";
+    var view = TeutonicDashboardV1.shardPresentation(item), uploadFailure = TeutonicDashboardV1.uploadFailurePresentation(item), run = TeutonicDashboardV1.evaluationHistoryMetricsPresentation(item), decision = TeutonicDashboardV1.decisionPresentation(item), row = document.createElement("tr"), td = cell(row, "", "history-shards-cell"), panel = document.createElement("div"), reason = document.createElement("div"), reasonLabel = document.createElement("strong"), reasonCopy = document.createElement("div"), reasonSummary = document.createElement("p"), reasonDetail = document.createElement("span"), detailType = uploadFailure ? "Upload failure" : "Evaluation";
     row.className = "history-shards-row"; row.id = "history-shards-" + detailKey.replace(/[^a-zA-Z0-9_-]/g, "") + "-" + index; row.hidden = !historyExpandedDetails.has(detailKey); row.setAttribute("role", "region"); row.setAttribute("aria-label", detailType + " details for " + (item.challenge_id || item.upload_id || index + 1)); td.colSpan = 11; panel.className = "history-shards-panel";
     reason.className = "history-decision " + decision.kind; reasonLabel.textContent = decision.label; reasonSummary.textContent = decision.summary; reasonDetail.textContent = decision.detail; reasonCopy.appendChild(reasonSummary); if (decision.detail) reasonCopy.appendChild(reasonDetail); reason.appendChild(reasonLabel); reason.appendChild(reasonCopy); panel.appendChild(reason);
     if (uploadFailure) {
@@ -90,11 +98,12 @@
       verification.appendChild(count); verification.appendChild(link); panel.appendChild(verification);
     }
     panel.appendChild(historySourceScores(item, true));
-    panel.appendChild(historySourceScores(item));
-    var shardSummary = document.createElement("div"); shardSummary.className = "history-shards-summary";
-    heading.className = "history-shards-heading"; heading.textContent = "SHARDS USED · " + number(view.count); shardSummary.appendChild(heading); panel.appendChild(shardSummary);
-    if (!view.count) { var empty = document.createElement("p"); empty.className = "history-shards-empty"; empty.textContent = "SHARD DATA UNAVAILABLE FOR THIS EVALUATION"; panel.appendChild(empty); }
+    var datasetScores = historySourceScores(item, false);
+    if (datasetScores) panel.appendChild(datasetScores);
     if (view.count) {
+      var shardSummary = document.createElement("div"); shardSummary.className = "history-shards-summary";
+      var heading = document.createElement("strong"); heading.className = "history-shards-heading";
+      heading.textContent = "SHARDS USED · " + number(view.count); shardSummary.appendChild(heading); panel.appendChild(shardSummary);
       var download = document.createElement("button"); download.type = "button"; download.className = "history-shards-download"; download.textContent = "DOWNLOAD SHARD LIST (.TXT)";
       download.addEventListener("click", function () {
         var evaluationId = String(item.challenge_id || item.timestamp || "evaluation-" + (index + 1));
@@ -445,7 +454,8 @@
         || new Date(b.dashboard.updated_at || b.dashboard.generated_at || 0) - new Date(a.dashboard.updated_at || a.dashboard.generated_at || 0);
     });
     var selected = active[0], d = selected ? selected.dashboard : (sources.find(function (source) { return source.key === "main"; }) || {}).dashboard || {}, ev = d.current_eval;
-    var service = d.service_status || {}, card = el("eval-card"), provisionalNode = el("eval-provisional");
+    var service = d.service_status || {}, card = el("eval-card"), provisionalNode = el("eval-provisional"), coldkeyNode = el("eval-coldkey");
+    coldkeyNode.hidden = !ev;
     text("validator-phase", "VALIDATOR " + String(service.validator_phase || "--").toUpperCase());
     if (!ev) {
       var next = globalQueueRows()[0];
@@ -462,6 +472,8 @@
     text("eval-lcb-meta", provisional.available ? number(provisional.sequences) + " PAIRED · " + number(provisional.bootstraps) + " BOOTSTRAPS · UPDATES AT 10% OF PAIRED SCORING" : "WAITING FOR FIRST 10% OF PAIRED SCORING");
     card.dataset.active = "true";
     hotkeyText("eval-title", selected.key.toUpperCase() + " · HOTKEY ", ev.hotkey, 16, 8); el("eval-title").title = ev.hotkey || "";
+    coldkeyNode.textContent = "COLDKEY ";
+    coldkeyNode.appendChild(coldkeyLink(ev.coldkey, 16, 8));
     text("eval-meta", "UID " + ev.uid + " · MODEL SHA256 " + short(ev.model_digest, 12, 6) + " · " + number(ev.elapsed_seconds) + "S ELAPSED");
     var stageLabel = ev.stage === "reference_scoring" ? "HORIZON SCORING" : ev.stage === "paired_scoring" ? "KING / CHALLENGER SCORING" : String(ev.stage || "PROCESSING").replaceAll("_", " ");
     el("eval-meta").title = ev.model_digest || ""; text("eval-stage", stageLabel);

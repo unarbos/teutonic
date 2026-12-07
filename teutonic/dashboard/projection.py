@@ -23,6 +23,7 @@ DASHBOARD_LOCK_ID = 6_082_759_349_011_801
 _CATEGORY_SCORE_CACHE: OrderedDict[tuple, list[dict[str, Any]]] = OrderedDict()
 _CATEGORY_SCORE_CACHE_LIMIT = 4096
 _CATEGORY_AUDITS_PER_POLL = 2000
+_CATEGORY_AUDITS_PER_QUERY = 400
 _CATEGORY_QUERY_TIMEOUT_MS = 10000
 log = logging.getLogger(__name__)
 
@@ -154,6 +155,28 @@ def _source_scores(value: Any) -> list[dict[str, Any]]:
     return scores
 
 
+def _read_category_audits(cursor, evaluation_ids, timeout_ms):
+    # A timeout rolls back this savepoint and restores the outer snapshot's
+    # statement timeout. Successful reads restore the timeout explicitly.
+    with cursor.connection.transaction():
+        previous_timeout = cursor.execute("SHOW statement_timeout").fetchone()["statement_timeout"]
+        cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(timeout_ms),))
+        audits = cursor.execute(
+            """
+            SELECT evaluation_id,
+                   verdict_summary -> 'sample_results' AS samples,
+                   verdict_summary -> 'dataset_identity' AS dataset_identity,
+                   COALESCE(verdict_summary -> 'shards_used',
+                            verdict_summary #> '{dataset,shards_used}') AS shards_used
+              FROM control_plane.evaluations
+             WHERE evaluation_id = ANY(%s)
+            """,
+            (evaluation_ids,),
+        ).fetchall()
+        cursor.execute("SELECT set_config('statement_timeout', %s, true)", (previous_timeout,))
+    return {row["evaluation_id"]: row for row in audits}
+
+
 def _category_score_rows(
     cursor, rows, *, competition: str = "unknown"
 ) -> dict[tuple, list[dict[str, Any]]]:
@@ -167,70 +190,48 @@ def _category_score_rows(
             result[identity] = _CATEGORY_SCORE_CACHE[key]
         else:
             pending.append((row, identity, key))
-    # Fetch at most two audit blobs per competition and poll. Old evaluations
-    # backfill gradually; cached scores and the rest of the dashboard stay ready.
-    batch = pending[:_CATEGORY_AUDITS_PER_POLL]
-    log.debug(
-        "Category loss cache | competition=%s evaluations=%d hits=%d pending=%d cache_entries=%d",
-        competition, len(rows), len(result), len(pending), len(_CATEGORY_SCORE_CACHE),
-    )
-    if not batch:
+    if not pending:
         return result
-    query_started = monotonic()
+
+    # The score index is newest first. Bound both the private audit data returned
+    # by any one query and the time spent backfilling each competition per poll.
+    started = monotonic()
+    deadline = started + _CATEGORY_QUERY_TIMEOUT_MS / 1000
+    batch_size = _CATEGORY_AUDITS_PER_QUERY
+    cap = min(len(pending), _CATEGORY_AUDITS_PER_POLL)
+    processed = ready = 0
+    while processed < cap:
+        remaining_ms = math.ceil((deadline - monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        batch = pending[processed : min(cap, processed + batch_size)]
+        # Leave time for a smaller retry if several large audits time out together.
+        timeout_ms = max(1, remaining_ms // 2) if len(batch) > 1 else remaining_ms
+        try:
+            audits = _read_category_audits(cursor, [row["evaluation_id"] for row, _, _ in batch], timeout_ms)
+        except QueryCanceled:
+            log.warning("Category loss timeout | competition=%s requested=%d timeout_ms=%d",
+                        competition, len(batch), timeout_ms)
+            if len(batch) == 1:
+                break
+            batch_size = len(batch) // 2
+            continue
+        for row, identity, key in batch:
+            audit = audits.get(row["evaluation_id"], {})
+            scores = _source_scores(category_scores_from_samples(
+                audit.get("samples"), audit.get("dataset_identity"), audit.get("shards_used")
+            ))
+            result[identity] = scores
+            ready += bool(scores)
+            _CATEGORY_SCORE_CACHE[key] = scores
+            while len(_CATEGORY_SCORE_CACHE) > _CATEGORY_SCORE_CACHE_LIMIT:
+                _CATEGORY_SCORE_CACHE.popitem(last=False)
+        processed += len(batch)
     log.info(
-        "Category loss fetch | competition=%s requested=%d cached=%d pending=%d timeout_ms=%d",
-        competition, len(batch), len(result), len(pending), _CATEGORY_QUERY_TIMEOUT_MS,
-    )
-    try:
-        # A timeout rolls back only this savepoint, preserving the dashboard's
-        # outer snapshot and its original statement timeout.
-        with cursor.connection.transaction():
-            previous_timeout = cursor.execute("SHOW statement_timeout").fetchone()[
-                "statement_timeout"
-            ]
-            cursor.execute("SELECT set_config('statement_timeout', %s, true)",
-                           (str(_CATEGORY_QUERY_TIMEOUT_MS),))
-            audits = cursor.execute(
-                """
-                SELECT evaluation_id,
-                       verdict_summary -> 'sample_results' AS samples,
-                       verdict_summary -> 'dataset_identity' AS dataset_identity,
-                       COALESCE(verdict_summary -> 'shards_used',
-                                verdict_summary #> '{dataset,shards_used}') AS shards_used
-                  FROM control_plane.evaluations
-                 WHERE evaluation_id = ANY(%s)
-                """,
-                ([row["evaluation_id"] for row, _identity, _key in batch],),
-            ).fetchall()
-            cursor.execute("SELECT set_config('statement_timeout', %s, true)",
-                           (previous_timeout,))
-    except QueryCanceled:
-        log.warning(
-            "Category loss timeout | competition=%s requested=%d postgres_ms=%.1f "
-            "timeout_ms=%d cached=%d pending=%d; publishing cached scores and retrying later",
-            competition, len(batch), (monotonic() - query_started) * 1000,
-            _CATEGORY_QUERY_TIMEOUT_MS, len(result), len(pending),
-        )
-        return result
-    query_ms = (monotonic() - query_started) * 1000
-    aggregate_started = monotonic()
-    ready = 0
-    by_id = {row["evaluation_id"]: row for row in audits}
-    for row, identity, key in batch:
-        audit = by_id.get(row["evaluation_id"], {})
-        scores = _source_scores(category_scores_from_samples(
-            audit.get("samples"), audit.get("dataset_identity"), audit.get("shards_used")
-        ))
-        result[identity] = scores
-        ready += bool(scores)
-        _CATEGORY_SCORE_CACHE[key] = scores
-        while len(_CATEGORY_SCORE_CACHE) > _CATEGORY_SCORE_CACHE_LIMIT:
-            _CATEGORY_SCORE_CACHE.popitem(last=False)
-    log.info(
-        "Category loss backfill | competition=%s fetched=%d ready=%d unavailable=%d "
-        "pending=%d postgres_ms=%.1f aggregate_ms=%.1f cache_entries=%d",
-        competition, len(audits), ready, len(batch) - ready, len(pending) - len(batch),
-        query_ms, (monotonic() - aggregate_started) * 1000, len(_CATEGORY_SCORE_CACHE),
+        "Category loss backfill | competition=%s processed=%d ready=%d unavailable=%d "
+        "pending=%d elapsed_ms=%.1f cache_entries=%d",
+        competition, processed, ready, processed - ready, len(pending) - processed,
+        (monotonic() - started) * 1000, len(_CATEGORY_SCORE_CACHE),
     )
     return result
 
