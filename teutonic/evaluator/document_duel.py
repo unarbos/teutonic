@@ -383,5 +383,5 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
             loss / (math.log(2) * doc.byte_length)
             for loss, doc in zip(losses, documents, strict=True)
         ]
-    verdict["sample_receipt"] = sample_receipt(dataset, documents)
+    verdict["sample_receipt"] = sample_receipt(dataset, documents, on_progress=progress.receipt_written)
     return verdict, metadata, workers

@@ -192,6 +192,8 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
         checkpoints = [e for e in events if e['phase'] == 'paired_scoring' and 'provisional_lcb' in e]
         assert len(checkpoints) > 1
         assert checkpoints[-1]['percent'] == 100
+        receipt_events = [e for e in events if e['phase'] == 'building_receipt']
+        assert [(e['done'], e['total']) for e in receipt_events] == [(0, size), (size, size)]
         assert checkpoints[-1]['provisional_lcb'] == verdict['lcb']
         assert checkpoints[-1]['provisional_mu_hat'] == verdict['mu_hat']
         for event in checkpoints:

@@ -56,3 +56,8 @@ class DocumentProgress:
             self.paired_done = count
             self.provisional.update(provisional)
             self({"phase": "paired_scoring"})
+
+    def receipt_written(self, count):
+        # Scoring is complete; done/total now describe rows written in the receipt phase.
+        self.emit({**self.provisional, "phase": "building_receipt", "done": count,
+                   "total": self.total, "percent": 100.0})

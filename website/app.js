@@ -466,7 +466,9 @@
       else text("eval-meta", notes.length ? "WAITING FOR ALL COMPETITION PUBLICATIONS" : "THE VALIDATOR IS READY FOR THE NEXT MODEL");
       text("eval-stage", "WAITING"); text("eval-percent", "0%"); el("eval-progress").style.width = "0%"; return;
     }
-    var pct = finite(ev.percent); if (pct == null && finite(ev.total) > 0) pct = finite(ev.progress) / finite(ev.total) * 100; pct = Math.max(0, Math.min(100, pct || 0));
+    var pct = ev.stage === "building_receipt" ? null : finite(ev.percent);
+    if (pct == null && finite(ev.total) > 0) pct = finite(ev.progress) / finite(ev.total) * 100;
+    pct = Math.max(0, Math.min(100, pct || 0));
     var provisional = TeutonicDashboardV1.currentEvaluationPresentation(ev);
     provisionalNode.hidden = false; text("eval-mu-hat", metric(provisional.muHat)); text("eval-lcb", metric(provisional.lcb)); text("eval-delta", metric(provisional.threshold));
     text("eval-lcb-meta", provisional.available ? number(provisional.sequences) + " PAIRED · " + number(provisional.bootstraps) + " BOOTSTRAPS · UPDATES AT 10% OF PAIRED SCORING" : "WAITING FOR FIRST 10% OF PAIRED SCORING");
@@ -475,10 +477,14 @@
     coldkeyNode.textContent = "COLDKEY ";
     coldkeyNode.appendChild(coldkeyLink(ev.coldkey, 16, 8));
     text("eval-meta", "UID " + ev.uid + " · MODEL SHA256 " + short(ev.model_digest, 12, 6) + " · " + number(ev.elapsed_seconds) + "S ELAPSED");
-    var stageLabel = ev.stage === "reference_scoring" ? "HORIZON SCORING" : ev.stage === "paired_scoring" ? "KING / CHALLENGER SCORING" : String(ev.stage || "PROCESSING").replaceAll("_", " ");
-    el("eval-meta").title = ev.model_digest || ""; text("eval-stage", stageLabel);
-    var scoringPhase = ev.stage === "reference_scoring" ? " HORIZON DOCUMENTS" : ev.stage === "paired_scoring" ? " PAIRED DOCUMENTS" : "";
-    text("eval-percent", pct.toFixed(0) + "% · " + number(ev.progress) + "/" + number(ev.total) + scoringPhase); el("eval-progress").style.width = pct + "%";
+    var labels = {
+      reference_scoring: ["HORIZON SCORING", " HORIZON DOCUMENTS"],
+      paired_scoring: ["KING / CHALLENGER SCORING", " PAIRED DOCUMENTS"],
+      building_receipt: ["BUILDING RECEIPT", " RECEIPT ROWS"]
+    };
+    var phase = Object.hasOwn(labels, ev.stage) ? labels[ev.stage] : [String(ev.stage || "PROCESSING").replaceAll("_", " "), ""];
+    el("eval-meta").title = ev.model_digest || ""; text("eval-stage", phase[0]);
+    text("eval-percent", pct.toFixed(0) + "% · " + number(ev.progress) + "/" + number(ev.total) + phase[1]); el("eval-progress").style.width = pct + "%";
   }
   function renderSharedEvaluation() { renderQueue(); renderEvaluation(); }
   function scheduleSharedRender() {

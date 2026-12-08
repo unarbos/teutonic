@@ -5,13 +5,13 @@ import hashlib
 import io
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import numpy as np
 
 from .packed_text import BUCKETS, IndexPages, Partition, canonical, digest, relative_path
-
 
 PUBLIC_ORIGINS = {
     "dataset": "https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/",
@@ -42,58 +42,86 @@ class PrivateProvenance:
                 raise ValueError("private provenance partition mismatch")
             self.entries[path] = entry
 
-    def locator(self, doc, path):
+    def locators(self, path, docs):
         entry = self.entries[path]
+        obj = entry["object"]
+        if (any(doc.shard_id != obj["shard_id"] for doc in docs)
+                or obj["document_count"] != self.dataset.objects[path]["document_count"]):
+            raise ValueError("private provenance alignment mismatch")
         if path not in self.parts:
-            obj = entry["object"]
-            if obj["shard_id"] != doc.shard_id or obj["document_count"] != self.dataset.objects[path]["document_count"]:
-                raise ValueError("private provenance alignment mismatch")
             self.parts[path] = Partition(self.dataset.reader, obj, pages=self.pages,
-                                        dtype=np.dtype([("source_row", "<u8"), ("char_count", "<u8")]))
-        row = self.parts[path].row(doc.row)
+                                         dtype=np.dtype([("source_row", "<u8"), ("char_count", "<u8")]))
+        rows = self.parts[path].rows([doc.row for doc in docs])
         src = self.sources[entry["source"]]
         repo, revision = src["source_repo"], src["source_revision"]
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError("invalid upstream source")
         file = relative_path(entry["source_file"])
         identity = {"source_repo": repo, "source_revision": revision, "source_file": file,
-                    "source_row": int(row["source_row"]), "text_column": src["text_column"],
-                    "rendering_policy": src["rendering_policy"]}
+                    "text_column": src["text_column"], "rendering_policy": src["rendering_policy"]}
         if "source_filter" in src:
             identity["source_filter"] = src["source_filter"]
-        if digest(identity) != doc.doc_id:
-            raise ValueError("private source locator differs from sampled document ID")
-        return {"repo": repo, "revision": revision, "file": file, "row": int(row["source_row"]),
-                "text_column": src["text_column"], "url": f"https://huggingface.co/datasets/{repo}/blob/{revision}/{quote(file)}"}
+        url = f"https://huggingface.co/datasets/{repo}/blob/{revision}/{quote(file)}"
+        result = []
+        for doc, row in zip(docs, rows, strict=True):
+            source_row = int(row["source_row"])
+            if digest({**identity, "source_row": source_row}) != doc.doc_id:
+                raise ValueError("private source locator differs from sampled document ID")
+            result.append({"repo": repo, "revision": revision, "file": file, "row": source_row,
+                           "text_column": src["text_column"], "url": url})
+        return result
 
 
-def sample_receipt(dataset, documents):
+def _receipt_batch(dataset, docs, offset, counts, private, pool):
+    records = []
+    partitions = defaultdict(list)
+    for i, doc in enumerate(docs):
+        if dataset.sources:
+            name, path = doc.partition.split("/", 1)
+            source = dataset.sources[name]
+        else:
+            source, path = dataset, doc.partition
+            name = source.reader.prefix.rstrip("/")
+        counts[name] += 1
+        record = {"sample": offset + i + 1, "source_id": name, "release_sha256": source.pin["sha256"],
+                  "dataset": doc.dataset, "split": doc.category, "doc_id": doc.doc_id,
+                  "length_bucket": next(label for label, lo, hi, _ in BUCKETS if lo <= doc.original_mimo_token_count <= hi),
+                  "utf8_bytes": doc.byte_length, "text_sha256": doc.text_sha256}
+        records.append(record)
+        bucket = source.pin["bucket"]
+        if bucket == "dataset-priv":
+            if name not in private:
+                private[name] = PrivateProvenance(source)
+            partitions[name, path].append(i)
+        else:
+            shard = relative_path(source.texts[doc.shard_id]["path"])
+            record["packed"] = {"url": PUBLIC_ORIGINS[bucket] + quote(source.reader.prefix + shard),
+                                "byte_offset": doc.byte_offset, "byte_length": doc.byte_length}
+            record["index"] = {"url": PUBLIC_ORIGINS[bucket] + quote(source.reader.prefix + path), "row": doc.row}
+
+    # One task per partition in this window; only the caller assembles the ordered records.
+    pending = [(indices, pool.submit(private[name].locators, path, [docs[i] for i in indices]))
+               for (name, path), indices in partitions.items()]
+    for indices, future in pending:
+        for i, locator in zip(indices, future.result(), strict=True):
+            records[i]["upstream"] = locator
+    return records
+
+
+def sample_receipt(dataset, documents, *, on_progress=None):
     counts, private = Counter(), {}
     buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0, compresslevel=4) as stream:
-        for i, doc in enumerate(documents, 1):
-            if dataset.sources:
-                name, path = doc.partition.split("/", 1)
-                source = dataset.sources[name]
-            else:
-                source, path = dataset, doc.partition
-                name = source.reader.prefix.rstrip("/")
-            counts[name] += 1
-            record = {"sample": i, "source_id": name, "release_sha256": source.pin["sha256"],
-                      "dataset": doc.dataset, "split": doc.category, "doc_id": doc.doc_id,
-                      "length_bucket": next(label for label, lo, hi, _ in BUCKETS if lo <= doc.original_mimo_token_count <= hi),
-                      "utf8_bytes": doc.byte_length, "text_sha256": doc.text_sha256}
-            bucket = source.pin["bucket"]
-            if bucket == "dataset-priv":
-                if name not in private:
-                    private[name] = PrivateProvenance(source)
-                record["upstream"] = private[name].locator(doc, path)
-            else:
-                shard = relative_path(source.texts[doc.shard_id]["path"])
-                record["packed"] = {"url": PUBLIC_ORIGINS[bucket] + quote(source.reader.prefix + shard),
-                                    "byte_offset": doc.byte_offset, "byte_length": doc.byte_length}
-                record["index"] = {"url": PUBLIC_ORIGINS[bucket] + quote(source.reader.prefix + path), "row": doc.row}
-            stream.write(canonical(record) + b"\n")
+    if on_progress is not None:
+        on_progress(0)
+    with (gzip.GzipFile(fileobj=buf, mode="wb", mtime=0, compresslevel=4) as stream,
+          ThreadPoolExecutor(max_workers=128, thread_name_prefix="receipt-read") as pool):
+        for start in range(0, len(documents), 256):
+            docs = documents[start:start + 256]
+            records = _receipt_batch(dataset, docs, start, counts, private, pool)
+            for record in records:
+                stream.write(canonical(record) + b"\n")
+            if on_progress is not None:
+                on_progress(start + len(records))
     body = buf.getvalue()
     return {"metadata": {"schema_version": 1, "documents": len(documents), "sources": dict(counts),
                          "sha256": hashlib.sha256(body).hexdigest()},

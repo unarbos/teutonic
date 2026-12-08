@@ -73,3 +73,9 @@ def test_two_stage_progress_and_lcb_survive_worker_events_and_heartbeats():
     while not events.empty():
         percentages.append(events.get()['percent'])
     assert percentages == sorted(percentages)
+    progress.receipt_written(3)
+    namespace['on_phase']({**record.progress, 'heartbeat_at': time.time()})
+    saved = _bounded_progress(record.progress)
+    assert saved['phase'] == 'building_receipt'
+    assert (saved['completed_sequences'], saved['requested_sequences'], saved['percent']) == (3, 8, 100)
+    assert saved['provisional_n_sequences'] == 8

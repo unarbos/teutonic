@@ -35,4 +35,19 @@ const invalid = snapshot(); invalid.competitions.push(invalid.competitions[0]);
 assert.throws(() => api.validateLive(invalid));
 const doubleActive = snapshot(); doubleActive.competitions[0].current_eval = identity;
 assert.throws(() => api.validateLive(doubleActive));
+
+// The scoring checkpoint stays at 100%; the active card displays receipt rows instead.
+const app = require("node:fs").readFileSync(require.resolve("../../website/app.js"), "utf8");
+const render = app.slice(app.indexOf("  function renderEvaluation()"), app.indexOf("  function renderSharedEvaluation()"));
+const nodes = {};
+const el = id => (nodes[id] ||= {dataset: {}, style: {}, appendChild() {}});
+const ev = {stage: "building_receipt", progress: 256, total: 1024, percent: 100};
+require("node:vm").runInNewContext(render + "\nrenderEvaluation();", {
+    evaluationSources: () => [{key: "main4", dashboard: {current_eval: ev}}],
+    el, text: (id, value) => { el(id).textContent = value; }, finite: Number, number: String,
+    metric: String, short: String, hotkeyText() {}, coldkeyLink() {}, TeutonicDashboardV1: api
+});
+assert.equal(el("eval-stage").textContent, "BUILDING RECEIPT");
+assert.equal(el("eval-percent").textContent, "25% · 256/1024 RECEIPT ROWS");
+assert.equal(el("eval-progress").style.width, "25%");
 console.log("dashboard live contract tests passed");
