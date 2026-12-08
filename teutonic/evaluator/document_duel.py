@@ -31,6 +31,8 @@ from teutonic.evaluator.mimo_pool import MiMoPool
 from teutonic.evaluator.text_pipeline import TextTokenizer, prepared_batches
 from teutonic.evaluator.text_prefetch import prefetched_text_batches
 from teutonic.evaluator.text_sampling import (
+    MAX_CANDIDATE_TEXT_WORKERS,
+    MAX_DOCUMENT_BYTES,
     prefetched_document_batches,
     sample_document_batches,
     sampling_metadata,
@@ -150,9 +152,8 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
     progress = DocumentProgress(0, on_phase, token_budget=effective_token_budget(req.packed_dataset))
     on_phase = progress
     on_phase({"phase": "dataset_loading"})
-    # 64 index readers and 16 text-prefetch readers share this client. Leave
-    # headroom so completed requests can reuse connections instead of discarding them.
-    reader = DatasetReader(read_client(max_pool_connections=96))
+    # Retain connections for up to 64 index, 128 candidate and 16 selected-text readers.
+    reader = DatasetReader(read_client(max_pool_connections=64 + MAX_CANDIDATE_TEXT_WORKERS + 16))
     mix = req.packed_dataset
     dataset = PackedDataset(reader, mix["dataset"], text_cache=cache_dir)
     catalog = resolve_catalog(dataset, reader.json(mix["sampling"]))
@@ -191,7 +192,7 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
                 backend=os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken"),
             )
             horizon_tokenizer = TextTokenizer(horizon, backend=os.environ.get("TEUTONIC_REFERENCE_TOKENIZER_BACKEND", "gigatoken"))
-        if doc.byte_length > 64 * 1024 * 1024:
+        if doc.byte_length > MAX_DOCUMENT_BYTES:
             return None
         text = dataset.text(doc)
         tokens = sampling_tokenizer.encode([text])[0]
@@ -203,8 +204,9 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
         measured_sequences[doc.doc_id] = tokens
         return len(tokens)
 
+    candidate_workers = int(os.environ.get("TEUTONIC_CANDIDATE_TEXT_WORKERS", MAX_CANDIDATE_TEXT_WORKERS))
     batches = sample_document_batches(dataset, catalog, mix, base.dataset_seed(req), summaries=summaries,
-                                      measure_tokens=measure_tokens)
+                                      measure_tokens=measure_tokens, candidate_text_workers=candidate_workers)
     runtime = runtime_identity()
     reference_runtime = reference_runtime_identity()
     if len(base._gpu_ids) != 8 or len(set(base._gpu_ids)) != 8:

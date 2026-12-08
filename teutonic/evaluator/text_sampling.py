@@ -24,11 +24,39 @@ from teutonic.evaluation.packed_text import (
 )
 
 
+MAX_CANDIDATE_TEXT_WORKERS = 128
+MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
+
+
+def _prefetch_candidates(dataset, documents, pool, workers):
+    """Stage verified text on disk. Deliver read errors only for consumed draws."""
+    def fetch(doc):
+        if 0 < doc.byte_length <= MAX_DOCUMENT_BYTES:
+            dataset.text(doc)
+        return doc
+
+    batch = []
+    batch_bytes = 0
+    for doc in documents:
+        if batch and (len(batch) == workers or batch_bytes + doc.byte_length > MAX_DOCUMENT_BYTES):
+            yield from pool.map(fetch, batch)
+            batch = []
+            batch_bytes = 0
+        batch.append(doc)
+        batch_bytes += doc.byte_length
+    yield from pool.map(fetch, batch)
+
+
 def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_documents=256,
-                            candidate_batch_size=64, index_workers=64, measure_tokens=None):
+                            candidate_batch_size=None, index_workers=64, measure_tokens=None,
+                            candidate_text_workers=0):
     """Yield accepted documents in category/bucket/draw order, without a final shuffle."""
-    if min(candidate_batch_size, batch_documents) < 1 or not 1 <= index_workers <= 64:
+    if batch_documents < 1 or (candidate_batch_size is not None and candidate_batch_size < 1) or not 1 <= index_workers <= 64:
         raise ValueError("invalid sampling read bounds")
+    if not 0 <= candidate_text_workers <= MAX_CANDIDATE_TEXT_WORKERS:
+        raise ValueError(f"candidate text workers must be between 0 and {MAX_CANDIDATE_TEXT_WORKERS}")
+    if candidate_text_workers and dataset.text_cache is None:
+        raise ValueError("candidate text prefetch requires a disk cache")
     validate_mix(mix)
     if mix["dataset"] != dataset.pin or catalog.get("dataset") != dataset.pin:
         raise ValueError("dataset/catalog/mix pins differ")
@@ -55,6 +83,9 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
         category, targets = item
         document_ids = set()
         measured = category["dataset"] in ESTIMATED_DATASETS
+        draw_limit = candidate_batch_size
+        if draw_limit is None:
+            draw_limit = max(64, candidate_text_workers) if measured else 64
         if measured and measure_tokens is None:
             raise ValueError("Estimated-length sampling requires actual MiMo tokenization")
         rng = np.random.default_rng(category_seed(seed, f"documents|{category['dataset']}|{category['category']}"))
@@ -94,7 +125,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
                 # Keep lookahead small: sparse MIX categories can finish after a
                 # handful of rows scattered across a very large partition set.
                 references, states = [], []
-                batch_size = min(candidate_batch_size, population - len(used),
+                batch_size = min(draw_limit, population - len(used),
                                  max(1, (target - tokens) // minimum + 1))
                 while len(references) < batch_size:
                     ordinal = int(rng.integers(population))
@@ -107,7 +138,10 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
                     references.append((row["path"], row["lo"] + ordinal - before))
                     states.append(copy.deepcopy(rng.bit_generator.state))
                 finished = False
-                for doc, state in zip(dataset.documents(references, reads), states, strict=True):
+                candidates = dataset.documents(references, reads)
+                if measured and candidate_text_workers:
+                    candidates = _prefetch_candidates(dataset, candidates, text_reads, candidate_text_workers)
+                for doc, state in zip(candidates, states, strict=True):
                     length = doc.original_mimo_token_count
                     if not minimum <= length <= maximum:
                         raise ValueError("catalog does not match index length bucket")
@@ -144,7 +178,10 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
     # One category at a time keeps streaming order independent of request timing.
     # Its candidate reads still share the full bounded index executor.
     group, document_ids = [], set()
-    with ThreadPoolExecutor(max_workers=index_workers) as reads:
+    with (
+        ThreadPoolExecutor(max_workers=index_workers) as reads,
+        ThreadPoolExecutor(max_workers=max(1, candidate_text_workers), thread_name_prefix="candidate-text") as text_reads,
+    ):
         for item in category_targets(mix):
             for doc in sample_category(item):
                 if doc.doc_id in document_ids:

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import random
+import threading
 from dataclasses import asdict, replace
 
 import numpy as np
@@ -30,6 +31,7 @@ from teutonic.evaluator.text_sampling import (
     prefetched_document_batches,
     sample_document_batches,
     sample_documents,
+    sampling_metadata,
 )
 
 
@@ -133,7 +135,7 @@ def test_parallel_sampling_preserves_previous_membership(seed, budget, expected,
     assert digest([asdict(d) for d in legacy_order]) == expected
 
 
-def test_small_quota_does_not_prefetch_thousands_of_unused_index_rows(monkeypatch):
+def test_small_quota_does_not_prefetch_thousands_of_unused_index_rows(monkeypatch, tmp_path):
     _, dataset, catalog, mix = fixture()
     template = dataset.document(catalog['partitions'][0]['path'], 0)
     for row in catalog['partitions']:
@@ -155,6 +157,21 @@ def test_small_quota_does_not_prefetch_thousands_of_unused_index_rows(monkeypatc
     requested.clear()
     assert sample_documents(dataset, catalog, mix, 123, candidate_batch_size=2048) == selected
     assert sum(requested) > 1000
+
+    # Estimated lengths need enough candidate descriptors to feed all text readers.
+    monkeypatch.setattr("teutonic.evaluator.text_sampling.ESTIMATED_DATASETS", {"test"})
+    monkeypatch.setattr(dataset, "text", lambda doc: "cached candidate")
+    dataset.text_cache = tmp_path
+    expected = sample_documents(dataset, catalog, mix, 123, measure_tokens=lambda doc: doc.original_mimo_token_count)
+    for workers in (64, 128):
+        requested.clear()
+        summaries = []
+        batches = sample_document_batches(dataset, catalog, mix, 123, summaries=summaries,
+                                          measure_tokens=lambda doc: doc.original_mimo_token_count,
+                                          candidate_text_workers=workers)
+        docs = [doc for batch in batches for doc in batch]
+        assert max(requested) == workers
+        assert (docs, sampling_metadata(docs, summaries)) == expected
 
 
 def test_grouped_index_reads_overlap_and_restore_request_order(monkeypatch):
@@ -194,6 +211,65 @@ def test_stream_yields_before_finishing_selection():
     expected, metadata = sample_documents(dataset, catalog, mix, 123)
     assert documents == expected
     assert summaries == metadata['categories']
+
+
+@pytest.mark.parametrize("workers", [8, 64, 128])
+def test_candidate_prefetch_overlaps_reads_and_replays_serial_draws(tmp_path, monkeypatch, workers):
+    from teutonic.evaluator import text_sampling
+
+    _, dataset, catalog, mix = fixture()
+    monkeypatch.setattr(text_sampling, "ESTIMATED_DATASETS", {"test"})
+    considered = []
+
+    def measure(doc):
+        considered.append(doc.doc_id)
+        dataset.text(doc)
+        # Reject the first draw, then fill each quota with one whole document.
+        return None if len(considered) == 1 else mix["token_budget"]
+
+    expected = sample_documents(dataset, catalog, mix, 123, measure_tokens=measure)
+    serial_order = considered.copy()
+    considered.clear()
+    dataset.text_cache = tmp_path
+    read = dataset.text
+    second_finished = threading.Event()
+
+    def delayed_read(doc):
+        if doc.doc_id == serial_order[0]:
+            assert second_finished.wait(5), "candidate reads ran serially"
+        if doc.doc_id not in serial_order:
+            raise ValueError("unneeded speculative read failed")
+        text = read(doc)
+        if doc.doc_id == serial_order[1]:
+            second_finished.set()
+        return text
+
+    monkeypatch.setattr(dataset, "text", delayed_read)
+    summaries = []
+    batches = sample_document_batches(dataset, catalog, mix, 123, summaries=summaries,
+                                      measure_tokens=measure, candidate_text_workers=workers)
+    documents = [doc for batch in batches for doc in batch]
+    assert considered == serial_order
+    assert (documents, sampling_metadata(documents, summaries)) == expected
+
+
+def test_candidate_prefetch_bounds_large_reads_before_tokenization(monkeypatch):
+    from types import SimpleNamespace
+    from teutonic.evaluator import text_sampling
+
+    monkeypatch.setattr(text_sampling, "MAX_DOCUMENT_BYTES", 10)
+    docs = [SimpleNamespace(byte_length=n) for n in (4, 5, 6, 11, 2)]
+    groups, fetched = [], []
+
+    class Pool:
+        def map(self, fetch, batch):
+            groups.append([doc.byte_length for doc in batch])
+            return map(fetch, batch)
+
+    dataset = SimpleNamespace(text=fetched.append)
+    assert list(text_sampling._prefetch_candidates(dataset, docs, Pool(), 64)) == docs
+    assert groups == [[4, 5], [6], [11], [2]]
+    assert fetched == [doc for doc in docs if doc.byte_length <= 10]
 
 
 def test_prefetch_bounds_work_and_closes_producer_on_consumer_failure():
