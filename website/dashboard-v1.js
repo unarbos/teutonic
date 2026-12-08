@@ -37,9 +37,25 @@
     }
 
     function competitionRewardShares(state) {
-        if (!state || ["refinecode-competitions-v5", "refinecode-replacement-v6", "stack-edu-main3-v7"].indexOf(state.version) < 0) return null;
+        if (!state || ["refinecode-competitions-v5", "refinecode-replacement-v6", "stack-edu-main3-v7", "main4-v8"].indexOf(state.version) < 0) return null;
+        if (state.version === "main4-v8") {
+            var prior = state.previous, legacy = prior.legacy.slice();
+            function incumbent(key) {
+                return prior.kings[key] ? key : legacy.shift().id;
+            }
+            var oldEight = incumbent("mix08"), oldNine = incumbent("mix09");
+            var shares = {};
+            shares[state.kings.mix08 ? "mix08" : oldEight] = 0.2;
+            if (state.kings.main4) shares.main4 = 0.5;
+            else shares.main3 = 0.4;
+            if (state.kings.mix10) shares.mix10 = 0.3;
+            else shares[oldNine] = 0.2;
+            var remaining = (state.kings.main4 ? 0 : 10) + (state.kings.mix10 ? 0 : 10);
+            if (remaining) shares.mix07 = remaining / 100;
+            return shares;
+        }
         var shares = {};
-        Object.keys(state.kings || {}).forEach(function(key) { shares[key] = (key === "main2" || key === "main3") ? 0.4 : 0.2; });
+        Object.keys(state.kings || {}).forEach(function(key) { shares[key] = (key === "main2" || key === "main3" || key === "main4") ? 0.4 : 0.2; });
         (state.legacy || []).forEach(function(entry) { shares[entry.id] = 0.2; });
         return shares;
     }
@@ -71,7 +87,7 @@
         }
         var keys = new Set(), active = 0;
         payload.competitions.forEach(function(item) {
-            if (!item || !/^(main|main2|main3|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
+            if (!item || !/^(main|main2|main3|main4|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
                 || typeof item.name !== "string" || !Array.isArray(item.queue)
                 || !Object.prototype.hasOwnProperty.call(item, "current_eval")
                 || !item.service_status || typeof item.service_status !== "object") {
@@ -185,13 +201,14 @@
         });
     }
 
-    function combinedMainHistory(main, main2, main3) {
+    function combinedMainHistory(main, main2, main3, main4) {
         main = main || {};
         main2 = main2 || {};
         main3 = main3 || {};
+        main4 = main4 || {};
         return {
-            history: (main.history || []).concat(main2.history || [], main3.history || []),
-            dataset_versions: (main.dataset_versions || []).concat(main2.dataset_versions || [], main3.dataset_versions || [])
+            history: (main.history || []).concat(main2.history || [], main3.history || [], main4.history || []),
+            dataset_versions: (main.dataset_versions || []).concat(main2.dataset_versions || [], main3.dataset_versions || [], main4.dataset_versions || [])
         };
     }
 
@@ -250,8 +267,8 @@
             if (finiteNumber(previous.eval_n, null) !== finiteNumber(next.eval_n, null)) changes.push("EVAL SAMPLES: " + numberLabel(previous.eval_n) + " → " + numberLabel(next.eval_n));
             if (finiteNumber(previous.delta_threshold, null) !== finiteNumber(next.delta_threshold, null)) changes.push("DELTA THRESHOLD: " + valueLabel(previous.delta_threshold) + " → " + valueLabel(next.delta_threshold));
             var beforeSources = {}, afterSources = {};
-            (Array.isArray(previous.sources) ? previous.sources : []).forEach(function(source) { if (source && source.name) beforeSources[source.name] = source; });
-            (Array.isArray(next.sources) ? next.sources : []).forEach(function(source) { if (source && source.name) afterSources[source.name] = source; });
+            (Array.isArray(previous.sources) ? previous.sources : []).forEach(function(source) { if (source && source.name) beforeSources[source.dataset ? source.dataset + "/" + source.name : source.name] = source; });
+            (Array.isArray(next.sources) ? next.sources : []).forEach(function(source) { if (source && source.name) afterSources[source.dataset ? source.dataset + "/" + source.name : source.name] = source; });
             Object.keys(beforeSources).sort().forEach(function(name) { if (!afterSources[name]) changes.push("SOURCE REMOVED: " + name); });
             Object.keys(afterSources).sort().forEach(function(name) {
                 var before = beforeSources[name], after = afterSources[name];
@@ -504,6 +521,7 @@
             var evalTokens = tokenBudget ? Math.round(tokenBudget * weight) : evalSequences * sequenceLength;
             return {
                 name: source.name || "dataset",
+                dataset: source.dataset,
                 manifestUrl: source.manifest_url || "",
                 manifestSha256: source.manifest_sha256 || "",
                 weight: finiteNumber(source.proportion == null ? source.weight : source.proportion, 0),
@@ -582,7 +600,7 @@
     }
 
     function benchmarkDetailsKey(competition, kingId, key) {
-        if (!/^(main|main2|main3|mix0[1-9])$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
+        if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
         var prefix = competition === "main" ? "king-benchmark-daily" : "competitions/" + competition;
         var expected = prefix + "/kings/" + kingId + "/results.json";
         return !key || key === expected ? expected : null;
@@ -608,7 +626,7 @@
         var merged = new Map(), generatedAt = null;
         sources.forEach(function(source) {
             var competition = source.competition, payload = source.results || {}, latest = source.latest || {};
-            if (!/^(main|main2|main3|mix0[1-9])$/.test(competition || "")) throw new Error("unsupported benchmark competition");
+            if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition || "")) throw new Error("unsupported benchmark competition");
             if (source.results && (["teutonic-king-benchmark-all-results.v1", "teutonic-king-benchmark-all-results.v2"].indexOf(payload.schema_version) === -1 || !Array.isArray(payload.kings))) throw new Error("unsupported benchmark results schema");
             var candidates = (payload.kings || []).filter(function(item) { return item && typeof item === "object"; });
             var latestResult = latest.latest_result;
@@ -671,7 +689,7 @@
             var result = item.result || {};
             var model = result.model || {};
             var competition = item.competition || model.competition_key || model.competition || "main";
-            if (!/^(main|main2|main3|mix0[1-9])$/.test(competition)) competition = "main";
+            if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition)) competition = "main";
             var byName = {};
             (Array.isArray(result.benchmarks) ? result.benchmarks : []).forEach(function(row) {
                 if (row && typeof row.name === "string") byName[benchmarkKey(row.name)] = row;

@@ -15,7 +15,7 @@ from itertools import groupby, islice
 from pathlib import Path
 
 from teutonic.evaluation.masking import DOCUMENT_EOS_TOKEN_ID
-from teutonic.evaluation.packed_text import DatasetReader, PackedDataset, ESTIMATED_DATASETS, digest, read_client, resolve_catalog
+from teutonic.evaluation.packed_text import DatasetReader, PackedDataset, ESTIMATED_DATASETS, digest, effective_token_budget, read_client, resolve_catalog
 from teutonic.evaluation.sample_receipts import sample_receipt
 from teutonic.evaluation.reference_policy import reference_verdict
 from teutonic.evaluator.document_progress import DocumentProgress
@@ -147,7 +147,7 @@ def _run_document_duel(base, req, king_snapshot, challenger_snapshot, on_phase, 
             check_preparation()
 
     check()
-    progress = DocumentProgress(0, on_phase, token_budget=req.packed_dataset["token_budget"])
+    progress = DocumentProgress(0, on_phase, token_budget=effective_token_budget(req.packed_dataset))
     on_phase = progress
     on_phase({"phase": "dataset_loading"})
     # 64 index readers and 16 text-prefetch readers share this client. Leave

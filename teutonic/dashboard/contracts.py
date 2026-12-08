@@ -73,13 +73,18 @@ def canonical_dataset_manifest_json(payload: Mapping[str, Any]) -> bytes:
         "sampling",
         "sources",
     }
-    if not required <= set(payload) or set(payload) - required - {"token_budget", "loss_unit"}:
+    if not required <= set(payload) or set(payload) - required - {"token_budget", "loss_unit", "effective_tokens", "discarded_tokens"}:
         raise DashboardContractError("global dataset manifest has invalid top-level fields")
     if "token_budget" in payload and (
         type(payload["token_budget"]) is not int or payload["token_budget"] < 1
         or payload.get("loss_unit") != "bits/byte"
     ):
         raise DashboardContractError("packed dataset needs a positive token budget and bits/byte units")
+    if "effective_tokens" in payload or "discarded_tokens" in payload:
+        effective, discarded = payload.get("effective_tokens"), payload.get("discarded_tokens")
+        if (type(effective) is not int or type(discarded) is not int or min(effective, discarded) < 0
+                or effective + discarded != payload.get("token_budget")):
+            raise DashboardContractError("effective and discarded tokens must sum to the nominal budget")
     if "loss_unit" in payload and payload["loss_unit"] != "bits/byte":
         raise DashboardContractError("unsupported dataset loss unit")
     if payload.get("schema_version") != 1:

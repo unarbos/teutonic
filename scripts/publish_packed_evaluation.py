@@ -22,6 +22,8 @@ from teutonic.evaluation.packed_text import (
     private_catalog_pins,
     read_client,
     sampling_category,
+    catalog_populations,
+    small_buckets,
     validate_collection,
     validate_mix,
     validate_pin,
@@ -103,11 +105,15 @@ def run(directory, client, *, publish=True):
             raise ValueError("catalog partition differs from pinned inventory")
         seen.add(key)
         available.add((row["dataset"], sampling_category(row["dataset"], row["category"]), row["bucket"]))
+    populations = catalog_populations(catalog["partitions"])
     for mix in mixes:
         for category in mix["categories"]:
             if category["dataset"] in catalog.get("private_catalogs", {}):
                 continue  # Validated against the pinned private catalog during preparation.
-            if any((category["dataset"], category["category"], b[0]) not in available for b in BUCKETS):
+            if "small_buckets" in category and small_buckets(populations, category) != category["small_buckets"]:
+                raise ValueError("category population differs from pinned small buckets")
+            if any(((category["dataset"], category["category"], b[0]) in available)
+                   == (b[0] in category.get("empty_buckets", [])) for b in BUCKETS):
                 raise ValueError("missing category length bucket")
     # All local content/dependencies are checked before the first conditional PUT.
     if publish:

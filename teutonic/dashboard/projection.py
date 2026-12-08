@@ -13,7 +13,7 @@ from psycopg.errors import QueryCanceled
 from psycopg.rows import dict_row
 
 from teutonic.evaluation.category_scores import category_scores_from_samples
-from teutonic.evaluation.packed_text import MIX_FORMAT, validate_mix
+from teutonic.evaluation.packed_text import MIX_FORMAT, effective_token_budget, validate_mix
 from teutonic.evaluation.reference_policy import LEGACY_POLICY_VERSION, POLICY_VERSION
 
 DASHBOARD_LOCK_ID = 6_082_759_349_011_801
@@ -328,8 +328,12 @@ def _dataset_sources(rows):
 def _packed_dataset_metadata(rows):
     manifests = [row["manifest_json"] for row in rows]
     if all(manifest.get("format") == MIX_FORMAT for manifest in manifests):
-        return {"token_budget": sum(manifest["token_budget"] for manifest in manifests),
-                "loss_unit": "bits/byte"}
+        nominal = sum(manifest["token_budget"] for manifest in manifests)
+        result = {"token_budget": nominal, "loss_unit": "bits/byte"}
+        if any(manifest.get("empty_bucket_policy") in {"discard-v1", "discard-under-1m-v1"} for manifest in manifests):
+            effective = sum(effective_token_budget(manifest) for manifest in manifests)
+            result.update(effective_tokens=effective, discarded_tokens=nominal - effective)
+        return result
     return {}
 
 

@@ -371,7 +371,7 @@ web-high-nltk-qa = 0.05218087169792589
 n = 0
 long_document_tokens = 60000000
 delta_threshold = 0.0005
-incentive = 0.2
+incentive = 0
 # Prepare/publish a bundle before activation; no published immutable URL yet.
 manifest_url = ""
 manifest_base_url = "https://pub-d923bc4e8fcb45f6b703bc750bcf8aa6.r2.dev/splits/mix07"
@@ -437,7 +437,7 @@ starting_king_model = "teutonic-II-110B-A7B-5Eez-v9"
 n = 0
 long_document_tokens = 60000000
 delta_threshold = 0.0005
-incentive = 0.2
+incentive = 0
 manifest_url = ""
 starting_king_model = "teutonic-II-110B-A7B-5Eez-v9"
 
@@ -461,7 +461,7 @@ starting_king_competition = "main2"
 n = 0
 long_document_tokens = 60000000
 delta_threshold = 0.0005
-incentive = 0.4
+incentive = 0
 manifest_url = ""
 
 [competitions.main3.categories]
@@ -493,3 +493,255 @@ the-stack-v2 = 0.0658652138846456
 txt360-qa = 0.08134299574638656
 web-high-medium = 0.057380317479239516
 web-high-nltk-qa = 0.06045827788442086
+
+[categories."nemotron-cc-code-v1/data"]
+dataset = "nemotron-cc-code-v1"
+category = "data"
+tokens = 410603448433
+
+[categories."nemotron-cc-v2/Diverse-QA"]
+dataset = "nemotron-cc-v2"
+category = "Diverse-QA"
+tokens = 679872309082
+
+[categories."nemotron-cc-v2/High-Quality"]
+dataset = "nemotron-cc-v2"
+category = "High-Quality"
+tokens = 628020630996
+
+[categories."nemotron-cc-v2/High-Quality-Synthetic"]
+dataset = "nemotron-cc-v2"
+category = "High-Quality-Synthetic"
+tokens = 1234778428897
+
+[categories."nemotron-cc-v2/Medium-High-Quality"]
+dataset = "nemotron-cc-v2"
+category = "Medium-High-Quality"
+tokens = 533891066124
+
+[categories."nemotron-cc-v2.1/High-Quality"]
+dataset = "nemotron-cc-v2.1"
+category = "High-Quality"
+tokens = 25029520663
+
+[categories."nemotron-cc-v2.1/High-Quality-DQA"]
+dataset = "nemotron-cc-v2.1"
+category = "High-Quality-DQA"
+tokens = 8196258020
+empty_buckets = ["4097-16384"]
+
+[categories."nemotron-cc-v2.1/High-Quality-Synthetic"]
+dataset = "nemotron-cc-v2.1"
+category = "High-Quality-Synthetic"
+tokens = 91640594919
+
+[categories."nemotron-cc-v2.1/High-Quality-Translated-To-English"]
+dataset = "nemotron-cc-v2.1"
+category = "High-Quality-Translated-To-English"
+tokens = 39224700087
+
+[categories."nemotron-cc-v2.1/High-Quality-Translated-To-English-Synthetic"]
+dataset = "nemotron-cc-v2.1"
+category = "High-Quality-Translated-To-English-Synthetic"
+tokens = 155943669056
+empty_buckets = ["4097-16384"]
+
+[categories."nemotron-cc-v2.1/Medium-High-Quality"]
+dataset = "nemotron-cc-v2.1"
+category = "Medium-High-Quality"
+tokens = 16507520422
+
+[categories."nemotron-cc-v2.1/Medium-High-Quality-Synthetic"]
+dataset = "nemotron-cc-v2.1"
+category = "Medium-High-Quality-Synthetic"
+tokens = 2102339048610
+
+[categories."nemotron-cc-v2.1/Medium-High-Quality-Translated-To-English"]
+dataset = "nemotron-cc-v2.1"
+category = "Medium-High-Quality-Translated-To-English"
+tokens = 26633151211
+
+[categories."nemotron-pretraining-code-v1/Synthetic-Code"]
+dataset = "nemotron-pretraining-code-v1"
+category = "Synthetic-Code"
+tokens = 171457512181
+empty_buckets = ["4097-16384"]
+
+[categories."nemotron-pretraining-code-v2/synthetic-code-review"]
+dataset = "nemotron-pretraining-code-v2"
+category = "synthetic-code-review"
+tokens = 75086504450
+
+[categories."nemotron-pretraining-code-v2/synthetic-question-answering"]
+dataset = "nemotron-pretraining-code-v2"
+category = "synthetic-question-answering"
+tokens = 235017590552
+
+[categories."nemotron-pretraining-code-v2/synthetic-rewriting"]
+dataset = "nemotron-pretraining-code-v2"
+category = "synthetic-rewriting"
+tokens = 74660624497
+
+[categories."nemotron-pretraining-code-v2/synthetic-student-teacher"]
+dataset = "nemotron-pretraining-code-v2"
+category = "synthetic-student-teacher"
+tokens = 25309119180
+empty_buckets = ["4097-16384"]
+
+[categories."nemotron-pretraining-code-v2/synthetic-transpilation"]
+dataset = "nemotron-pretraining-code-v2"
+category = "synthetic-transpilation"
+tokens = 26597852977
+empty_buckets = ["4097-16384"]
+
+[categories."nemotron-pretraining-sft-v1/Nemotron-SFT-Code"]
+dataset = "nemotron-pretraining-sft-v1"
+category = "Nemotron-SFT-Code"
+tokens = 56950089679
+
+[categories."nemotron-pretraining-sft-v1/Nemotron-SFT-General"]
+dataset = "nemotron-pretraining-sft-v1"
+category = "Nemotron-SFT-General"
+tokens = 79314335677
+
+[categories."nemotron-pretraining-sft-v1/Nemotron-SFT-MATH"]
+dataset = "nemotron-pretraining-sft-v1"
+category = "Nemotron-SFT-MATH"
+tokens = 92551377564
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-InfiniByte-Reasoning"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-InfiniByte-Reasoning"
+tokens = 19145502027
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Math-Textbooks"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-Math-Textbooks"
+tokens = 25866005115
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-RQA"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-RQA"
+tokens = 139009868243
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-STEM-SFT"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-STEM-SFT"
+tokens = 82130212769
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Scientific-Coding"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-Scientific-Coding"
+tokens = 1187624158
+
+[categories."nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Wiki-Rewrite"]
+dataset = "nemotron-pretraining-specialized-v1"
+category = "Nemotron-Pretraining-Wiki-Rewrite"
+tokens = 7623519856
+
+[competitions.main4]
+starting_king_competition = "main3"
+n = 0
+long_document_tokens = 60000000
+delta_threshold = 0.0005
+incentive = 0.5
+manifest_url = ""
+
+[competitions.main4.categories]
+"3" = 0.003537264643911668
+"3efforts-pretrain" = 0.0036197181130960656
+"4plus" = 0.0023660330602304587
+"code-no-thinking" = 0.020335532195390537
+"code-no-thinking-hard" = 0.015857390907008762
+"code-task-synthesis" = 0.012846740895652083
+"code-thinking-hard" = 0.013198142940720208
+"code-thinking-v0" = 0.023033387180607167
+"code-thinking-v1" = 0.02148853560450102
+"codeio" = 0.0010847247880647044
+"data-science" = 0.019721810077684268
+"format-rewrites" = 0.016538996638516146
+"games" = 0.007416269770703987
+"general" = 0.030086439628718868
+"instruction-following" = 0.002033422009432389
+"math-dialogue" = 0.08495166618202382
+"math-rewrite" = 0.028784877181702546
+"math-thinking-oss" = 0.02142997963604989
+"math-thinking-qwen" = 0.03565327094777295
+"nemotron-cc-code-v1/data" = 0.018050656142285963
+"nemotron-cc-v2.1/High-Quality" = 0.0011003299475887778
+"nemotron-cc-v2.1/High-Quality-DQA" = 0.0003603180531899865
+"nemotron-cc-v2.1/High-Quality-Synthetic" = 0.004028638516968777
+"nemotron-cc-v2.1/High-Quality-Translated-To-English" = 0.0017243683078084619
+"nemotron-cc-v2.1/High-Quality-Translated-To-English-Synthetic" = 0.006855484430145046
+"nemotron-cc-v2.1/Medium-High-Quality" = 0.0007256918470520508
+"nemotron-cc-v2.1/Medium-High-Quality-Synthetic" = 0.09242153081223321
+"nemotron-cc-v2.1/Medium-High-Quality-Translated-To-English" = 0.001170827610751821
+"nemotron-cc-v2/Diverse-QA" = 0.029888061872679676
+"nemotron-cc-v2/High-Quality" = 0.027608595357961365
+"nemotron-cc-v2/High-Quality-Synthetic" = 0.05428244920249072
+"nemotron-cc-v2/Medium-High-Quality" = 0.02347053851793285
+"nemotron-pretraining-code-v1/Synthetic-Code" = 0.0075374929441101605
+"nemotron-pretraining-code-v2/synthetic-code-review" = 0.003300899390703327
+"nemotron-pretraining-code-v2/synthetic-question-answering" = 0.010331675806991982
+"nemotron-pretraining-code-v2/synthetic-rewriting" = 0.0032821771597555996
+"nemotron-pretraining-code-v2/synthetic-student-teacher" = 0.0011126214583092088
+"nemotron-pretraining-code-v2/synthetic-transpilation" = 0.0011692758549475394
+"nemotron-pretraining-sft-v1/Nemotron-SFT-Code" = 0.0025035992512754523
+"nemotron-pretraining-sft-v1/Nemotron-SFT-General" = 0.003486760293716782
+"nemotron-pretraining-sft-v1/Nemotron-SFT-MATH" = 0.004068677694447676
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-InfiniByte-Reasoning" = 0.0008416609141489155
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Math-Textbooks" = 0.0011371028808630688
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-RQA" = 0.006111052748375324
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-STEM-SFT" = 0.003610549875418081
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Scientific-Coding" = 5.220948675453691e-05
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Wiki-Rewrite" = 0.0003351397462435091
+"other" = 0.022841253847146848
+"planning" = 0.041248257056648856
+"reasoning" = 0.06850151386179028
+"socratic-math-dialogue" = 0.006934670145186502
+"stack-edu" = 0.0031900700424265407
+"the-stack-v2" = 0.0454095607067034
+"txt360-qa" = 0.05608043283484636
+"web-high-medium" = 0.03955980488436337
+"web-high-nltk-qa" = 0.04168184809395043
+
+[competitions.mix10]
+starting_king_competition = "main3"
+n = 0
+long_document_tokens = 60000000
+delta_threshold = 0.0005
+incentive = 0.3
+manifest_url = ""
+
+# Web 53%, code 17%, math 21%, SFT/instruction 9%; token-weighted within each group.
+[competitions.mix10.categories]
+"3" = 0.12583230805050488
+"4plus" = 0.08416769194949512
+"nemotron-cc-code-v1/data" = 0.06851904283039498
+"nemotron-cc-v2.1/High-Quality" = 0.0023936235810746334
+"nemotron-cc-v2.1/High-Quality-DQA" = 0.0007838246979394055
+"nemotron-cc-v2.1/High-Quality-Synthetic" = 0.008763775061265407
+"nemotron-cc-v2.1/High-Quality-Translated-To-English" = 0.0037511372412183464
+"nemotron-cc-v2.1/High-Quality-Translated-To-English-Synthetic" = 0.014913207831563826
+"nemotron-cc-v2.1/Medium-High-Quality" = 0.0015786474970565553
+"nemotron-cc-v2.1/Medium-High-Quality-Synthetic" = 0.201050926620652
+"nemotron-cc-v2.1/Medium-High-Quality-Translated-To-English" = 0.002546982007179001
+"nemotron-cc-v2/Diverse-QA" = 0.06501756118502047
+"nemotron-cc-v2/High-Quality" = 0.06005888055121946
+"nemotron-cc-v2/High-Quality-Synthetic" = 0.11808435345624768
+"nemotron-cc-v2/Medium-High-Quality" = 0.051057080269563244
+"nemotron-pretraining-code-v1/Synthetic-Code" = 0.0286118021306387
+"nemotron-pretraining-code-v2/synthetic-code-review" = 0.012529985887913705
+"nemotron-pretraining-code-v2/synthetic-question-answering" = 0.039218327109486875
+"nemotron-pretraining-code-v2/synthetic-rewriting" = 0.012458917593549454
+"nemotron-pretraining-code-v2/synthetic-student-teacher" = 0.004223434137516653
+"nemotron-pretraining-code-v2/synthetic-transpilation" = 0.004438490310499646
+"nemotron-pretraining-sft-v1/Nemotron-SFT-Code" = 0.01017412953137171
+"nemotron-pretraining-sft-v1/Nemotron-SFT-General" = 0.014169500512130957
+"nemotron-pretraining-sft-v1/Nemotron-SFT-MATH" = 0.016534297117889275
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-InfiniByte-Reasoning" = 0.003420342595837295
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Math-Textbooks" = 0.004620960001686764
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-RQA" = 0.024834103222926316
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-STEM-SFT" = 0.014672556757343413
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Scientific-Coding" = 0.00021216897262470527
+"nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Wiki-Rewrite" = 0.0013619412881895596

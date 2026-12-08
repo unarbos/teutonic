@@ -3,7 +3,7 @@
   var ENDPOINT = "/dashboard.json";
   var DATASET_MANIFEST_URL = "/datasets/inventory.json";
   var BENCHMARK_STORAGE_BASE = "https://pub-c982d552b8044578b4a79e653700ec73.r2.dev/";
-  var BENCHMARK_COMPETITIONS = ["main", "main2", "main3", "mix01", "mix02", "mix03", "mix04", "mix05", "mix06", "mix07", "mix08", "mix09"];
+  var BENCHMARK_COMPETITIONS = ["main", "main2", "main3", "main4", "mix01", "mix02", "mix03", "mix04", "mix05", "mix06", "mix07", "mix08", "mix09", "mix10"];
   var MODEL_STORAGE_BASE = "https://pub-0821d4e196224864af220294345fd141.r2.dev/";
   var POLL_MS = 15000;
   var DATASET_POLL_MS = 60000;
@@ -340,7 +340,7 @@
   function renderDatasetManifest(manifest) {
     var view = TeutonicDashboardV1.mainDatasetPresentation(manifest), summary = [view.rows.length + (view.rows.length === 1 ? " DATASET" : " DATASETS")];
     if (view.totalTokens) summary.push(compactNumber(view.totalTokens) + " TOKENS");
-    if (view.tokenCountBasis === "original_mimo_token_count") summary.push("MIMO TOKENS · STACK-EDU ESTIMATED");
+    if (view.tokenCountBasis === "original_mimo_token_count") summary.push("MIMO TOKENS · STACK-EDU AND NEMOTRON ESTIMATED");
     if (view.sequenceLength) summary.push("SEQ LEN " + number(view.sequenceLength));
     text("dataset-summary", summary.join(" · "));
     if (view.tokenizer) {
@@ -370,7 +370,7 @@
   }
 
   function primaryDashboard(d) {
-    var next = (specialists || []).find(function (s) { return (s.key === "main2" || s.key === "main3") && s.active !== false; });
+    var next = (specialists || []).find(function (s) { return (s.key === "main2" || s.key === "main3" || s.key === "main4") && s.active !== false; });
     if (!next) return d;
     var view = next.dashboard || {};
     var king = view.king || (next.startingKing && TeutonicDashboardV1.pinnedKingPresentation(
@@ -570,7 +570,8 @@
         rows.push(Object.assign({}, d.king, d.king_payout || {}, { competition: source.key },
           rewardShares ? { weight: rewardShares[source.key] || 0 } : {}));
       } else if (source.startingKing) {
-        var rewardHotkey = (rewardState.kings || {})[source.key];
+        var rewardHotkey = (rewardState.kings || {})[source.key] ||
+          (rewardState.previous && rewardState.previous.kings[source.key]);
         var pinned = TeutonicDashboardV1.pinnedKingPresentation(source.startingKing, dashboards, rewardHotkey);
         rows.push(Object.assign(pinned, { competition: source.key, pinned: true },
           rewardShares ? { weight: rewardShares[source.key] || 0 } : {}));
@@ -598,7 +599,8 @@
   function renderChart(d) {
     var main2 = (specialists || []).find(function (s) { return s.key === "main2"; });
     var main3 = specialists.find(function (s) { return s.key === "main3"; });
-    d = Object.assign({}, d, TeutonicDashboardV1.combinedMainHistory(d, main2 && main2.dashboard, main3 && main3.dashboard));
+    var main4 = specialists.find(function (s) { return s.key === "main4"; });
+    d = Object.assign({}, d, TeutonicDashboardV1.combinedMainHistory(d, main2 && main2.dashboard, main3 && main3.dashboard, main4 && main4.dashboard));
     var svg = el("loss-chart"), tooltip = el("dataset-change-tooltip");
     tooltip.hidden = true;
     var amount = finite(el("smooth-slider").value) || 0;
@@ -810,7 +812,7 @@
       var index = await fetchJson("/competitions.json"), currentCompetitions = new Set();
       index.competitions.forEach(function (item) {
         var key = item.competition;
-        if (!/^(main|main2|main3|math|code|text|mix(0[1-9]|[1-9][0-9]))$/.test(key)) return;
+        if (!/^(main|main2|main3|main4|math|code|text|mix(0[1-9]|[1-9][0-9]))$/.test(key)) return;
         var state = key === "main" ? mainMixState : specialists.find(function (s) { return s.key === key; });
         if (!state) {
           state = { key: key, prefix: key === "main" ? "/" : "/competitions/" + key + "/", dashboard: null, failed: false, polling: false, loadingDataset: false, dataset: null, datasetFailed: false, datasetRow: document.createElement("tr") };
@@ -829,7 +831,7 @@
         if (key !== "main") pollSpecialist(state);
       });
       updateHistoryCompetitionButtons(currentCompetitions);
-      if (currentCompetitions.has("main2") || currentCompetitions.has("main3")) window.HorizonComparison.markRefineCodeCutover();
+      currentCompetitions.forEach(window.HorizonComparison.markActiveCompetition);
       scheduleSharedRender();
     } catch (error) { text("queue-status", "Competition index unavailable; showing last publication."); }
   }
@@ -839,9 +841,9 @@
     try {
       var d = await fetchJson(state.prefix + "dashboard.json");
       TeutonicDashboardV1.validate(d); state.dashboard = d; state.failed = false;
-      if (state.key === "main2" || state.key === "main3") window.HorizonComparison.updateMain2(d, state.key);
+      if (state.key === "main2" || state.key === "main3" || state.key === "main4") window.HorizonComparison.updateMain2(d, state.key);
     } catch (error) { state.failed = true; }
-    finally { state.polling = false; scheduleSharedRender(); if ((state.key === "main2" || state.key === "main3") && lastPayload) { renderHeader(lastPayload); renderChart(lastPayload); } }
+    finally { state.polling = false; scheduleSharedRender(); if ((state.key === "main2" || state.key === "main3" || state.key === "main4") && lastPayload) { renderHeader(lastPayload); renderChart(lastPayload); } }
   }
   function renderCompetitionDataset(state) {
     if (state.active === false) { state.datasetRow.remove(); return; }
@@ -863,13 +865,18 @@
         if (state.key === "main3" && (label === "3" || label === "4plus")) {
           label = "Nemotron CC Math · " + (label === "3" ? "3" : "4+");
         }
+        if (state.key === "main4" || state.key === "mix10") label = source.dataset + " / " + label;
         li.textContent = label + ": " + (source.normalizedWeight * 100).toFixed(4) + "%";
         list.appendChild(li);
       });
       details.appendChild(list); categoryCell.appendChild(details);
     }
-    cell(row, number(manifest && manifest.token_budget || state.documentTokens));
-    cell(row, state.hasKing ? "OWN KING" : ["mix08", "mix09"].includes(state.key) ? "PINNED 5EEZ-V9" : state.key === "mix07" ? "PINNED MIX05 KING" : "PINNED MAIN KING");
+    var budget = number(manifest && manifest.token_budget || state.documentTokens);
+    if (manifest && manifest.discarded_tokens != null) {
+      budget = number(manifest.effective_tokens) + " target / " + budget + " nominal";
+    }
+    cell(row, budget);
+    cell(row, state.hasKing ? "OWN KING" : ["main4", "mix10"].includes(state.key) ? "PINNED MAIN3 KING" : ["mix08", "mix09"].includes(state.key) ? "PINNED 5EEZ-V9" : state.key === "mix07" ? "PINNED MIX05 KING" : "PINNED MAIN KING");
     cell(row, manifest ? "> " + metric(manifest.delta_threshold, 5) + " " + (manifest.loss_unit || "nats/token") : "--");
     datasetCell(row, "MANIFEST", "", state.prefix + "datasets/manifest.json");
   }

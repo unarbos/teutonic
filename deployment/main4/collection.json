@@ -1,0 +1,60 @@
+{
+  "format": "teutonic-packed-text-collection-v1",
+  "sources": {
+    "original": {
+      "bucket": "dataset",
+      "key": "teutonic-text/provenance-compact/v1/58ce39daf1a3b5be5860779faaf32245d1d040edad25c9abf17c399369e96448/manifest.json",
+      "sha256": "7be417778b6ae29ed7d6e1d0d7b2e97ae877e1d65c70379e6473359197f2405f"
+    },
+    "refinecode": {
+      "bucket": "code",
+      "key": "refinecode-text-v2/provenance-compact/v1/09f3724d1b20eee92d3b8af80ad5aab910f8a488b2eda3f9c586afe9e6856f0e/manifest.json",
+      "sha256": "41adbee1b98e47e3f5788ef061105cdae6cac46dd4a1daf9dab165f21f8527b6"
+    },
+    "stack-edu": {
+      "bucket": "code",
+      "key": "stack-edu/manifest.json",
+      "sha256": "0ea786102e54849f54eee75cf3e3d1768eb7ca6c4037ec8d2ea1d8b01eebc83f"
+    },
+    "nemotron-cc-math-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-math-v1/manifest.json",
+      "sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
+    },
+    "nemotron-cc-code-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-code-v1/manifest.json",
+      "sha256": "325a3609912a8804bb06067d2ed4d6dba393efc3e4e177e44a52953cca0ebfce"
+    },
+    "nemotron-cc-v2": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-v2/manifest.json",
+      "sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    "nemotron-cc-v2.1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-v2.1/manifest.json",
+      "sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    "nemotron-pretraining-code-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-code-v1/manifest.json",
+      "sha256": "6aed6997f8d058ad29a561d636745bae485b641047c6a4f928f838ac01586446"
+    },
+    "nemotron-pretraining-code-v2": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-code-v2/manifest.json",
+      "sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    "nemotron-pretraining-sft-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-sft-v1/manifest.json",
+      "sha256": "1824787375d1d30854edd201a7ad183062df5e524e1ec6ab467c1bdb8c7aa709"
+    },
+    "nemotron-pretraining-specialized-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-specialized-v1/manifest.json",
+      "sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    }
+  }
+}

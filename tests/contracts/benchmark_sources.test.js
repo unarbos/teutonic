@@ -107,10 +107,10 @@ assert.throws(() => dashboard.mergeBenchmarkSources([{ competition: "mix01", res
 
 console.log("Benchmark sources: eight historical scopes, complete averages, running updates, stale publications, and detail identities passed.");
 
-const newScopes = ["main2", "main3", "mix08", "mix09"];
+const newScopes = ["main2", "main3", "main4", "mix08", "mix09", "mix10"];
 const newHistory = dashboard.benchmarkPresentation(dashboard.mergeBenchmarkSources(
     newScopes.map(competition => ({ competition, results: publication([result("new-king", .6)]) }))));
-assert.equal(newHistory.kingCount, 4);
+assert.equal(newHistory.kingCount, newScopes.length);
 newScopes.forEach(key => {
     const king = newHistory.kings.find(king => king.competition === key);
     assert.ok(king, key + " must retain its competition label");

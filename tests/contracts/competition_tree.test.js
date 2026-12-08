@@ -8,7 +8,7 @@ const { buildGraph, compareMixes } = require("../../website/competition-tree.js"
 const config = JSON.parse(execFileSync("python3", ["-c", [
     "import json, tomllib",
     "with open('chain.toml', 'rb') as source: config = tomllib.load(source)",
-    "print(json.dumps({key: [[config['categories'][name]['dataset'], name, weight] for name, weight in value['categories'].items()] for key, value in config['competitions'].items()}))"
+    "print(json.dumps({key: [[config['categories'][name]['dataset'], config['categories'][name].get('category', name), weight] for name, weight in value['categories'].items()] for key, value in config['competitions'].items()}))"
 ].join("\n")], { cwd: path.resolve(__dirname, "../.."), encoding: "utf8" }));
 
 function node(key, entries) {
@@ -22,7 +22,7 @@ function node(key, entries) {
 // of the old containment tree. Source dataset and category jointly identify data.
 const nodes = Object.entries(config).map(([key, entries]) => node(key, entries));
 const links = buildGraph(nodes);
-assert.equal(links.length, 48);
+assert.equal(links.length, 61);
 const byKey = new Map(nodes.map(value => [value.key, value]));
 const seen = new Set();
 for (const link of links) {
@@ -76,9 +76,9 @@ assert.deepEqual(buildGraph([
 ]), []);
 assert.deepEqual(buildGraph([]), []);
 assert.deepEqual(buildGraph([node("a", entries("one"))]), []);
-console.log("Competition graph: 48 real overlaps, MAIN/DCLM relationships, unique categories, and exact source identities passed.");
+console.log("Competition graph: 61 real overlaps, MAIN/DCLM relationships, unique categories, and exact source identities passed.");
 
-const activeGraph = buildGraph(["main3", "mix07", "mix08", "mix09"].map(key => byKey.get(key)));
-assert.equal(activeGraph.length, 4);
+const activeGraph = buildGraph(["main4", "mix08", "mix10"].map(key => byKey.get(key)));
+assert.equal(activeGraph.length, 2);
 assert.equal(compareMixes(byKey.get("mix08"), byKey.get("mix09")).weight, .5);
 assert.equal(compareMixes(byKey.get("main2"), byKey.get("mix07")).shared.length, 0);

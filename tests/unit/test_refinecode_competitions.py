@@ -1,5 +1,7 @@
 import hashlib
 import io
+import json
+from pathlib import Path
 from copy import deepcopy
 
 import numpy as np
@@ -23,7 +25,7 @@ from teutonic.weights.policy import (
 
 def test_weights_and_baselines():
     validate_definitions()
-    assert ACTIVE_COMPETITIONS == ("main3", "mix07", "mix08", "mix09")
+    assert ACTIVE_COMPETITIONS == ("main4", "mix08", "mix10")
     specs, registry = chain_config.COMPETITION_DEFAULTS, chain_config.CATEGORY_REGISTRY
     total = sum(registry[c]["tokens"] for c in specs["main2"]["categories"])
     assert set(specs["main2"]["categories"]) == set(specs["main"]["categories"]) | {"the-stack-v2"}
@@ -34,7 +36,7 @@ def test_weights_and_baselines():
     for key in ("mix08", "mix09"):
         assert specs[key]["starting_king_model"] == "teutonic-II-110B-A7B-5Eez-v9"
     for key in ACTIVE_COMPETITIONS:
-        assert specs[key]["incentive"] == (.4 if key == "main3" else .2)
+        assert specs[key]["incentive"] == {"main4": .5, "mix10": .3, "mix08": .2}[key]
         assert specs[key]["delta_threshold"] == .0005
         assert specs[key]["long_document_tokens"] == 60_000_000
     assert all(specs[k]["incentive"] == 0 for k in ("main", "mix01", "mix06"))
@@ -48,13 +50,13 @@ def test_ready_signal_round_trip():
     assert ReadySignal.parse(payload, signalling_hotkey="miner", block_number=1, extrinsic_index=0, event_index=0).competition == "main2"
 
 
-def test_miner_defaults_to_main3_and_rejects_retired_admission():
+def test_miner_defaults_to_main4_and_rejects_retired_admission():
     from miner.cli import build_parser
     parser = build_parser()
-    assert parser.parse_args(["ready"]).competition == "main3"
+    assert parser.parse_args(["ready"]).competition == "main4"
     for key in ACTIVE_COMPETITIONS:
         assert parser.parse_args(["ready", "--competition", key.upper()]).competition == key
-    for key in ("main", "main2", "mix01", "mix06"):
+    for key in ("main", "main2", "main3", "mix01", "mix06"):
         with pytest.raises(SystemExit):
             parser.parse_args(["ready", "--competition", key])
 
@@ -244,8 +246,6 @@ def test_main3_weights_and_cutover_preserve_recipients():
     defs = chain_config.COMPETITION_DEFAULTS
     weights = defs["main3"]["categories"]
     assert set(weights) == set(defs["main2"]["categories"]) | {"stack-edu", "3", "4plus"}
-    import json
-    from pathlib import Path
     inventory = json.loads((Path(__file__).resolve().parents[2] / "website/datasets/inventory.json").read_bytes())
     totals = {row["name"]: row["total_tokens"] for row in inventory["sources"]}
     total = sum(totals[c] for c in weights)
@@ -264,3 +264,49 @@ def test_main3_weights_and_cutover_preserve_recipients():
     assert dict(zip(*replacement_rewards(replacement_after_win(new, "main3", "next"))))["next"] == .4
     with pytest.raises(ValueError, match="retired"):
         replacement_after_win(new, "main2", "later")
+    from teutonic.weights.policy import begin_main4
+    main4 = begin_main4(new)
+    assert replacement_rewards(main4) == replacement_rewards(new)
+    seeded = replacement_after_win(main4, "mix10", "ten")
+    assert dict(zip(*replacement_rewards(seeded))) == {"old": .4, "seven": .1, "eight": .2, "ten": .3}
+    eight = replacement_after_win(seeded, "mix08", "new-eight")
+    assert dict(zip(*replacement_rewards(eight)))["new-eight"] == .2
+    assert dict(zip(*replacement_rewards(replacement_after_win(eight, "main4", "winner")))) == {
+        "winner": .5, "new-eight": .2, "ten": .3}
+    assert dict(zip(*replacement_rewards(replacement_after_win(main4, "main4", "winner")))) == {
+        "winner": .5, "eight": .2, "six": .2, "seven": .1}
+    first = replacement_after_win(main4, "main4", "winner")
+    both = replacement_after_win(first, "mix10", "ten")
+    assert dict(zip(*replacement_rewards(both))) == {"winner": .5, "eight": .2, "ten": .3}
+    shared = replacement_after_win(both, "mix10", "winner")
+    assert dict(zip(*replacement_rewards(shared))) == {"winner": .8, "eight": .2}
+    with pytest.raises(ValueError, match="retired"):
+        replacement_after_win(main4, "main3", "later")
+
+
+def test_main4_quotas_follow_inventory_before_discards():
+    from teutonic.evaluation.packed_text import effective_token_budget, mix_categories
+    spec = chain_config.COMPETITION_DEFAULTS["main4"]
+    rows = mix_categories("main4", spec, chain_config.CATEGORY_REGISTRY)
+    inventory = json.loads(Path("website/datasets/inventory.json").read_text())
+    counts = {(r["dataset"], r["name"]): r["total_tokens"] for r in inventory["sources"]}
+    total = sum(counts[r["dataset"], r["category"]] for r in rows)
+    assert len(rows) == 56
+    assert all(r["weight"] == counts[r["dataset"], r["category"]] / total for r in rows)
+    assert sum(bool(r["empty_buckets"]) for r in rows) == 5
+    import csv
+    from teutonic.evaluation.packed_text import small_buckets
+    for competition, file, target in [
+        ("main4", "category-quotas", 56_967_106), ("mix10", "mix10-category-quotas", 51_726_379)
+    ]:
+        rows = mix_categories(competition, chain_config.COMPETITION_DEFAULTS[competition], chain_config.CATEGORY_REGISTRY)
+        with Path(f"deployment/main4/{file}.csv").open() as stream:
+            report = list(csv.DictReader(stream))[:-1]
+        populations = {(r["dataset"], r["category"], bucket): int(r[column])
+                       for r in report for bucket, column in [("2-4096", "short_documents"), ("4097-16384", "long_documents")]}
+        for row in rows:
+            row["small_buckets"] = small_buckets(populations, row)
+        assert effective_token_budget({"categories": rows, "token_budget": 60_000_000}) == target
+    assert sum(r["weight"] for r in rows if r["dataset"] in {"nemotron-cc-v2", "nemotron-cc-v2.1"}) == pytest.approx(.53)
+    assert sum(r["weight"] for r in rows if r["dataset"] == "nemotron-cc-math-v1") == pytest.approx(.21)
+    assert sum(r["weight"] for r in rows if "code" in r["dataset"]) == pytest.approx(.17)

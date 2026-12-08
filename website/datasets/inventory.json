@@ -351,6 +351,342 @@
       "dtype": "utf-8",
       "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-Math-v1/tree/397a2502f2028c659ba411a6c4935b464a7f03aa",
       "manifest_sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
+    },
+    {
+      "name": "data",
+      "dataset": "nemotron-cc-code-v1",
+      "total_tokens": 410603448433,
+      "total_documents": 216340226,
+      "total_shards": 11663,
+      "total_utf8_bytes": 1549940983004,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-Code-v1/tree/a3f1fc2502ab7862e22b18095f5b6e45678978c5",
+      "manifest_sha256": "325a3609912a8804bb06067d2ed4d6dba393efc3e4e177e44a52953cca0ebfce"
+    },
+    {
+      "name": "Diverse-QA",
+      "dataset": "nemotron-cc-v2",
+      "total_tokens": 679872309082,
+      "total_documents": 1226040177,
+      "total_shards": 25063,
+      "total_utf8_bytes": 3270338303310,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2/tree/2669787c66d18601c0e91167fd520be6c1245865",
+      "manifest_sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    {
+      "name": "High-Quality",
+      "dataset": "nemotron-cc-v2",
+      "total_tokens": 628020630996,
+      "total_documents": 830561051,
+      "total_shards": 22053,
+      "total_utf8_bytes": 2905914784371,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2/tree/2669787c66d18601c0e91167fd520be6c1245865",
+      "manifest_sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    {
+      "name": "High-Quality-Synthetic",
+      "dataset": "nemotron-cc-v2",
+      "total_tokens": 1234778428897,
+      "total_documents": 3115906685,
+      "total_shards": 57837,
+      "total_utf8_bytes": 6172225837613,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2/tree/2669787c66d18601c0e91167fd520be6c1245865",
+      "manifest_sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    {
+      "name": "Medium-High-Quality",
+      "dataset": "nemotron-cc-v2",
+      "total_tokens": 533891066124,
+      "total_documents": 610777988,
+      "total_shards": 18988,
+      "total_utf8_bytes": 2512733487699,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2/tree/2669787c66d18601c0e91167fd520be6c1245865",
+      "manifest_sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    {
+      "name": "High-Quality",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 25029520663,
+      "total_documents": 29118975,
+      "total_shards": 965,
+      "total_utf8_bytes": 127780922713,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "High-Quality-DQA",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 8196258020,
+      "total_documents": 7805637,
+      "total_shards": 245,
+      "total_utf8_bytes": 32626717929,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "High-Quality-Synthetic",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 91640594919,
+      "total_documents": 129861935,
+      "total_shards": 3642,
+      "total_utf8_bytes": 473369907561,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "High-Quality-Translated-To-English",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 39224700087,
+      "total_documents": 66752075,
+      "total_shards": 1446,
+      "total_utf8_bytes": 190703525960,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "High-Quality-Translated-To-English-Synthetic",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 155943669056,
+      "total_documents": 267347553,
+      "total_shards": 6032,
+      "total_utf8_bytes": 798076408761,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "Medium-High-Quality",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 16507520422,
+      "total_documents": 17944115,
+      "total_shards": 602,
+      "total_utf8_bytes": 80169537953,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "Medium-High-Quality-Synthetic",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 2102339048610,
+      "total_documents": 3171526493,
+      "total_shards": 77719,
+      "total_utf8_bytes": 10291305225358,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "Medium-High-Quality-Translated-To-English",
+      "dataset": "nemotron-cc-v2.1",
+      "total_tokens": 26633151211,
+      "total_documents": 46019249,
+      "total_shards": 961,
+      "total_utf8_bytes": 126721930254,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-CC-v2.1/tree/ba6f2aaef7ada865bb08fc08640ca292150097db",
+      "manifest_sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    {
+      "name": "Synthetic-Code",
+      "dataset": "nemotron-pretraining-code-v1",
+      "total_tokens": 171457512181,
+      "total_documents": 312749682,
+      "total_shards": 5690,
+      "total_utf8_bytes": 737880046616,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v1/tree/01393d3bd890ddc5c15da8a2c9afb57391277659",
+      "manifest_sha256": "6aed6997f8d058ad29a561d636745bae485b641047c6a4f928f838ac01586446"
+    },
+    {
+      "name": "synthetic-code-review",
+      "dataset": "nemotron-pretraining-code-v2",
+      "total_tokens": 75086504450,
+      "total_documents": 85504163,
+      "total_shards": 2432,
+      "total_utf8_bytes": 322144450510,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v2/tree/7b1a453d43e3c0df9749834b04f1a9510c0f5e5b",
+      "manifest_sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    {
+      "name": "synthetic-question-answering",
+      "dataset": "nemotron-pretraining-code-v2",
+      "total_tokens": 235017590552,
+      "total_documents": 390659024,
+      "total_shards": 7488,
+      "total_utf8_bytes": 997198115962,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v2/tree/7b1a453d43e3c0df9749834b04f1a9510c0f5e5b",
+      "manifest_sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    {
+      "name": "synthetic-rewriting",
+      "dataset": "nemotron-pretraining-code-v2",
+      "total_tokens": 74660624497,
+      "total_documents": 99900168,
+      "total_shards": 2432,
+      "total_utf8_bytes": 322664450728,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v2/tree/7b1a453d43e3c0df9749834b04f1a9510c0f5e5b",
+      "manifest_sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    {
+      "name": "synthetic-student-teacher",
+      "dataset": "nemotron-pretraining-code-v2",
+      "total_tokens": 25309119180,
+      "total_documents": 44930957,
+      "total_shards": 896,
+      "total_utf8_bytes": 118415613151,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v2/tree/7b1a453d43e3c0df9749834b04f1a9510c0f5e5b",
+      "manifest_sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    {
+      "name": "synthetic-transpilation",
+      "dataset": "nemotron-pretraining-code-v2",
+      "total_tokens": 26597852977,
+      "total_documents": 25511634,
+      "total_shards": 832,
+      "total_utf8_bytes": 108957949886,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Code-v2/tree/7b1a453d43e3c0df9749834b04f1a9510c0f5e5b",
+      "manifest_sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    {
+      "name": "Nemotron-SFT-Code",
+      "dataset": "nemotron-pretraining-sft-v1",
+      "total_tokens": 56950089679,
+      "total_documents": 76441087,
+      "total_shards": 1832,
+      "total_utf8_bytes": 220113277170,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-SFT-v1/tree/3f1a5b884d0b890f02ead979ce698dc95debd953",
+      "manifest_sha256": "1824787375d1d30854edd201a7ad183062df5e524e1ec6ab467c1bdb8c7aa709"
+    },
+    {
+      "name": "Nemotron-SFT-General",
+      "dataset": "nemotron-pretraining-sft-v1",
+      "total_tokens": 79314335677,
+      "total_documents": 52899567,
+      "total_shards": 2500,
+      "total_utf8_bytes": 329336092300,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-SFT-v1/tree/3f1a5b884d0b890f02ead979ce698dc95debd953",
+      "manifest_sha256": "1824787375d1d30854edd201a7ad183062df5e524e1ec6ab467c1bdb8c7aa709"
+    },
+    {
+      "name": "Nemotron-SFT-MATH",
+      "dataset": "nemotron-pretraining-sft-v1",
+      "total_tokens": 92551377564,
+      "total_documents": 48966392,
+      "total_shards": 1947,
+      "total_utf8_bytes": 248202616396,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-SFT-v1/tree/3f1a5b884d0b890f02ead979ce698dc95debd953",
+      "manifest_sha256": "1824787375d1d30854edd201a7ad183062df5e524e1ec6ab467c1bdb8c7aa709"
+    },
+    {
+      "name": "Nemotron-Pretraining-InfiniByte-Reasoning",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 19145502027,
+      "total_documents": 1477083,
+      "total_shards": 493,
+      "total_utf8_bytes": 63193826926,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    },
+    {
+      "name": "Nemotron-Pretraining-Math-Textbooks",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 25866005115,
+      "total_documents": 12898391,
+      "total_shards": 748,
+      "total_utf8_bytes": 98875799663,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    },
+    {
+      "name": "Nemotron-Pretraining-RQA",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 139009868243,
+      "total_documents": 17475128,
+      "total_shards": 3406,
+      "total_utf8_bytes": 439945644772,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    },
+    {
+      "name": "Nemotron-Pretraining-STEM-SFT",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 82130212769,
+      "total_documents": 20907233,
+      "total_shards": 2505,
+      "total_utf8_bytes": 329557592174,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    },
+    {
+      "name": "Nemotron-Pretraining-Scientific-Coding",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 1187624158,
+      "total_documents": 904372,
+      "total_shards": 37,
+      "total_utf8_bytes": 4905763700,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
+    },
+    {
+      "name": "Nemotron-Pretraining-Wiki-Rewrite",
+      "dataset": "nemotron-pretraining-specialized-v1",
+      "total_tokens": 7623519856,
+      "total_documents": 6984781,
+      "total_shards": 200,
+      "total_utf8_bytes": 26281236233,
+      "tokenization_mode": "estimated MiMo tokens",
+      "dtype": "utf-8",
+      "manifest_url": "https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1/tree/e66d69f57fdc95d4b50506e3968debb0e0cd74af",
+      "manifest_sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
     }
   ],
   "datasets": {
@@ -373,6 +709,41 @@
       "bucket": "dataset-priv",
       "key": "nemotron-cc-math-v1/manifest.json",
       "sha256": "5c378bc53dfbe898e01aa34225bdc7e6aa90634ab4086e18a15eb2ddf1fbed8e"
+    },
+    "nemotron-cc-code-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-code-v1/manifest.json",
+      "sha256": "325a3609912a8804bb06067d2ed4d6dba393efc3e4e177e44a52953cca0ebfce"
+    },
+    "nemotron-cc-v2": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-v2/manifest.json",
+      "sha256": "c498766058f0fb5e49736dec4e1345b54ceae5eec0d72f8ead930fc88b5e14ab"
+    },
+    "nemotron-cc-v2.1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-cc-v2.1/manifest.json",
+      "sha256": "3b60ba82259ecefd3c587c0adc21068c39fce8e1b878c5bf56eae02a1af82c3f"
+    },
+    "nemotron-pretraining-code-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-code-v1/manifest.json",
+      "sha256": "6aed6997f8d058ad29a561d636745bae485b641047c6a4f928f838ac01586446"
+    },
+    "nemotron-pretraining-code-v2": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-code-v2/manifest.json",
+      "sha256": "618ed0dd6f474998f29ac45d251141b9f1c4a0a5ddb36915de40f765cd08896b"
+    },
+    "nemotron-pretraining-sft-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-sft-v1/manifest.json",
+      "sha256": "1824787375d1d30854edd201a7ad183062df5e524e1ec6ab467c1bdb8c7aa709"
+    },
+    "nemotron-pretraining-specialized-v1": {
+      "bucket": "dataset-priv",
+      "key": "nemotron-pretraining-specialized-v1/manifest.json",
+      "sha256": "4ed87003ef9ae29b7da1eba39aff74bdf4b537ac18c6e376e9bfe4b8d3137cfb"
     }
   }
 }

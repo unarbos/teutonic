@@ -97,7 +97,7 @@ def test_public_benchmark_paths_and_running_refresh(competition, prefix, suffix,
 
 
 @pytest.mark.parametrize("path", [
-    "/benchmarks/competitions/mix10/all-kings/results.json",
+    "/benchmarks/competitions/mix11/all-kings/results.json",
     "/benchmarks/competitions/mix01/kings/../private/results.json",
     "/benchmarks/competitions/mix01/kings/king/model.bin",
     "/benchmarks/https://other.example/results.json",

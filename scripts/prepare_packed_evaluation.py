@@ -15,6 +15,8 @@ from teutonic.evaluation.packed_text import (
     BUCKET,
     COLLECTION_FORMAT,
     MIX_FORMAT,
+    mix_categories,
+    check_empty_categories,
     PREFIX,
     DatasetReader,
     PackedDataset,
@@ -24,7 +26,8 @@ from teutonic.evaluation.packed_text import (
     canonical,
     combine_catalogs,
     read_client,
-    sampling_category,
+    catalog_populations,
+    small_buckets,
     validate_collection,
     validate_mix,
 )
@@ -49,16 +52,22 @@ def prepare(dataset, definitions, registry, output, *, catalog=None):
         (output / "collection.json").write_bytes(collection_raw)
         entries.append({"local": "collection.json", **dataset.pin})
     entries.append({"local": "sampling.json", **catalog_pin})
-    available = {(r["dataset"], sampling_category(r["dataset"], r["category"]), r["bucket"]) for r in resolve_catalog(dataset, catalog)["partitions"]}
+    available = catalog_populations(resolve_catalog(dataset, catalog)["partitions"])
     for key, definition in sorted(definitions.items()):
-        categories = [{"category": cat, "dataset": registry[cat]["dataset"], "weight": weight}
-                      for cat, weight in sorted(definition["categories"].items())]
+        categories = mix_categories(key, definition, registry)
+        check_empty_categories(dataset, categories)
         for cat in categories:
+            if key in {"main4", "mix10"}:
+                cat["small_buckets"] = small_buckets(available, cat)
             for bucket in ("2-4096", "4097-16384"):
-                if (cat["dataset"], cat["category"], bucket) not in available:
+                present = (cat["dataset"], cat["category"], bucket) in available
+                if present and bucket in cat.get("empty_buckets", []):
+                    raise ValueError(f"reviewed empty bucket contains documents: {cat}/{bucket}")
+                if not present and bucket not in cat.get("empty_buckets", []):
                     raise ValueError(f"missing required bucket for {key}/{cat['category']}/{bucket}")
         mix = validate_mix({"format": MIX_FORMAT, "competition": key, "dataset": dataset.pin,
                             "sampling": catalog_pin, "categories": categories,
+                            **({"empty_bucket_policy": "discard-under-1m-v1"} if key in {"main4", "mix10"} else {}),
                             "token_budget": definition["long_document_tokens"]})
         raw = canonical(mix)
         sha = hashlib.sha256(raw).hexdigest()

@@ -491,7 +491,7 @@ class MarketTests(unittest.TestCase):
 class DashboardStorageTests(unittest.TestCase):
     def test_refinecode_competition_objects_use_separate_prefixes(self):
         s3 = FakeS3()
-        for key in ("main2", "main3", "mix07", "mix08", "mix09"):
+        for key in ("main2", "main3", "main4", "mix07", "mix08", "mix09"):
             with self.subTest(competition=key):
                 prefix = f"competitions/{key}/"
                 store = DashboardObjectStore(s3, bucket="teutonic-dash", prefix=prefix)
@@ -505,7 +505,7 @@ class DashboardStorageTests(unittest.TestCase):
         self.assertNotIn(("teutonic-dash", "dashboard.json"), s3.objects)
 
     def test_invalid_competition_prefixes_remain_rejected(self):
-        for prefix in ("competitions/main4/", "competitions/main2/../", "competitions/mix00/"):
+        for prefix in ("competitions/main5/", "competitions/main2/../", "competitions/mix00/"):
             with self.subTest(prefix=prefix), self.assertRaises(ValueError):
                 DashboardObjectStore(FakeS3(), bucket="teutonic-dash", prefix=prefix)
 

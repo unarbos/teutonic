@@ -176,26 +176,31 @@ teutonic-miner status
 
 ## Competitions
 
-After the Stack-Edu cutover, miners can select `MAIN3`, `MIX07`, `MIX08` or `MIX09`
+After the MAIN4 cutover, miners can select `MAIN4`, `MIX08` or `MIX10`
 with `teutonic-miner ready --competition MIX08` (also supported by `submit`).
-Omission selects MAIN3. One ready submission per hotkey is shared across all competitions.
+Omission selects MAIN4. One ready submission per hotkey is shared across all competitions.
 
 | Competition | Data mixture (MiMo input-token budget) | Starting opponent |
 | --- | --- | --- |
-| MAIN3 | Original MAIN categories 92.094513%, RefineCode 6.586521%, Stack-Edu 0.462710%, Nemotron CC Math 0.856256% | MAIN2 king pinned at cutover |
-| MIX07 | 100% DCLM; existing configuration unchanged | Existing MIX07 king |
+| MAIN4 | All MAIN3 categories and seven additional Nemotron releases, weighted by inventory tokens | MAIN3 king pinned at cutover |
 | MIX08 | 50% DCLM, 50% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |
-| MIX09 | 100% RefineCode | `teutonic-II-110B-A7B-5Eez-v9` |
+| MIX10 | 53% Web, 17% Code, 21% Math reasoning, 9% SFT/Instruction; inventory-token weights within each group | MAIN3 king pinned at cutover |
 
-MAIN3 pools all 15 Stack-Edu languages. Its index estimates select candidates
+MAIN4 pools all 15 Stack-Edu languages. Its index estimates select candidates
 for the short and long buckets. The evaluator counts actual MiMo input tokens
 including EOS, drawing more whole documents until each Stack-Edu and Nemotron quota is met.
-MAIN2 remains available in historical results. Its reigning king carries the
-40% main reward position into MAIN3. MIX07, MIX08 and MIX09 each have a 20%
-position, with existing recipients and any pending specialist transitions
-preserved. Shared hotkeys receive their combined shares.
+MAIN3, MIX07 and MIX09 remain available in history. At cutover MAIN4 and MIX10
+both start against the same pinned MAIN3 reign. Each competition transfers its reward when it crowns a new king.
+MAIN4 takes the MAIN3 slot’s 40% and 10 percentage points from MIX07. MIX10 takes
+the MIX09 slot’s 20% and the other 10 points from MIX07. MIX08 retains its 20% slot.
 
-Each competition retains a **60M original MiMo-token** whole-document budget and
+MAIN4 and MIX10 assign 40% of each category quota to short documents and 60%
+to long documents. A category/length bucket with fewer than 1,000,000 indexed
+documents discards its quota. The nominal 60M-token budgets yield targets of
+56,967,106 for MAIN4 and 51,726,379 for MIX10. See the [MAIN4 quotas](deployment/main4/category-quotas.csv)
+and [MIX10 quotas](deployment/main4/mix10-category-quotas.csv).
+
+Each competition retains a **60M nominal MiMo-token** whole-document budget and
 **0.0005 bits/byte** threshold. Acceptance uses a byte-weighted bootstrap LCB for reduction
 in loss above the fixed Horizon reference, in bits/byte. PostgreSQL holds the live
 configuration. Documents where both king and challenger match or beat Horizon

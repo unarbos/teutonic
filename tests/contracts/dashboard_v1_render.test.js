@@ -272,9 +272,9 @@ assert.throws(() => dashboard.datasetPresentation({}, {}), /sources must be an a
 // The corpus panel uses the verified inventory, not a competition sampling mix.
 const packedInventory = require("../../website/datasets/inventory.json");
 const packedCorpus = dashboard.mainDatasetPresentation(packedInventory);
-assert.strictEqual(packedCorpus.rows.length, 9);
-assert.strictEqual(packedCorpus.totalTokens, 19414571969239);
-assert.strictEqual(packedCorpus.totalShards, 589486);
+assert.strictEqual(packedCorpus.rows.length, 16);
+assert.strictEqual(packedCorpus.totalTokens, 26479160054684);
+assert.strictEqual(packedCorpus.totalShards, 850140);
 assert.strictEqual(packedCorpus.tokenCountBasis, "original_mimo_token_count");
 const refineCode = packedCorpus.rows.find(row => row.name === "refinecode");
 assert.strictEqual(refineCode.totalTokens, 1032944291389);

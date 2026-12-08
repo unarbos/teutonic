@@ -59,6 +59,8 @@ class PrivateProvenance:
         identity = {"source_repo": repo, "source_revision": revision, "source_file": file,
                     "source_row": int(row["source_row"]), "text_column": src["text_column"],
                     "rendering_policy": src["rendering_policy"]}
+        if "source_filter" in src:
+            identity["source_filter"] = src["source_filter"]
         if digest(identity) != doc.doc_id:
             raise ValueError("private source locator differs from sampled document ID")
         return {"repo": repo, "revision": revision, "file": file, "row": int(row["source_row"]),

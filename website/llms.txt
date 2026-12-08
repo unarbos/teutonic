@@ -150,13 +150,19 @@ Active manifests and thresholds are controlled by PostgreSQL. The public
 dataset summaries reflect those configurations; changing chain.toml alone
 does not change active evaluations.
 
-After the Stack-Edu cutover, the active competitions are MAIN3, MIX07, MIX08
-and MIX09. The miner CLI defaults to MAIN3. One ready submission per hotkey
-applies globally. MAIN3 starts against the reigning MAIN2 king and inherits
-its 40% incentive. MAIN2 results remain in history. MIX07, MIX08 and MIX09
-keep their existing 20% slots and succession rules.
+After the MAIN4 cutover, miners can submit to MAIN4, MIX08 and MIX10. The
+miner CLI defaults to MAIN4. MAIN4 and MIX10 share the MAIN3 incumbent as their
+starting opponent. Each new king takes only its own allocation. MAIN4 takes the prior
+MAIN3 40% and 10 percentage points from MIX07. MIX10 takes the prior MIX09 20%
+and the other 10 points from MIX07. MIX08 retains its 20% slot.
 
-MAIN3 allocates 92.094513% to original MAIN categories, 6.586521% to RefineCode
+MAIN4 adds seven Nemotron releases to MAIN3. MIX10 assigns 53% to Web, 17% to
+Code, 21% to Math and 9% to SFT/Instruction, weighted by inventory tokens within
+each group. For both competitions each category's nominal quota is 40% short and
+60% long. Length buckets below one million documents discard their share.
+The effective targets are 56,967,106 tokens for MAIN4 and 51,726,379 for MIX10.
+
+Historically MAIN3 allocated 92.094513% to original MAIN categories, 6.586521% to RefineCode
 and 0.462710% to Stack-Edu plus 0.856256% to Nemotron CC Math. Stack-Edu’s 15 languages share short and long quotas.
 Estimated MiMo length selects candidates. Actual MiMo input tokens including
 EOS fill each Stack-Edu and Nemotron quota. MIX07 uses DCLM, MIX08 uses equal parts DCLM
@@ -558,16 +564,12 @@ the coldkey.
   exceeds the competition's threshold in bits/byte (rollout setting 0.0005)
 - sample: 60M original MiMo tokens in whole documents, 40/60 short/long quotas;
   alpha=0.001, B=10000, bootstrap seed 0; no windows or early stopping
-- competitions after Stack-Edu cutover: MAIN3, MIX07, MIX08, MIX09;
-  MAIN, MAIN2 and MIX01–06 are retired, with history preserved.
+- competitions after MAIN4 cutover: MAIN4, MIX08, MIX10;
+  MAIN, MAIN2, MAIN3, MIX01–07 and MIX09 are retired, with history preserved.
 - submission: `teutonic-miner register` -> `auth` -> `upload` -> `ready`
   (one shot per hotkey, forever)
 - contract: six genesis files byte-locked; weights only; <=250 GB
-- rewards: MAIN3 40%, MIX07 20%; retired MIX01/MIX06 kings keep 20% each until
-  MIX08/MIX09 first crown a winning challenger. Each first crown replaces the
-  oldest remaining retired king by crown block (reign ID breaks ties). Later
-  wins replace only that competition's own 20%; pinned v9 baselines earn no slot;
-  publication retains the 101-block cadence
+- reward slots as each competition crowns: MAIN4 50%, MIX10 30%, MIX08 20%.
 - code: https://github.com/unarbos/teutonic
 
 ## Reference links

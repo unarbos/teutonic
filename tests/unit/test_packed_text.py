@@ -302,3 +302,50 @@ def test_deficit_reward_and_no_retention_veto():
 def test_invalid_loss_weights(sizes):
     with pytest.raises(ValueError):
         verdict([1.], [1.], [1.], sizes)
+
+
+@pytest.mark.parametrize("empty,discarded", [
+    ([], 0), (["4097-16384"], 24_000), (["2-4096"], 16_000),
+    (["2-4096", "4097-16384"], 40_000),
+])
+def test_main4_discards_only_reviewed_empty_bucket_targets(empty, discarded):
+    _, dataset, catalog, mix = fixture()
+    mix.update(competition="main4", empty_bucket_policy="discard-v1")
+    mix["categories"][0]["empty_buckets"] = empty
+    if empty:
+        with pytest.raises(ValueError, match="contains documents"):
+            sample_documents(dataset, catalog, mix, 17)
+    catalog["partitions"] = [r for r in catalog["partitions"] if r["bucket"] not in empty]
+    docs, summary = sample_documents(dataset, catalog, mix, 17)
+    assert summary["nominal_tokens"] == 40_000
+    assert summary["discarded_tokens"] == discarded
+    assert summary["effective_tokens"] == 40_000 - discarded
+    assert summary["input_tokens"] == sum(d.original_mimo_token_count for d in docs)
+    assert [r["target_tokens"] for r in summary["categories"]] == [
+        0 if "2-4096" in empty else 16_000, 0 if "4097-16384" in empty else 24_000]
+    if empty:
+        mix["categories"][0]["empty_buckets"] = []
+        with pytest.raises(ValueError, match="empty required bucket"):
+            sample_documents(dataset, catalog, mix, 17)
+
+
+def test_minimum_population_is_inclusive_and_per_category():
+    from teutonic.evaluation.packed_text import catalog_populations, small_buckets
+    rows = [{"dataset": "test", "category": cat, "bucket": "2-4096", "lo": 10, "hi": 10 + n}
+            for cat, n in [("a", 999_999), ("b", 500_000), ("b", 500_000)]]
+    populations = catalog_populations(rows)
+    assert small_buckets(populations, {"dataset": "test", "category": "a"}) == ["2-4096"]
+    assert small_buckets(populations, {"dataset": "test", "category": "b"}) == []
+
+
+def test_small_nonempty_bucket_is_reported_without_sampling():
+    _, dataset, catalog, mix = fixture()
+    mix.update(competition="mix10", empty_bucket_policy="discard-under-1m-v1")
+    mix["categories"][0].update(empty_buckets=[], small_buckets=["2-4096", "4097-16384"])
+    docs, summary = sample_documents(dataset, catalog, mix, 17)
+    assert not docs and summary["effective_tokens"] == 0
+    assert summary["discarded_tokens"] == summary["nominal_tokens"] == 40_000
+    assert all(r["population"] > 0 for r in summary["categories"])
+    mix["categories"][0]["small_buckets"] = []
+    with pytest.raises(ValueError, match="population differs"):
+        sample_documents(dataset, catalog, mix, 17)

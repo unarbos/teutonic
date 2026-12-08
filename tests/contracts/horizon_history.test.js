@@ -75,3 +75,27 @@ assert.equal(historyData.main2Kings(payload, 'main3')[0].competition, 'main3');
 assert.ok(app.includes('window.HorizonComparison.updateMain2(d, state.key)'));
 assert.ok(!chart.includes("'>#'+(i+1)"));
 console.log('New MAIN2 crowned winners append automatically; rejected/incomplete/missing-reference rows are excluded; no numbered axis labels.');
+
+async function verifyCutovers() {
+  const panel = {clientWidth: 280, querySelectorAll: () => []};
+  const context = {
+    window: {HorizonHistoryData: historyData}, document: {getElementById: () => panel},
+    fetch: async () => ({ok: true, json: async () => data}),
+    setInterval() {}, ResizeObserver: class { observe() {} }
+  };
+  vm.runInNewContext(chart, context);
+  const view = context.window.HorizonComparison;
+  await view.render();
+  view.markActiveCompetition('main3');
+  assert.match(panel.innerHTML, /NEMOTRON MATH/);
+  assert.doesNotMatch(panel.innerHTML, /MAIN4 DATA UPDATE/);
+  view.markActiveCompetition('main4');
+  const positions = () => [...panel.innerHTML.matchAll(/class="dataset-change-line" x1="([\d.]+)"/g)].map(m => Number(m[1]));
+  const lines = positions();
+  assert.equal(lines.length, 3);
+  assert.ok(lines[0] < lines[1] && lines[1] < lines[2]);
+  assert.match(panel.innerHTML, /MAIN4 DATA UPDATE/);
+  view.updateMain2(payload, 'main4');
+  assert.ok(positions()[2] < lines[2]); // The first MAIN4 kings appear beyond the marker.
+}
+verifyCutovers().catch(error => { console.error(error); process.exitCode = 1; });

@@ -72,6 +72,8 @@
         "dataset_label": { "type": "string", "minLength": 1 },
         "eval_n": { "type": "integer", "minimum": 0 },
         "token_budget": { "type": "integer", "minimum": 1 },
+        "effective_tokens": { "type": "integer", "minimum": 0 },
+        "discarded_tokens": { "type": "integer", "minimum": 0 },
         "loss_unit": { "const": "bits/byte" },
         "delta_threshold": { "type": "number", "minimum": 0, "maximum": 100 },
         "created_at": { "$ref": "#/$defs/timestamp" },

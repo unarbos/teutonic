@@ -10,9 +10,12 @@ from dataclasses import asdict
 
 import numpy as np
 
-from teutonic.evaluation.categories import apportion, category_seed
+from teutonic.evaluation.categories import category_seed
 from teutonic.evaluation.packed_text import (
     BUCKETS,
+    MIN_BUCKET_DOCUMENTS,
+    category_targets,
+    check_empty_categories,
     ESTIMATED_DATASETS,
     CATALOG_FORMAT,
     digest,
@@ -46,24 +49,41 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
         seen.add(key)
         dataset_name, physical_category, bucket = identity
         intervals.setdefault((dataset_name, sampling_category(dataset_name, physical_category), bucket), []).append(row)
-    categories = sorted(mix["categories"], key=lambda c: (c["dataset"], c["category"]))
-    quotas = apportion(mix["token_budget"], len(categories), [c["weight"] for c in categories])
+    check_empty_categories(dataset, mix["categories"])
+
     def sample_category(item):
-        category, quota = item
+        category, targets = item
         document_ids = set()
         measured = category["dataset"] in ESTIMATED_DATASETS
         if measured and measure_tokens is None:
             raise ValueError("Estimated-length sampling requires actual MiMo tokenization")
         rng = np.random.default_rng(category_seed(seed, f"documents|{category['dataset']}|{category['category']}"))
-        targets = apportion(quota, len(BUCKETS), [b[3] for b in BUCKETS])
         for (name, minimum, maximum, _weight), target in zip(BUCKETS, targets, strict=True):
             rows = sorted(intervals.get((category["dataset"], category["category"], name), []), key=lambda x: x["path"])
             ends, population = [], 0
             for row in rows:
                 population += row["hi"] - row["lo"]
                 ends.append(population)
+            if "small_buckets" in category:
+                small = 0 < population < MIN_BUCKET_DOCUMENTS
+                if small != (name in category["small_buckets"]):
+                    raise ValueError("catalog population differs from pinned small buckets")
+                if small:
+                    summaries.append({**category, "bucket": name, "population": population, "target_tokens": 0,
+                                      "discarded_tokens": target, "sampled_tokens": 0, "documents": 0})
+                    continue
+            if name in category.get("empty_buckets", []):
+                if population:
+                    raise ValueError(f"reviewed empty bucket contains documents: {category}/{name}")
+                summaries.append({**category, "bucket": name, "population": 0, "target_tokens": 0,
+                                  "discarded_tokens": target, "sampled_tokens": 0, "documents": 0})
+                continue
             if not population:
                 raise ValueError(f"empty required bucket: {category}/{name}")
+            if target == 0 and "empty_buckets" in category:
+                summaries.append({**category, "bucket": name, "population": population,
+                                  "target_tokens": 0, "sampled_tokens": 0, "documents": 0})
+                continue
             used, tokens, count = set(), 0, 0
             estimated = rejected = 0
             while count == 0 or tokens < target:
@@ -125,7 +145,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
     # Its candidate reads still share the full bounded index executor.
     group, document_ids = [], set()
     with ThreadPoolExecutor(max_workers=index_workers) as reads:
-        for item in zip(categories, quotas, strict=True):
+        for item in category_targets(mix):
             for doc in sample_category(item):
                 if doc.doc_id in document_ids:
                     raise ValueError("duplicate document ID across categories")
@@ -139,7 +159,13 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
 
 
 def sampling_metadata(documents, summaries):
-    return {"digest": digest([asdict(d) for d in documents]), "categories": summaries,
+    budgets = {}
+    if summaries and "empty_buckets" in summaries[0]:
+        effective = sum(row["target_tokens"] for row in summaries)
+        discarded = sum(row.get("discarded_tokens", 0) for row in summaries)
+        budgets = {"nominal_tokens": effective + discarded, "effective_tokens": effective,
+                   "discarded_tokens": discarded}
+    return {**budgets, "digest": digest([asdict(d) for d in documents]), "categories": summaries,
             "n_documents": len(documents),
             "input_tokens": sum(row["sampled_tokens"] for row in summaries),
             "sampling_order": "category-bucket-draw"}

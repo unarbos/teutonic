@@ -78,7 +78,7 @@ def test_replacement_rejects_double_slots_and_uncutover_or_retired_wins():
 
 
 def test_mix07_manifest_is_only_dclm_and_local_preparation_needs_only_dclm(tmp_path, monkeypatch):
-    assert "mix07" in ACTIVE_COMPETITIONS and "mix04" not in ACTIVE_COMPETITIONS
+    assert not {"mix07", "mix04"}.intersection(ACTIVE_COMPETITIONS)
     definition = chain_config.COMPETITION_DEFAULTS["mix07"]
     assert definition["categories"] == {"dclm-baseline-1.0": 1.0}
     dclm = next(s for s in original_sources() if s.name == "dclm-baseline-1.0")

@@ -18,6 +18,7 @@ import chain_config
 from scripts.publish_packed_evaluation import validate_bundle
 from scripts.retire_mix_competitions import apply_plan
 from teutonic.evaluation.configuration import DatasetManifestSnapshot, store_evaluation_configuration
+from teutonic.evaluation.packed_text import mix_categories
 from teutonic.weights.contracts import weight_payload_digest
 from teutonic.weights.policy import (
     REFINECODE_COMPETITIONS, begin_refinecode_replacement, mapped_weight_plan, replacement_rewards,
@@ -83,9 +84,15 @@ def configurations(directory, expected=NEW):
     for mix in mixes:
         key = mix["competition"]
         definition = chain_config.COMPETITION_DEFAULTS[key]
-        categories = [{"dataset": chain_config.CATEGORY_REGISTRY[c]["dataset"], "category": c, "weight": w}
-                      for c, w in sorted(definition["categories"].items())]
-        if sorted(mix["categories"], key=lambda c: c["category"]) != categories or mix["token_budget"] != definition["long_document_tokens"]:
+        categories = mix_categories(key, definition, chain_config.CATEGORY_REGISTRY)
+        def by_identity(rows):
+            return sorted(rows, key=lambda row: (row["dataset"], row["category"]))
+
+        reviewed = [{k: v for k, v in row.items() if k != "small_buckets"} for row in mix["categories"]]
+        if key in {"main4", "mix10"} and mix.get("empty_bucket_policy") != "discard-under-1m-v1":
+            raise ValueError("rollout requires the million-document cutoff")
+        if (by_identity(reviewed) != by_identity(categories)
+                or mix["token_budget"] != definition["long_document_tokens"]):
             raise ValueError("bundle differs from reviewed chain.toml weights or budget")
         entry = next(e for e, _ in artifacts if e["key"].startswith(f"teutonic-text/splits/{key}/"))
         result[key] = dict(dataset_label=key, n=0, delta_threshold=definition["delta_threshold"],

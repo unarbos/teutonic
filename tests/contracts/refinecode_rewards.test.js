@@ -9,3 +9,17 @@ const last = {...first,kings:{...first.kings,mix08:'winner'},legacy:[]};
 assert.deepEqual(ui.competitionRewardShares(last),{main2:.4,mix07:.2,mix09:.2,mix08:.2});
 assert.equal(ui.competitionRewardShares({version:'four-competition-v3'}),null);
 assert.deepEqual(ui.competitionRewardShares({version:'refinecode-competitions-v5',kings:{main2:'main',mix07:'seven',mix08:'v9',mix09:'v9'}}),{main2:.4,mix07:.2,mix08:.2,mix09:.2});
+
+const previous = {
+    version: "stack-edu-main3-v7",
+    kings: {main3: "old-main", mix07: "seven", mix08: "eight", mix09: "nine"},
+    legacy: []
+};
+const cutover = {version: "main4-v8", previous, kings: {}};
+assert.deepEqual(ui.competitionRewardShares(cutover), {main3: .4, mix07: .2, mix08: .2, mix09: .2});
+cutover.kings.main4 = "winner";
+assert.deepEqual(ui.competitionRewardShares(cutover), {main4: .5, mix07: .1, mix08: .2, mix09: .2});
+cutover.kings.mix10 = "ten";
+assert.deepEqual(ui.competitionRewardShares(cutover), {main4: .5, mix08: .2, mix10: .3});
+delete cutover.kings.main4;
+assert.deepEqual(ui.competitionRewardShares(cutover), {main3: .4, mix07: .1, mix08: .2, mix10: .3});

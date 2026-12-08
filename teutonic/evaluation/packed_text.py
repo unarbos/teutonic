@@ -14,13 +14,15 @@ import re
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 import numpy as np
+
+from .categories import apportion
 
 FORMAT = "teutonic-packed-text-v2"
 MIX_FORMAT = "teutonic-packed-text-mix"
@@ -33,6 +35,34 @@ PRIVATE_CATALOGS = {
     "nemotron-cc-math-v1": {
         "bucket": "dataset-priv", "key": "nemotron-cc-math-v1/sampling.json",
         "sha256": "12ec1cc24865e52d2b296de358f62e4ead0e1fca905983488b855fc2e4472a13",
+    },
+    "nemotron-cc-code-v1": {
+        "bucket": "dataset-priv", "key": "nemotron-cc-code-v1/sampling.json",
+        "sha256": "97673105e80b784c69412d98aa1f33d1b47c8e960af28cbc7214d34ebc31a275",
+    },
+    "nemotron-cc-v2": {
+        "bucket": "dataset-priv", "key": "nemotron-cc-v2/sampling.json",
+        "sha256": "d738b318032c38003a10f46c2cfafd7ec0d3bdec05a97a7fb884099c3716f6d9",
+    },
+    "nemotron-cc-v2.1": {
+        "bucket": "dataset-priv", "key": "nemotron-cc-v2.1/sampling.json",
+        "sha256": "8206d5e1ae7d5301664cf20dce5ee6f5e31b33f7e5b8de29a87a448cb7535502",
+    },
+    "nemotron-pretraining-code-v1": {
+        "bucket": "dataset-priv", "key": "nemotron-pretraining-code-v1/sampling.json",
+        "sha256": "3669cdb4728f93f331d6942a0566bb2480b310d76a885d67306ee54f285e6f33",
+    },
+    "nemotron-pretraining-code-v2": {
+        "bucket": "dataset-priv", "key": "nemotron-pretraining-code-v2/sampling.json",
+        "sha256": "21269d21722787ca4c133946877260eb3ed7f18da1a64e788a4339cb545f8fcf",
+    },
+    "nemotron-pretraining-sft-v1": {
+        "bucket": "dataset-priv", "key": "nemotron-pretraining-sft-v1/sampling.json",
+        "sha256": "920043c8b842a820a4476672e6654e616a86ff5800fd6d31f01c5c246a78fb63",
+    },
+    "nemotron-pretraining-specialized-v1": {
+        "bucket": "dataset-priv", "key": "nemotron-pretraining-specialized-v1/sampling.json",
+        "sha256": "81525f4a33f78ed39075e0e6aed68920bf2d8ff2b0d938aa173d7f07d1925a35",
     },
 }
 DATASET_ROOTS["dataset-priv"] = tuple(name + "/" for name in PRIVATE_CATALOGS)
@@ -139,8 +169,70 @@ def validate_pin(pin):
     return dict(pin)
 
 
+def mix_categories(competition, definition, registry):
+    rows = []
+    for key, weight in sorted(definition["categories"].items()):
+        entry = registry[key]
+        row = {"dataset": entry["dataset"], "category": entry.get("category", key), "weight": weight}
+        if competition in {"main4", "mix10"}:
+            row["empty_buckets"] = entry.get("empty_buckets", [])
+        rows.append(row)
+    return rows
+
+
+def check_empty_categories(dataset, categories):
+    """Distinguish a known category with no eligible lengths from a misspelled category."""
+    empty = {(c["dataset"], c["category"]) for c in categories
+             if len(c.get("empty_buckets", [])) == len(BUCKETS)}
+    if not empty:
+        return
+    for source in dataset.sources.values() if dataset.sources else [dataset]:
+        for row in source.manifest.get("categories", []):
+            empty.discard((row["dataset"], sampling_category(row["dataset"], row["category"])))
+        for obj in source.objects.values():
+            if obj["role"] == "index":
+                empty.discard((obj["dataset"], sampling_category(obj["dataset"], obj["category"])))
+    if empty:
+        raise ValueError(f"unknown empty categories: {sorted(empty)}")
+
+
+MIN_BUCKET_DOCUMENTS = 1_000_000
+
+
+def catalog_populations(partitions):
+    counts = Counter()
+    for row in partitions:
+        dataset = row["dataset"]
+        counts[dataset, sampling_category(dataset, row["category"]), row["bucket"]] += row["hi"] - row["lo"]
+    return counts
+
+
+def small_buckets(counts, category):
+    return [label for label, *_ in BUCKETS
+            if 0 < counts[category["dataset"], category["category"], label] < MIN_BUCKET_DOCUMENTS]
+
+
+def category_targets(mix):
+    categories = sorted(mix["categories"], key=lambda c: (c["dataset"], c["category"]))
+    quotas = apportion(mix["token_budget"], len(categories), [c["weight"] for c in categories])
+    for category, quota in zip(categories, quotas, strict=True):
+        yield category, apportion(quota, len(BUCKETS), [b[3] for b in BUCKETS])
+
+
+def effective_token_budget(mix):
+    return sum(target for category, targets in category_targets(mix)
+               for bucket, target in zip(BUCKETS, targets, strict=True)
+               if bucket[0] not in category.get("empty_buckets", [])
+               and bucket[0] not in category.get("small_buckets", []))
+
+
 def validate_mix(value):
     required = {"format", "competition", "dataset", "sampling", "categories", "token_budget"}
+    main4 = isinstance(value, dict) and value.get("competition") in ("main4", "mix10")
+    if main4:
+        required.add("empty_bucket_policy")
+        if value.get("empty_bucket_policy") not in ("discard-v1", "discard-under-1m-v1"):
+            raise ValueError("unsupported bucket sampling policy")
     if not isinstance(value, dict) or set(value) != required or value["format"] != MIX_FORMAT:
         raise ValueError("expected a document-only packed-text mix")
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", value["competition"]):
@@ -154,8 +246,21 @@ def validate_mix(value):
         raise ValueError("empty category mixture")
     seen = set()
     for row in categories:
-        if not isinstance(row, dict) or set(row) != {"dataset", "category", "weight"}:
+        fields = {"dataset", "category", "weight"}
+        if main4:
+            fields.add("empty_buckets")
+            if value["empty_bucket_policy"] == "discard-under-1m-v1":
+                fields.add("small_buckets")
+        if not isinstance(row, dict) or set(row) != fields:
             raise ValueError("invalid mixture category")
+        if main4:
+            empty = row["empty_buckets"]
+            if not isinstance(empty, list) or empty != [b[0] for b in BUCKETS if b[0] in empty]:
+                raise ValueError("invalid empty length buckets")
+            small = row.get("small_buckets", [])
+            if (not isinstance(small, list) or small != [b[0] for b in BUCKETS if b[0] in small]
+                    or set(small).intersection(empty)):
+                raise ValueError("invalid underpopulated length buckets")
         identity = (row["dataset"], row["category"])
         if any(not isinstance(x, str) or not x for x in identity) or identity in seen:
             raise ValueError("duplicate or invalid category")
@@ -479,7 +584,7 @@ def validate_collection(value):
             or not 1 <= len(value["sources"]) <= sum(map(len, DATASET_ROOTS.values()))):
         raise ValueError("invalid packed-text collection")
     for name, pin in value["sources"].items():
-        if not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+        if name not in PRIVATE_CATALOGS and not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
             raise ValueError("invalid collection source name")
         validate_pin(pin)
         if pin["bucket"] == "dataset-priv" and (name not in PRIVATE_CATALOGS or pin["key"] != name + "/manifest.json"):

@@ -9,7 +9,7 @@ globalThis.fetch = async (url, options) => {
     return new Response('{"status":"running"}', {headers: {"Content-Type": "application/json"}});
 };
 try {
-    for (const scope of ["king-benchmark-daily", "competitions/main2", "competitions/main3", ...Array.from({length: 9}, (_, i) => "competitions/mix0" + (i + 1))]) {
+    for (const scope of ["king-benchmark-daily", "competitions/main2", "competitions/main3", "competitions/main4", "competitions/mix10", ...Array.from({length: 9}, (_, i) => "competitions/mix0" + (i + 1))]) {
         for (const feed of ["all-kings/results.json", "all-kings/latest.json", "kings/reign-000001/results.json"]) {
             const path = "/benchmarks/" + scope + "/" + feed;
             for (const method of ["GET", "HEAD"]) {
@@ -24,7 +24,7 @@ try {
             assert.equal(calls.length, count);
         }
     }
-    for (const path of ["/benchmarks/competitions/mix10/all-kings/latest.json", "/benchmarks/competitions/main2/private.json"]) {
+    for (const path of ["/benchmarks/competitions/mix11/all-kings/latest.json", "/benchmarks/competitions/main2/private.json"]) {
         await worker.fetch(new Request("https://teutonic.ai" + path));
         assert.ok(!calls.at(-1).url.startsWith(origin));
     }
