@@ -1,24 +1,47 @@
 """Replication correctness and persistent-worker loading lifecycle."""
 
 import os
+import sys
+from importlib.machinery import PathFinder
 from pathlib import Path
 from queue import Queue
 from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+from transformers import GPT2Config
 
 from teutonic.evaluator import engine, replica_loading, sequence_parallel
 
 
 def tiny_checkpoint(path, seed=1):
+    from transformers import GPT2LMHeadModel
+
     torch.manual_seed(seed)
     model = GPT2LMHeadModel(GPT2Config(
         n_layer=1, n_head=2, n_embd=8, n_positions=16, vocab_size=16,
         bos_token_id=0, eos_token_id=1,
     ))
     model.save_pretrained(path, safe_serialization=True)
+
+
+def test_model_config_keeps_snapshot_off_import_path(tmp_path, monkeypatch):
+    GPT2Config().save_pretrained(tmp_path)
+    (tmp_path / "model.safetensors").touch()
+    (tmp_path / "accelerate.py").touch()
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    installed = PathFinder.find_spec("accelerate").origin
+    phases = []
+
+    def check_phase(event):
+        phases.append(event["phase"])
+        assert tmp_path not in map(Path, sys.path)
+        assert PathFinder.find_spec("accelerate").origin == installed
+
+    req = engine.EvalRequest(king_repo="king", challenger_repo="challenger")
+    config, _ = engine.load_model_config(str(tmp_path), req, "test", check_phase)
+    assert config.model_type == "gpt2"
+    assert phases == ["test_config_load_start", "test_config_load_done"]
 
 
 def test_chunks_bound_memory_and_cover_mixed_buffers_and_large_tensors():

@@ -725,12 +725,6 @@ def snapshot_meta(snapshot_dir: str) -> dict:
     }
 
 
-def ensure_snapshot_on_path(snapshot_dir: str) -> None:
-    path = str(Path(snapshot_dir).resolve())
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-
 def split_auto_map_ref(ref: str) -> tuple[str, str] | None:
     if not isinstance(ref, str) or "." not in ref:
         return None
@@ -797,7 +791,6 @@ def load_model_config(snapshot_dir: str, req: EvalRequest, label: str, on_phase=
     if not meta["safetensors"]:
         raise FileNotFoundError(f"{label} snapshot has no .safetensors files: {snapshot_dir}")
 
-    ensure_snapshot_on_path(snapshot_dir)
     if on_phase:
         on_phase({"phase": f"{label}_config_load_start", "snapshot": snapshot_dir})
     try:
