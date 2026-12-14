@@ -210,9 +210,13 @@ take actual totals slightly over their targets.
   receive identical token IDs.
 - Each MINI allocates 50% short and 50% long. Its effective target is
   59,836,147 tokens counted with that channel's competitor tokenizer.
-  Token shares are Web 36.3% (TxT360-v2), Code 11.4% (equal RefineCode
-  and Stack-Edu budgets), Code reasoning 15.2%, Math reasoning 14.0%,
+  Token shares are Web 36.3% (TxT360-v2), Code 11.4%,
+  Code reasoning 15.2%, Math reasoning 14.0%,
   SFT / instruction 6.4% and Behaviors 16.7%.
+  Within Code, each length bucket uses MAIN4's relative token counts
+  rounded to basis points. RefineCode gets 93.44% (3,195,648 tokens)
+  and Stack-Edu gets 6.56% (224,352 tokens) per bucket.
+  Stack-Edu's inventory uses estimated MiMo token counts.
 - Only MINI1 and MINI4 use the [7B Horizon reference](https://huggingface.co/IFM/K2-Horizon-7B/tree/981086dea5fece4134fc6b110ca1215d50c12a86).
 
 The validated backend is vLLM 0.33.0, BF16, V1 runner, batch invariance enabled,

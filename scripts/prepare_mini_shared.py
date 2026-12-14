@@ -10,7 +10,8 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from teutonic.evaluation.mini_channels import validate_document_mix
+from teutonic.evaluation.categories import apportion
+from teutonic.evaluation.mini_channels import SHARED_SHA256, validate_document_mix
 from teutonic.evaluator.mini_sampling import shared_targets
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,14 +31,35 @@ def verify_object(client, pin):
 
 
 def review(mix, parent):
-    groups = {source: group["name"] for group in mix["groups"] for source in group["dataset_quota_basis_points"]}
+    code = next(group for group in mix["groups"] if group["name"] == "code")
+    shares = code["dataset_quota_basis_points"]
+    weights = [
+        sum(row["weight"] for row in parent["categories"] if row["dataset"] == source)
+        for source in shares
+    ]
+    if list(shares.values()) != apportion(10000, len(shares), weights):
+        raise ValueError("Code quotas must follow MAIN4 source token weights")
+    groups = {
+        source: group["name"]
+        for group in mix["groups"]
+        for source in group["dataset_quota_basis_points"]
+    }
     quotas = {}
     for category, targets in shared_targets(mix, parent, mix["token_budget"]):
         source = category["dataset"]
         for bucket, tokens in zip(mix["length_buckets"], targets, strict=True):
             label = bucket["label"]
-            row = quotas.setdefault((source, label), dict(group=groups[source], dataset=source, bucket=label,
-                                                          nominal=0, discarded=0, effective=0))
+            row = quotas.setdefault(
+                (source, label),
+                {
+                    "group": groups[source],
+                    "dataset": source,
+                    "bucket": label,
+                    "nominal": 0,
+                    "discarded": 0,
+                    "effective": 0,
+                },
+            )
             row["nominal"] += tokens
             skipped = label in category["empty_buckets"] + category["small_buckets"]
             row["discarded" if skipped else "effective"] += tokens
@@ -72,7 +94,7 @@ def main():
     if pin != {
         "bucket": "dataset",
         "key": f"teutonic-text/splits/mini-shared/{pin['sha256']}.json",
-        "sha256": pin["sha256"],
+        "sha256": SHARED_SHA256,
     }:
         raise ValueError("invalid mini publication pin")
     mix = validate_document_mix(json.loads(raw))
