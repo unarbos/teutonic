@@ -63,6 +63,11 @@ class MiMoPool:
             self._release()
             raise
 
+    def preload(self):
+        """Start the ordinary layout while the first documents are being prepared."""
+        context = SINGLE_GPU_MAX_TOKENS + 1 if self.minimum_tp == 1 else 131073
+        self._ensure(self.minimum_tp, context)
+
     def score(self, documents, sequences):
         if len(documents) != len(sequences) or not sequences:
             raise ValueError("unaligned or empty replica batch")

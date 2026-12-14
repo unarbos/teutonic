@@ -46,8 +46,8 @@ def stage(bundle, *, netuid, generation, threshold, previous_token_budget=None, 
         if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise ValueError("bundle hash mismatch")
         mix = validate_mix(json.loads(raw))
-        from teutonic.competitions import ACTIVE_COMPETITIONS
-        if mix["competition"] not in ACTIVE_COMPETITIONS:
+        from teutonic.competitions import ACTIVE_PACKED_COMPETITIONS
+        if mix["competition"] not in ACTIVE_PACKED_COMPETITIONS:
             raise ValueError("cannot stage a retired competition for the new rollout")
         url = f"s3://{entry['bucket']}/{entry['key']}"
         snapshot = DatasetManifestSnapshot(mix["competition"], url, entry["sha256"], 1.0, mix)

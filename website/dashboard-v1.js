@@ -37,6 +37,27 @@
     }
 
     function competitionRewardShares(state) {
+        if (state && state.version === "mini-channels-v9") {
+            var previous = state.previous, crowns = state.kings;
+            var old = previous.previous, legacyIds = old.legacy.map(function (entry) { return entry.id; });
+            var eight = old.kings.mix08 ? "mix08" : legacyIds.shift();
+            var nine = old.kings.mix09 ? "mix09" : legacyIds.shift();
+            var units = {};
+            function credit(key, amount) { units[key] = (units[key] || 0) + amount; }
+            var main = crowns.main4 || previous.kings.main4;
+            if (main) credit("main4", 200);
+            else { credit("main3", 160); credit("mix07", 40); }
+            ["mini1", "mini2", "mini3", "mini4"].forEach(function (key) {
+                if (crowns[key]) credit(key, 50);
+                else {
+                    credit(previous.kings.mix08 ? "mix08" : eight, 20);
+                    if (previous.kings.mix10) credit("mix10", 30);
+                    else { credit(nine, 20); credit("mix07", 10); }
+                }
+            });
+            Object.keys(units).forEach(function (key) { units[key] /= 400; });
+            return units;
+        }
         if (!state || ["refinecode-competitions-v5", "refinecode-replacement-v6", "stack-edu-main3-v7", "main4-v8"].indexOf(state.version) < 0) return null;
         if (state.version === "main4-v8") {
             var prior = state.previous, legacy = prior.legacy.slice();
@@ -87,7 +108,7 @@
         }
         var keys = new Set(), active = 0;
         payload.competitions.forEach(function(item) {
-            if (!item || !/^(main|main2|main3|main4|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
+            if (!item || !/^(main|main2|main3|main4|mini[1-4]|math|code|text|mix[0-9]{2})$/.test(item.key) || keys.has(item.key)
                 || typeof item.name !== "string" || !Array.isArray(item.queue)
                 || !Object.prototype.hasOwnProperty.call(item, "current_eval")
                 || !item.service_status || typeof item.service_status !== "object") {
@@ -176,7 +197,7 @@
     }
 
     function lossUnit(record) {
-        return record && (record.loss_unit === "bits/byte" || record.policy_version === "horizon-deficit-bpb" || record.policy_version === "horizon-deficit-active-bpb") ? "bits/byte" : "nats/token";
+        return record && (record.loss_unit === "bits/byte" || record.policy_version === "main4-raw-bpb" || record.policy_version === "horizon-deficit-bpb" || record.policy_version === "horizon-deficit-active-bpb") ? "bits/byte" : "nats/token";
     }
 
     function pinnedKingPresentation(pinned, dashboards, rewardHotkey) {
@@ -441,6 +462,7 @@
         );
         var won = record.accepted === true || verdict === "accepted" || verdict === "challenger";
         var lost = record.accepted === false || verdict === "rejected" || verdict === "king";
+        var rawBpb = record.policy_version === "main4-raw-bpb";
         var filteredDetail = record.policy_version === "horizon-deficit-active-bpb"
             ? " Documents where both models match or beat Horizon are excluded from the reward and bootstrap." : "";
 
@@ -460,7 +482,8 @@
                     ? "The challenger cleared the promotion policy."
                     : "LCB " + lcb.toFixed(6) + " > REQUIRED " + threshold.toFixed(6)
                         + " · MARGIN +" + (lcb - threshold).toFixed(6),
-                detail: lossUnit(record) === "bits/byte" ? "The byte-weighted reduction in loss above Horizon cleared the required confidence bound. Improvements beyond Horizon parity earn no extra reward." + filteredDetail : "The confidence-adjusted improvement was high enough to replace the king."
+                detail: rawBpb ? "The lower confidence bound on the raw bits/byte improvement across all sampled documents exceeded the threshold."
+                    : lossUnit(record) === "bits/byte" ? "The byte-weighted reduction in loss above Horizon cleared the required confidence bound. Improvements beyond Horizon parity earn no extra reward." + filteredDetail : "The confidence-adjusted improvement was high enough to replace the king."
             };
         }
         if (lost) {
@@ -471,7 +494,8 @@
                     ? "The challenger did not clear the promotion policy."
                     : "LCB " + lcb.toFixed(6) + " ≤ REQUIRED " + threshold.toFixed(6)
                         + " · SHORTFALL " + Math.max(0, threshold - lcb).toFixed(6),
-                detail: lossUnit(record) === "bits/byte" ? "The byte-weighted reduction in loss above Horizon did not clear the required confidence bound." + filteredDetail : "The measured improvement was not confident enough to replace the king."
+                detail: rawBpb ? "The lower confidence bound on the raw bits/byte improvement across all sampled documents was at or below the threshold."
+                    : lossUnit(record) === "bits/byte" ? "The byte-weighted reduction in loss above Horizon did not clear the required confidence bound." + filteredDetail : "The measured improvement was not confident enough to replace the king."
             };
         }
         return {
@@ -600,7 +624,7 @@
     }
 
     function benchmarkDetailsKey(competition, kingId, key) {
-        if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
+        if (!/^(main|main2|main3|main4|mini[1-4]|mix0[1-9]|mix10)$/.test(competition || "") || !/^[A-Za-z0-9_-]+$/.test(kingId || "")) return null;
         var prefix = competition === "main" ? "king-benchmark-daily" : "competitions/" + competition;
         var expected = prefix + "/kings/" + kingId + "/results.json";
         return !key || key === expected ? expected : null;
@@ -626,7 +650,7 @@
         var merged = new Map(), generatedAt = null;
         sources.forEach(function(source) {
             var competition = source.competition, payload = source.results || {}, latest = source.latest || {};
-            if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition || "")) throw new Error("unsupported benchmark competition");
+            if (!/^(main|main2|main3|main4|mini[1-4]|mix0[1-9]|mix10)$/.test(competition || "")) throw new Error("unsupported benchmark competition");
             if (source.results && (["teutonic-king-benchmark-all-results.v1", "teutonic-king-benchmark-all-results.v2"].indexOf(payload.schema_version) === -1 || !Array.isArray(payload.kings))) throw new Error("unsupported benchmark results schema");
             var candidates = (payload.kings || []).filter(function(item) { return item && typeof item === "object"; });
             var latestResult = latest.latest_result;
@@ -689,7 +713,7 @@
             var result = item.result || {};
             var model = result.model || {};
             var competition = item.competition || model.competition_key || model.competition || "main";
-            if (!/^(main|main2|main3|main4|mix0[1-9]|mix10)$/.test(competition)) competition = "main";
+            if (!/^(main|main2|main3|main4|mini[1-4]|mix0[1-9]|mix10)$/.test(competition)) competition = "main";
             var byName = {};
             (Array.isArray(result.benchmarks) ? result.benchmarks : []).forEach(function(row) {
                 if (row && typeof row.name === "string") byName[benchmarkKey(row.name)] = row;

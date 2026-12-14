@@ -1,4 +1,4 @@
-"""CPU/network-only checkpoint preparation overlapping reference inference."""
+"""CPU/network-only checkpoint preparation overlapping document sampling."""
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -64,7 +64,7 @@ class ModelDownloads:
             return {role: dict(state) for role, state in self._states.items()}
 
     def check(self):
-        """Propagate download failures between reference batches without waiting."""
+        """Propagate download failures between sampling batches without waiting."""
         if self._future.done():
             self._future.result()
 

@@ -107,8 +107,8 @@ def main():
     parser.add_argument("--reuse-bundle", type=Path, help="reuse catalogs from a verified older collection bundle")
     parser.add_argument("--definitions", type=Path, default=Path("chain.toml"),
                         help="reviewed TOML; use active DB weights for a production migration")
-    from teutonic.competitions import ACTIVE_COMPETITIONS
-    parser.add_argument("--competition", action="append", required=True, choices=ACTIVE_COMPETITIONS,
+    from teutonic.competitions import ACTIVE_PACKED_COMPETITIONS
+    parser.add_argument("--competition", action="append", required=True, choices=ACTIVE_PACKED_COMPETITIONS,
                         help="explicitly select competitions; never auto-reactivate retired mixes")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=64)

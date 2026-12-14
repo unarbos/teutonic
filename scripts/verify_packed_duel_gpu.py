@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run both real GPU phases against a local packed-text fixture; never access R2."""
+"""Run paired MiMo scoring against a local packed-text fixture; never access R2."""
 
 import argparse
 import hashlib
@@ -9,7 +9,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 if __package__ in (None, ""):
@@ -115,7 +114,6 @@ def build_fixture(client, tokenizer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mimo-snapshot", type=Path, required=True)
-    parser.add_argument("--horizon-snapshot", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=False)
@@ -130,15 +128,11 @@ def main():
     client = LocalObjects(args.output_dir / "objects")
     mix = build_fixture(client, tokenizer)
     engine._gpu_ids = engine.parse_gpu_ids()
-    state = args.output_dir / "reference-state"
-    state.mkdir()
-    engine._horizon_downloader = SimpleNamespace(
-        root=state, wait_ready=lambda callback: args.horizon_snapshot.resolve(),
-    )
+    engine.SHARD_CACHE_DIR = args.output_dir / "duel-state"
     req = engine.EvalRequest(king_repo=snapshot, challenger_repo=snapshot,
                              packed_dataset=mix, block_hash="0x" + "a" * 64,
                              hotkey="local-packed-fixture", batch_size=2,
-                             n_bootstrap=1000, delta_threshold=.0015)
+                             n_bootstrap=1000)
     config, _ = engine.load_model_config(snapshot, req, "king")
     req.max_document_tokens = config.max_position_embeddings
     req.vocab_size = config.vocab_size
@@ -156,7 +150,7 @@ def main():
     try:
         with patch.object(document_duel, "read_client", return_value=client), \
                 patch.object(document_duel, "prepared_batches", batches):
-            for name in ("cache-miss", "cache-hit"):
+            for name in ("first", "repeat"):
                 client.calls.clear()
                 events.clear()
                 started = time.monotonic()
@@ -176,25 +170,21 @@ def main():
                 tp = mimo_tensor_parallel_size()
                 if len(replicas) != 8 // tp or any(len(r["gpu_ids"]) != tp for r in replicas):
                     raise AssertionError("fixture did not use the configured MiMo replica topology")
-                expected = metadata["n_documents"] if name == "cache-miss" else 0
-                if metadata["reference_misses"] != expected:
-                    raise AssertionError("unexpected reference-cache behavior")
+                if "horizon" in workers["roles"] or verdict["n_scoring_sequences"] != metadata["n_documents"]:
+                    raise AssertionError("MAIN4 must score every document using only the two competitors")
                 if sum(c["key"].endswith(".utf8") for c in client.calls) != metadata["n_documents"]:
                     raise AssertionError("selected text was not fetched exactly once per duel")
-                if list(state.glob("duel-text-*")):
+                if list(engine.SHARD_CACHE_DIR.glob("duel-text-*")):
                     raise AssertionError("temporary text cache was not cleaned up")
-                if name == "cache-hit":
-                    if "horizon" in workers["roles"]:
-                        raise AssertionError("cache hit ran reference scoring")
+                if name == "repeat":
                     if metadata["digest"] != reports[0]["dataset"]["digest"]:
                         raise AssertionError("sample changed across identical requests")
                     if verdict["sample_results"] != reports[0]["verdict"]["sample_results"]:
-                        raise AssertionError("cached and uncached GPU scores differ")
+                        raise AssertionError("repeated GPU scores differ")
                 reports.append(report)
         (args.output_dir / "summary.json").write_text(json.dumps({
             "passed": True, "dataset": "local synthetic packed-text fixture; no R2 access",
             "documents": reports[0]["dataset"]["n_documents"],
-            "reference_misses": [r["dataset"]["reference_misses"] for r in reports],
             "seconds": [r["seconds"] for r in reports],
             "sample_digest": reports[0]["dataset"]["digest"],
             "identical_scores": True, "self_duel_reward": 0,

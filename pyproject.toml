@@ -28,6 +28,7 @@ evaluator = [
     "accelerate",
     "boto3",
     "gigatoken==0.11.0",
+    "tiktoken==0.14.0",
     "huggingface-hub>=0.34,<2",
     "tokenizers>=0.22,<0.23",
     "fastapi",

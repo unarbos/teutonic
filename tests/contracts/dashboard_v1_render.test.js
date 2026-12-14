@@ -421,6 +421,12 @@ assert.strictEqual(mixedUnits.unit, "nats/token");
 assert.strictEqual(mixedUnits.points[1].avg_king_loss, 1.9);
 assert.strictEqual(dashboard.lossUnit({}), "nats/token");
 assert.strictEqual(dashboard.lossUnit({policy_version:"token-weighted-observed-quantile-v1"}), "nats/token");
+assert.strictEqual(dashboard.lossUnit({policy_version:"main4-raw-bpb"}), "bits/byte");
+for (const accepted of [true, false]) {
+    const decision = dashboard.decisionPresentation({accepted, policy_version:"main4-raw-bpb"});
+    assert.match(decision.detail, /raw bits\/byte improvement across all sampled documents/);
+    assert.doesNotMatch(decision.detail, /Horizon/);
+}
 assert.strictEqual(dashboard.lossUnit({policy_version:"horizon-deficit-bpb"}), "bits/byte");
 assert.strictEqual(dashboard.lossUnit({policy_version:"horizon-deficit-active-bpb"}), "bits/byte");
 assert.match(dashboard.decisionPresentation({accepted:true, policy_version:"horizon-deficit-active-bpb"}).detail, /excluded from the reward and bootstrap/);

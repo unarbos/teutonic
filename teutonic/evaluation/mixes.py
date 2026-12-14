@@ -24,6 +24,8 @@ _RULES = load_rules(DEFAULT_RULES_PATH)
 def validate_definitions():
     from teutonic.competitions import ACTIVE_INCENTIVES, CONFIGURED_COMPETITIONS
 
+    if chain_config.CHANNEL_INCENTIVES != ACTIVE_INCENTIVES:
+        raise ValueError("channel incentives differ from reward policy")
     if set(chain_config.COMPETITION_DEFAULTS) != set(CONFIGURED_COMPETITIONS):
         raise ValueError("configure all current and historical competition definitions")
     for key, spec in chain_config.COMPETITION_DEFAULTS.items():

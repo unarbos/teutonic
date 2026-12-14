@@ -97,9 +97,9 @@ def test_active_competition_defaults_use_60m():
     import tomllib
     from pathlib import Path
 
-    from teutonic.competitions import ACTIVE_COMPETITIONS
+    from teutonic.competitions import ACTIVE_PACKED_COMPETITIONS
 
     config = tomllib.loads((Path(__file__).resolve().parents[2] / 'chain.toml').read_text())
-    for name in ACTIVE_COMPETITIONS:
+    for name in ACTIVE_PACKED_COMPETITIONS:
         assert config['competitions'][name]['long_document_tokens'] == 60_000_000
         assert config['competitions'][name]['delta_threshold'] == .0005

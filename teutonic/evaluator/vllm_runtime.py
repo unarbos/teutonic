@@ -67,7 +67,7 @@ def worker_env(role, gpu_ids):
 
 def runtime_identity():
     result = subprocess.run([worker_python(), "-m", "teutonic.evaluator.vllm_score", "--identity"],
-                            env=worker_env("horizon", []), capture_output=True, text=True,
+                            env=worker_env("king", []), capture_output=True, text=True,
                             check=True, timeout=60)
     identity = json.loads(result.stdout)
     if identity["code"] != code_identity():

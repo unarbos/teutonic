@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired MiMo model engine for packed-text, Horizon-reference evaluation.
+"""Paired MiMo model engine for packed-text evaluation.
 
 - protocol-v3 R2 artifact refs are verified and materialized into a local cache,
 - the king model is cached across evals,
@@ -33,6 +33,7 @@ import types
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -69,10 +70,10 @@ from teutonic.evaluation.protocol_v3 import (
 from teutonic.evaluation.reference_policy import POLICY_VERSION
 from teutonic.evaluator import replica_loading, sequence_parallel
 from teutonic.evaluator.cache_lock import cache_lock
+from teutonic.evaluator.mini_policy import POLICIES as MINI_POLICIES
 from teutonic.evaluator.document_index import DocumentIndexDownloadError, RangeDownloadError
 from teutonic.evaluator.document_masking import masked_model_inputs
 from teutonic.evaluator.gpu_profile import gpu_profile, mimo_tensor_parallel_size, parallel_strategy
-from teutonic.evaluator.horizon import HorizonDownload
 from teutonic.evaluator.module_cache import transformers_module_cache_lock
 from teutonic.storage.artifacts import R2ArtifactResolver
 
@@ -105,7 +106,7 @@ if not 1 <= DEFAULT_BATCH_SIZE <= MAX_BATCH_SIZE:
 DEFAULT_PARALLEL_BATCH_SIZE = 1
 DEFAULT_ALPHA = float(os.environ.get("EVAL_ALPHA", "0.001"))
 DEFAULT_BATCH_TOKEN_BUDGET = DEFAULT_BATCH_SIZE * 2048
-DEFAULT_DELTA = float(os.environ.get("EVAL_DELTA", "0.0015"))
+DEFAULT_DELTA = float(os.environ.get("EVAL_DELTA", str(chain_config.EVALUATION_DELTA_THRESHOLD)))
 DEFAULT_BOOTSTRAP_B = int(os.environ.get("EVAL_BOOTSTRAP_B", "10000"))
 SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "flash_attention_4")
 DEFAULT_ATTN_IMPLEMENTATION = os.environ.get("TEUTONIC_ATTN_IMPLEMENTATION", "eager")
@@ -146,8 +147,6 @@ MODEL_LOADER_VERSION = "load-once-broadcast-v2"
 CACHE_HIGH_WATERMARK_GB = float(os.environ.get("MODEL_CACHE_HIGH_WATERMARK_GB", "500"))
 
 _eval_lock = threading.Lock()
-_horizon_downloader = None
-_idle_horizon = None
 _attempts = EvaluationAttemptRegistry()
 _gpu_ids: list[int] = []
 _king_model = None
@@ -213,10 +212,38 @@ def internal_request_from_v3(
     )
 
 
+def parse_evaluator_request(payload):
+    if "channel_id" in payload and "mechid" in payload:
+        raise ProtocolValidationError("supply only one channel selector")
+    field = "mechid" if "mechid" in payload else "channel_id"
+    data = dict(payload)
+    selector = {field: data.pop(field)} if field in data else {}
+    request = EvaluationRequestV3.from_mapping(data)
+    policy = request.versions["evaluation_policy"]
+    # Preserve the original request payload and digest for retries using the old names.
+    aliases = {f"teutonic-mini-mech{i}-v1": name for i, name in MINI_POLICIES.items()}
+    if policy in aliases:
+        policy = aliases[policy]
+        request = replace(request, versions={**request.versions, "evaluation_policy": policy})
+    if not selector:
+        return request
+    channel_id = selector[field]
+    if type(channel_id) is not int or channel_id not in (0, *MINI_POLICIES):
+        raise ProtocolValidationError("channel_id must be an integer from 0 to 4")
+    expected = MINI_POLICIES.get(channel_id, EVALUATION_POLICY_VERSION)
+    if policy != expected:
+        raise ProtocolValidationError(f"channel_id {channel_id} requires evaluation_policy {expected!r}")
+    return replace(request, request_payload={**request.request_payload, **selector})
+
+
+def request_channel_id(request):
+    return next((i for i, policy in MINI_POLICIES.items() if policy == request.versions["evaluation_policy"]), 0)
+
+
 def validate_protocol_versions(request: EvaluationRequestV3) -> None:
     expected = {
         "evaluator": EVALUATOR_VERSION,
-        "evaluation_policy": EVALUATION_POLICY_VERSION,
+        "evaluation_policy": MINI_POLICIES.get(request_channel_id(request), EVALUATION_POLICY_VERSION),
     }
     if EVALUATOR_CODE_VERSION:
         expected["code"] = EVALUATOR_CODE_VERSION
@@ -2098,8 +2125,9 @@ def ensure_king(req: EvalRequest, snapshot: str, config, config_source: str, dev
     return _king_model
 
 
-def write_current_king_ref(snapshot: str) -> None:
-    ref_file = MODEL_CACHE_DIR / ".current_king"
+def write_current_king_ref(snapshot: str, *, channel_id: int = 0) -> None:
+    # Persisted cache keys predate the channel rename.
+    ref_file = MODEL_CACHE_DIR / (f".current_king.mech{channel_id}" if channel_id else ".current_king")
     try:
         ref_file.parent.mkdir(parents=True, exist_ok=True)
         ref_file.write_text(str(Path(snapshot).resolve()))
@@ -2240,14 +2268,14 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
 
     cache_locks = ExitStack()
     try:
+        channel_id = request_channel_id(protocol_request)
         on_phase({"phase": "setup_start"})
         cache_locks.enter_context(cache_lock(MODEL_CACHE_DIR))
         cache_locks.enter_context(cache_lock(SHARD_CACHE_DIR))
         from teutonic.evaluator.document_duel import run_document_duel
         from teutonic.evaluator.model_downloads import ModelDownloads
 
-        # Sampling and Horizon depend only on the pinned dataset/request, not on
-        # MiMo weights. All checkpoint downloads remain inside the cache locks.
+        # Download checkpoints in parallel with MAIN4 document sampling.
         req = internal_request_from_v3(protocol_request, "", "")
         limits_meta = apply_eval_limits(req, eval_id)
         on_phase({"phase": "limits_applied", **limits_meta})
@@ -2275,10 +2303,17 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
             check_eval_runtime(t0)
             duplicate_meta = reject_duplicate_safetensors(king_snapshot, challenger_snapshot, on_phase=on_phase)
             local_challenger_digest = duplicate_meta["challenger_safetensors_sha256"]
-            duplicate_meta.update(
-                reject_reused_safetensors(local_challenger_digest, on_phase=on_phase)
-            )
+            reuse_key = f"mech{channel_id}:{local_challenger_digest}" if channel_id else local_challenger_digest
+            duplicate_meta.update(reject_reused_safetensors(reuse_key, on_phase=on_phase))
             check_eval_runtime(t0)
+            if channel_id:
+                from teutonic.evaluator.mini_duel import validate_mini_snapshot
+                # Check the immutable tokenizer, architecture and custom code before AutoConfig loads it.
+                attention_meta = {
+                    role: {"checkpoint_validation": validate_mini_snapshot(snapshot, channel_id),
+                           "scoring_backend": "TRITON_ATTN_DIFFKV"}
+                    for role, snapshot in (("king", king_snapshot), ("challenger", challenger_snapshot))
+                }
             king_config, king_artifacts = load_model_config(king_snapshot, req, "king", on_phase=on_phase)
             challenger_config, challenger_artifacts = load_model_config(
                 challenger_snapshot,
@@ -2294,21 +2329,22 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
             req.vocab_size = int(config_value(king_config, "vocab_size") or 0)
             if req.vocab_size <= 0:
                 raise RuntimeError("model config must define a positive vocab_size")
-            attention_meta = {
-                "king": validate_and_report_attention_config(
-                    king_config,
-                    "king",
-                    on_phase=on_phase,
-                ),
-                "challenger": validate_and_report_attention_config(
-                    challenger_config,
-                    "challenger",
-                    on_phase=on_phase,
-                ),
-            }
-            attention_meta = {role: {"checkpoint_validation": report,
-                                     "scoring_backend": "TRITON_ATTN_DIFFKV"}
-                              for role, report in attention_meta.items()}
+            if not channel_id:
+                attention_meta = {
+                    "king": validate_and_report_attention_config(
+                        king_config,
+                        "king",
+                        on_phase=on_phase,
+                    ),
+                    "challenger": validate_and_report_attention_config(
+                        challenger_config,
+                        "challenger",
+                        on_phase=on_phase,
+                    ),
+                }
+                attention_meta = {role: {"checkpoint_validation": report,
+                                         "scoring_backend": "TRITON_ATTN_DIFFKV"}
+                                  for role, report in attention_meta.items()}
 
             prepared.update(king_snapshot=king_snapshot, challenger_snapshot=challenger_snapshot,
                             king_artifacts=king_artifacts, challenger_artifacts=challenger_artifacts,
@@ -2316,11 +2352,17 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
                             model_validation_seconds=time.monotonic() - validation_started)
             return king_snapshot, challenger_snapshot
 
-        verdict, public_dataset_meta, worker_meta = run_document_duel(
-            sys.modules[__name__], req, None, None, on_phase,
-            prepare_models=prepare_models, prepare_sampling_tokenizer=downloads.prepare_sampling_tokenizer,
-            check_preparation=check_preparation,
-        )
+        if channel_id:
+            from teutonic.evaluator.mini_duel import run_mini_duel
+            king_snapshot, challenger_snapshot = prepare_models()
+            verdict, public_dataset_meta, worker_meta = run_mini_duel(
+                sys.modules[__name__], req, channel_id, king_snapshot, challenger_snapshot, on_phase, check_preparation)
+        else:
+            verdict, public_dataset_meta, worker_meta = run_document_duel(
+                sys.modules[__name__], req, None, None, on_phase,
+                prepare_models=prepare_models, prepare_sampling_tokenizer=downloads.prepare_sampling_tokenizer,
+                check_preparation=check_preparation,
+            )
         king_snapshot, challenger_snapshot = prepared["king_snapshot"], prepared["challenger_snapshot"]
         king_artifacts, challenger_artifacts = prepared["king_artifacts"], prepared["challenger_artifacts"]
         duplicate_meta, attention_meta = prepared["duplicate_meta"], prepared["attention_meta"]
@@ -2377,12 +2419,22 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
                     "gpu_ids": list(_gpu_ids),
                     "workers": [spec["worker_id"] for spec in worker_specs],
                     "model_parallel_strategy": parallel_strategy(),
-                    "reference_tensor_parallel_size": 1,
-                    "reference_pipeline_parallel_size": 8,
                     "duel_tensor_parallel_size": mimo_tensor_parallel_size(),
                 },
             )
         )
+        if channel_id:
+            roles = worker_meta["roles"]
+            device = "|".join(f"cuda:{gpu}" for gpu in _gpu_ids)
+            workers = [worker for replicas in roles.values() for worker in replicas]
+            shared = any(not worker["exclusive"] for worker in workers)
+            verdict.update(king_device=device, challenger_device=device,
+                           gpu_memory_fraction=max(worker["settings"]["gpu_memory_utilization"] for worker in workers),
+                           parallel_models=shared, worker_processes=len(_gpu_ids) * (len(roles) if shared else 1),
+                           tensor_parallel_size=1, model_instances_per_side=len(_gpu_ids),
+                           gpus_per_model_instance=1, model_parallel_strategy="mini-tp1-replicas")
+            verdict["hardware"] = dict(gpu_ids=list(_gpu_ids), model_parallel_strategy="mini-tp1-replicas",
+                                       tensor_parallel_size=1, replicas_per_role={role: len(_gpu_ids) for role in roles})
         record_path, result_artifact_sha256 = write_record(
             eval_id,
             {"request": protocol_request.request_payload, "verdict": verdict},
@@ -2391,12 +2443,13 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
         verdict["result_artifact_sha256"] = result_artifact_sha256
         validate_result_v3(verdict, protocol_request)
         if verdict.get("accepted"):
-            write_current_king_ref(challenger_snapshot)
+            write_current_king_ref(challenger_snapshot, channel_id=channel_id)
             on_phase({
                 "phase": "king_promoted",
                 "digest": protocol_request.challenger.expected_digest,
             })
-        record_completed_safetensors_sha(duplicate_meta["challenger_safetensors_sha256"])
+        digest = duplicate_meta["challenger_safetensors_sha256"]
+        record_completed_safetensors_sha(f"mech{channel_id}:{digest}" if channel_id else digest)
         record.state = "completed"
         record.verdict = verdict
         events.put(record.event("verdict", verdict))
@@ -2430,20 +2483,14 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
             cleanup_model_cache()
         finally:
             try:
-                # MiMo workers have exited. Load the next reference in idle time;
-                # this does not delay the terminal verdict or hold up admission.
-                if _idle_horizon is not None:
-                    _idle_horizon.preload()
-            finally:
-                try:
-                    _eval_lock.release()
-                except RuntimeError:
-                    pass
+                _eval_lock.release()
+            except RuntimeError:
+                pass
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _gpu_ids, _model_worker_pool, _horizon_downloader, _idle_horizon
+    global _gpu_ids, _model_worker_pool
     setup_logging()
     profile = gpu_profile()  # Reject invalid profiles before starting workers or downloads.
     MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -2452,13 +2499,8 @@ async def lifespan(app: FastAPI):
     SHARD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     KERNEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _gpu_ids = parse_gpu_ids()
-    from teutonic.evaluator.horizon_pipeline_runtime import (
-        runtime_identity as reference_runtime_identity,
-    )
-    from teutonic.evaluator.idle_horizon import IdleHorizon
     from teutonic.evaluator.vllm_runtime import runtime_identity
     runtime_identity()  # Dependency/plugin/code preflight, without loading GPU weights.
-    reference_identity = reference_runtime_identity()
     if len(_gpu_ids) != 8 or len(set(_gpu_ids)) != 8:
         raise RuntimeError("document evaluation requires eight distinct GPUs")
     log.info(
@@ -2470,23 +2512,11 @@ async def lifespan(app: FastAPI):
         SHARD_CACHE_DIR,
         EVAL_RECORD_DIR,
     )
-    _horizon_downloader = HorizonDownload.from_env(MODEL_CACHE_DIR)
-    if _horizon_downloader is not None:
-        _horizon_downloader.start()
-        _idle_horizon = IdleHorizon(_horizon_downloader, _gpu_ids, reference_identity)
-        _idle_horizon.preload()
     try:
         yield
     finally:
         from teutonic.evaluator.vllm_runtime import close_all_workers
-        if _horizon_downloader is not None:
-            _horizon_downloader.stop()
-        if _idle_horizon is not None:
-            _idle_horizon.close()
-            _idle_horizon = None
         close_all_workers()
-        if _horizon_downloader is not None:
-            _horizon_downloader = None
         if _model_worker_pool is not None:
             _model_worker_pool.close()
             _model_worker_pool = None
@@ -2498,7 +2528,6 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    from teutonic.evaluator.horizon_pipeline import BACKEND as reference_backend
     from teutonic.evaluator.vllm_runtime import worker_status
     from teutonic.evaluator.vllm_score import BACKEND as mimo_backend
     return {
@@ -2513,21 +2542,18 @@ async def health():
             "code": EVALUATOR_CODE_VERSION or None,
         },
         "request_features": {
+            "channel_policies": {0: EVALUATION_POLICY_VERSION, **MINI_POLICIES},
             "whole_documents": "packed-text",
             "early_stopping": False,
-            "reference_deficit": POLICY_VERSION,
-            "scoring_backend": {"horizon": reference_backend, "mimo": mimo_backend},
+            "scoring_backend": {"mimo": mimo_backend},
             "mimo_attention": "TRITON_ATTN_DIFFKV",
             "document_masking": "whole-document-native-eos-no-bos",
         },
         "active_evals": _attempts.active_count(),
         "cache_dir": str(MODEL_CACHE_DIR),
         "shard_cache_dir": str(SHARD_CACHE_DIR),
-        "horizon_download": (
-            _horizon_downloader.status() if _horizon_downloader is not None
-            else {"state": "disabled"}
-        ),
-        "horizon_gpu": _idle_horizon.status() if _idle_horizon is not None else {"state": "disabled"},
+        "horizon_download": {"state": "disabled"},
+        "horizon_gpu": {"state": "disabled"},
         "record_dir": str(EVAL_RECORD_DIR),
         "kernel_cache_dir": str(KERNEL_CACHE_DIR),
         "model_worker_pool": worker_status(),
@@ -2545,15 +2571,13 @@ async def health():
             "model_instances_per_side": 4 // mimo_tensor_parallel_size(),
             "worker_processes": 8 // mimo_tensor_parallel_size(),
             "tensor_parallel_size": mimo_tensor_parallel_size(),
-            "reference_tensor_parallel_size": 1,
-            "reference_pipeline_parallel_size": 8,
             "model_parallel_strategy": parallel_strategy(),
             "grouped_moe": True,
             "persistent_model_workers": True,
             "persistent_mimo_workers": False,
-            "idle_horizon_preload": True,
+            "idle_horizon_preload": False,
             "sequence_pipeline_depth": 2,
-            "reference_loss_cache": True,
+            "reference_loss_cache": False,
             "prefix_cache": False,
             "dtype": "bfloat16",
             "n_bootstrap": DEFAULT_BOOTSTRAP_B,
@@ -2569,7 +2593,7 @@ async def health():
 @app.post("/eval")
 async def start_eval(payload: dict):
     try:
-        request = EvaluationRequestV3.from_mapping(payload)
+        request = parse_evaluator_request(payload)
         validate_protocol_versions(request)
     except ProtocolValidationError as exc:
         raise HTTPException(

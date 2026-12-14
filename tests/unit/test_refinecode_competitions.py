@@ -11,7 +11,7 @@ import chain_config
 from scripts.prepare_packed_evaluation import prepare
 from scripts.publish_packed_evaluation import run, validate_bundle
 from teutonic.access.contracts import ready_signal_payload, ReadySignal
-from teutonic.competitions import ACTIVE_COMPETITIONS, normalize_competition
+from teutonic.competitions import ACTIVE_COMPETITIONS, SUBMISSION_COMPETITIONS, normalize_competition
 from teutonic.evaluation.mixes import validate_definitions
 from teutonic.evaluation.packed_text import (
     COLLECTION_FORMAT, DTYPE, STACK_EDU_DTYPE, DatasetReader, PackedDataset, build_catalog, canonical, digest, validate_pin,
@@ -25,7 +25,7 @@ from teutonic.weights.policy import (
 
 def test_weights_and_baselines():
     validate_definitions()
-    assert ACTIVE_COMPETITIONS == ("main4", "mix08", "mix10")
+    assert ACTIVE_COMPETITIONS == ("main4", "mini1", "mini2", "mini3", "mini4")
     specs, registry = chain_config.COMPETITION_DEFAULTS, chain_config.CATEGORY_REGISTRY
     total = sum(registry[c]["tokens"] for c in specs["main2"]["categories"])
     assert set(specs["main2"]["categories"]) == set(specs["main"]["categories"]) | {"the-stack-v2"}
@@ -35,8 +35,8 @@ def test_weights_and_baselines():
     assert specs["main2"]["starting_king_competition"] == "main"
     for key in ("mix08", "mix09"):
         assert specs[key]["starting_king_model"] == "teutonic-II-110B-A7B-5Eez-v9"
-    for key in ACTIVE_COMPETITIONS:
-        assert specs[key]["incentive"] == {"main4": .5, "mix10": .3, "mix08": .2}[key]
+    for key in ("main4", "mix08", "mix10"):
+        assert specs[key]["incentive"] == (.5 if key == "main4" else 0)
         assert specs[key]["delta_threshold"] == .0005
         assert specs[key]["long_document_tokens"] == 60_000_000
     assert all(specs[k]["incentive"] == 0 for k in ("main", "mix01", "mix06"))
@@ -54,9 +54,9 @@ def test_miner_defaults_to_main4_and_rejects_retired_admission():
     from miner.cli import build_parser
     parser = build_parser()
     assert parser.parse_args(["ready"]).competition == "main4"
-    for key in ACTIVE_COMPETITIONS:
+    for key in SUBMISSION_COMPETITIONS:
         assert parser.parse_args(["ready", "--competition", key.upper()]).competition == key
-    for key in ("main", "main2", "main3", "mix01", "mix06"):
+    for key in ("main", "main2", "main3", "mix01", "mix06", "mix08", "mix10"):
         with pytest.raises(SystemExit):
             parser.parse_args(["ready", "--competition", key])
 
@@ -310,3 +310,37 @@ def test_main4_quotas_follow_inventory_before_discards():
     assert sum(r["weight"] for r in rows if r["dataset"] in {"nemotron-cc-v2", "nemotron-cc-v2.1"}) == pytest.approx(.53)
     assert sum(r["weight"] for r in rows if r["dataset"] == "nemotron-cc-math-v1") == pytest.approx(.21)
     assert sum(r["weight"] for r in rows if "code" in r["dataset"]) == pytest.approx(.17)
+
+
+def test_channel_crowns_transfer_only_the_winning_slot():
+    from itertools import permutations
+    from teutonic.weights.policy import begin_channel_rewards, begin_main3, begin_main4, begin_refinecode_replacement
+
+    old = begin_refinecode_replacement(old_policy(), {"main2": "old", "mix07": "seven"}, [
+        {"id": k, "hotkey": h, "reign_id": k, "crowned_block": n}
+        for n, (k, h) in enumerate([("mix01", "one"), ("mix06", "six")])])
+    old = begin_main4(begin_main3(old))
+    for k in ("main4", "mix08", "mix10"):
+        old = replacement_after_win(old, k, k)
+    start = begin_channel_rewards(old)
+    assert replacement_rewards(start) == replacement_rewards(old)
+    for k in ("mix08", "mix10"):
+        with pytest.raises(ValueError, match="retired"):
+            replacement_after_win(start, k, "someone")
+    for order in permutations(("mini1", "mini2", "mini3", "mini4")):
+        state = start
+        for n, k in enumerate(order, 1):
+            state = replacement_after_win(state, k, k)
+            actual = dict(zip(*replacement_rewards(state)))
+            assert actual.get("mix10", 0) == pytest.approx((4-n)*.075)
+            assert actual.get("mix08", 0) == pytest.approx((4-n)*.05)
+            assert actual["main4"] == .5 and actual[k] == .125
+        state = replacement_after_win(state, "mini3", "main4")
+        assert dict(zip(*replacement_rewards(state)))["main4"] == .625
+        state = replacement_after_win(state, "main4", "next")
+        assert dict(zip(*replacement_rewards(state)))["main4"] == .125
+    pending = begin_channel_rewards(begin_main4(begin_main3(
+        begin_refinecode_replacement(old_policy(), {"main2":"old", "mix07":"seven"}, old["previous"]["legacy"])
+    )))
+    assert dict(zip(*replacement_rewards(replacement_after_win(pending, "mini1", "first")))) == {
+        "first": .125, "one": .15, "six": .15, "old": .4, "seven": .175}

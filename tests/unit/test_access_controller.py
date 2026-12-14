@@ -518,6 +518,31 @@ class AccessControllerContractTests(unittest.TestCase):
                 expected_manifest_sha256=missing_manifest.manifest_sha256,
             )
 
+    def test_mini_upload_verifies_bytes_against_its_channel_contract(self):
+        from unittest.mock import patch
+        from teutonic.evaluation.mini_channels import SEEDS
+
+        files = {"config.json": b"mini config", "model.safetensors": b"weights"}
+        manifest = signed_manifest(self.miner, self.registration, files)
+        prefix = f"models/registrations/{self.registration}/"
+        s3 = FakeS3()
+        for name, body in {**files, "manifest.json": manifest.as_bytes()}.items():
+            s3.put_object(Bucket="private", Key=prefix + name, Body=body,
+                          Metadata={"sha256": hashlib.sha256(body).hexdigest()})
+        controller = R2UploadController(s3, private_model_bucket="private",
+                                        genesis_contract_files={"config.json": "a" * 64})
+        args = dict(model_prefix=prefix, registration_id=self.registration, hotkey=self.hotkey,
+                    expected_manifest_sha256=manifest.manifest_sha256)
+        with patch.dict(SEEDS, {"mini1": {"files": {"config.json": hashlib.sha256(files["config.json"]).hexdigest()}}}):
+            self.assertEqual(controller.verify_manifest(competition="mini1", **args).manifest, manifest)
+            with self.assertRaises(GenesisContractMismatch):
+                controller.verify_manifest(competition="mini2", **args)
+            with self.assertRaises(GenesisContractMismatch):
+                controller.verify_manifest(competition="main4", **args)
+            s3.objects[("private", prefix + "config.json")] = b"changed"
+            with self.assertRaises(GenesisContractMismatch):
+                controller.verify_manifest(competition="mini1", **args)
+
     def test_verifier_hashes_genesis_contract_bytes_instead_of_trusting_metadata(self) -> None:
         expected = b"immutable-genesis-config"
         changed = b"x" * len(expected)

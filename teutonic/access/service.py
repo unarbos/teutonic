@@ -397,6 +397,7 @@ class AccessControllerJobRunner:
             registration_id=str(context["registration_id"]),
             hotkey=context["hotkey"],
             expected_manifest_sha256=str(context["manifest_sha256"]),
+            competition=context.get("competition_key", "main4"),
         )
         self.repository.record_verified_manifest(
             upload_id,
@@ -418,6 +419,7 @@ class AccessControllerJobRunner:
             registration_id=str(context["registration_id"]),
             hotkey=context["hotkey"],
             expected_manifest_sha256=str(context["manifest_sha256"]),
+            competition=context.get("competition_key", "main4"),
         )
         if verified.manifest.model_digest != str(context["model_digest"]):
             raise ArtifactIntegrityError("model digest changed after initial verification")

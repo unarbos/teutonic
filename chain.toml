@@ -425,7 +425,7 @@ web-high-nltk-qa = 0.061281623793980666
 n = 0
 long_document_tokens = 60000000
 delta_threshold = 0.0005
-incentive = 0.2
+incentive = 0.0
 manifest_url = ""
 starting_king_model = "teutonic-II-110B-A7B-5Eez-v9"
 
@@ -710,7 +710,7 @@ starting_king_competition = "main3"
 n = 0
 long_document_tokens = 60000000
 delta_threshold = 0.0005
-incentive = 0.3
+incentive = 0.0
 manifest_url = ""
 
 # Web 53%, code 17%, math 21%, SFT/instruction 9%; token-weighted within each group.
@@ -745,3 +745,11 @@ manifest_url = ""
 "nemotron-pretraining-specialized-v1/Nemotron-Pretraining-STEM-SFT" = 0.014672556757343413
 "nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Scientific-Coding" = 0.00021216897262470527
 "nemotron-pretraining-specialized-v1/Nemotron-Pretraining-Wiki-Rewrite" = 0.0013619412881895596
+
+# MINI channels share a dataset definition independent of the historical category mixes.
+[channel_incentives]
+main4 = 0.5
+mini1 = 0.125
+mini2 = 0.125
+mini3 = 0.125
+mini4 = 0.125

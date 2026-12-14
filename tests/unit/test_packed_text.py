@@ -425,3 +425,16 @@ def test_small_nonempty_bucket_is_reported_without_sampling():
     mix["categories"][0]["small_buckets"] = []
     with pytest.raises(ValueError, match="population differs"):
         sample_documents(dataset, catalog, mix, 17)
+
+
+def test_mini_discards_small_buckets_even_without_pinned_annotations():
+    from teutonic.evaluator.text_sampling import sample_document_batches, sampling_metadata
+
+    _, dataset, catalog, mix = fixture()
+    summaries = []
+    batches = sample_document_batches(dataset, catalog, mix, 17, summaries=summaries,
+                                      mini=True, measure_tokens=lambda doc: pytest.fail("unexpected draw"))
+    assert list(batches) == []
+    metadata = sampling_metadata([], summaries)
+    assert metadata["discarded_tokens"] == metadata["nominal_tokens"] == mix["token_budget"]
+    assert metadata["effective_tokens"] == 0

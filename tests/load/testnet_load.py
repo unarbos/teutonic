@@ -10,6 +10,7 @@ from pathlib import Path
 
 import bittensor as bt
 
+from miner.ready_channels import add_ready_args, ready_cap
 
 ROOT = Path(__file__).resolve().parents[2]
 NETWORK = "test"
@@ -106,7 +107,7 @@ def register_hotkey(name: str) -> None:
         raise RuntimeError(f"btcli failed to register {name}; restart the PM2 job to resume")
 
 
-def run_submission(name: str) -> tuple[str, int]:
+def run_submission(name: str, competition: str, max_burn_tao: str) -> tuple[str, int]:
     print(f"Starting submission worker for {name}", flush=True)
     result = subprocess.run(
         [
@@ -114,6 +115,8 @@ def run_submission(name: str) -> tuple[str, int]:
             str(ROOT / "tests/load/testnet_submission.py"),
             "--hotkey-name",
             name,
+            "--channel", competition,
+            "--max-burn-tao", max_burn_tao,
         ],
         cwd=ROOT,
         check=False,
@@ -132,6 +135,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start", type=int, default=DEFAULT_START)
     parser.add_argument("--count", type=int, default=DEFAULT_COUNT)
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+    add_ready_args(parser)
     return parser.parse_args()
 
 
@@ -147,6 +151,7 @@ def validate_environment() -> None:
 
 def main() -> int:
     args = parse_args()
+    ready_cap(args.competition, args.max_burn_tao)
     validate_environment()
     names = hotkey_names(args.start, args.count)
     if args.concurrency < 1:
@@ -174,7 +179,7 @@ def main() -> int:
                     registered.add(address)
                 else:
                     print(f"Registration already exists for {name}", flush=True)
-                futures.append(executor.submit(run_submission, name))
+                futures.append(executor.submit(run_submission, name, args.competition, args.max_burn_tao))
             except Exception as exc:
                 registration_error = exc
                 print(f"Stopping new registrations: {exc}", flush=True)

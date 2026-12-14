@@ -9,20 +9,22 @@ from test_packed_text import fixture
 
 from teutonic.evaluation.packed_text import canonical
 from teutonic.evaluator import document_duel as duel
-from teutonic.evaluator import idle_horizon, mimo_pool
+from teutonic.evaluator import mimo_pool
 from teutonic.evaluator.model_downloads import ModelDownloads
 
 
-@pytest.mark.parametrize("failure", [None, "horizon", "challenger"])
-@pytest.mark.parametrize("preloaded", [False, True])
+@pytest.mark.parametrize("failure", [None, "king", "challenger", "sampler"])
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("profile,tp", [("b300", 1), ("h200", 2)])
-def test_cache_miss_hit_and_shared_text_with_read_only_r2(
-        tmp_path, monkeypatch, failure, preloaded, deferred, profile, tp):
+def test_main4_paired_only_with_read_only_r2(
+        tmp_path, monkeypatch, failure, deferred, profile, tp):
     monkeypatch.setenv('TEUTONIC_EVALUATOR_GPU_PROFILE', profile)
-    reference_gate, download_started, prepared = threading.Event(), threading.Event(), threading.Event()
-    first_reference_batch = threading.Event()
+    sampling_gate, download_started, prepared = threading.Event(), threading.Event(), threading.Event()
+    workers_ready = threading.Event()
+    first_pair_scored = threading.Event()
     client, _, catalog, mix = fixture()
+    mix.update(competition="main4", empty_bucket_policy="discard-v1")
+    mix["categories"][0]["empty_buckets"] = []
     raw = canonical(catalog)
     client.objects[mix['sampling']['key']] = raw
     mix['sampling']['sha256'] = hashlib.sha256(raw).hexdigest()
@@ -42,41 +44,43 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
     monkeypatch.setattr(duel, 'prepared_batches', small_batches)
     original_sampling = duel.sample_document_batches
     def streaming_sampling(*args, **kwargs):
-        for i, group in enumerate(original_sampling(*args, **{**kwargs, 'batch_documents': 2})):
-            if i == 1:
-                assert first_reference_batch.wait(5), 'Horizon waited for full sample selection'
-            yield group
+        if deferred:
+            assert download_started.wait(5)
+            sampling_gate.set()
+        # Block each side in turn: loading must not wait for a sample, then
+        # scoring must not wait for the rest of the corpus.
+        assert workers_ready.wait(5), "GPU load waited for document selection"
+        for index, batch in enumerate(original_sampling(*args, **{**kwargs, 'batch_documents': 2})):
+            if index == 1 and failure in (None, "sampler"):
+                assert first_pair_scored.wait(5), "scoring waited for full selection"
+                if failure == "sampler":
+                    raise RuntimeError("fixture sampling failure")
+            yield batch
     monkeypatch.setattr(duel, 'sample_document_batches', streaming_sampling)
     events = []
     tokenizer_options = []
     class Tokenizer:
         def __init__(self, *args, **kwargs):
             tokenizer_options.append(kwargs)
-            self.horizon = 'eos_token_id' not in kwargs
+            assert kwargs['eos_token_id'] == 151645
         def status(self):
             return {"backend": "fixture"}
         def encode(self, texts):
-            return [[3, 4, 5, 6, 7] if self.horizon else [3, 4, 5] for text in texts]
+            return [[3, 4, 5] for text in texts]
     monkeypatch.setattr(duel, 'TextTokenizer', Tokenizer)
-    subprocess_calls, closed = [], []
+    closed = []
     mimo_identity = {'backend': 'fixture-vllm'}
     monkeypatch.setattr(duel, 'runtime_identity', lambda: mimo_identity)
-    reference_identity = {'backend': 'fixture-pipeline'}
-    monkeypatch.setattr(duel, 'reference_runtime_identity', lambda: reference_identity)
     monkeypatch.setattr(duel, 'wait_for_gpu_release', lambda ids: None)
     class ModelWorker:
         def __init__(self, role, snapshot, ids, directory, identity, on_phase, **kwargs):
-            if role == 'horizon':
-                assert ids == list(range(8))
-            else:
-                assert len(ids) == tp
-                assert all(i in (range(4) if role == 'king' else range(4, 8)) for i in ids)
-            assert identity == (reference_identity if role == 'horizon' else mimo_identity)
+            assert role in ("king", "challenger")
+            assert len(ids) == tp
+            assert all(i in (range(4) if role == 'king' else range(4, 8)) for i in ids)
+            assert identity == mimo_identity
             assert old_pool.closed
-            if deferred and role != "horizon":
+            if deferred:
                 assert prepared.is_set()
-            if role == 'horizon':
-                subprocess_calls.append(role)
             self.role = role
             self.identity = identity
             self.closed = False
@@ -86,17 +90,12 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
                 from pathlib import Path
                 (Path(directory) / f"{role}.log").write_text("fixture scorer failure")
         def score(self, documents, sequences):
-            if self.role == "horizon":
-                first_reference_batch.set()
-            if deferred and self.role == "horizon":
-                assert download_started.is_set()
-                reference_gate.set()  # A real resolver thread was blocked until inference.
             if self.role == failure:
                 raise RuntimeError("fixture scorer failure")
             return [{'id': d.doc_id, 'nll': 4.0 if self.role == 'king' else 2.0,
                      'scored_tokens': len(t) - 1} for d, t in zip(documents, sequences, strict=True)]
         def wait_ready(self):
-            pass
+            workers_ready.set()
         def close(self):
             self.closed = True
             closed.append(self.role)
@@ -104,7 +103,6 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
             return self
         def __exit__(self, *args):
             closed.append(self.role)
-    monkeypatch.setattr(duel, 'HorizonWorker', ModelWorker)
     monkeypatch.setattr(mimo_pool, 'Worker', ModelWorker)
     monkeypatch.setattr(mimo_pool, 'wait_for_gpu_release', lambda ids: None)
     class Pool:
@@ -113,64 +111,56 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
             self.closed = True
     old_pool = Pool()
     base = SimpleNamespace(_model_worker_pool=old_pool, _gpu_ids=list(range(8)),
-                           _horizon_downloader=SimpleNamespace(root=tmp_path, wait_ready=lambda callback: snapshot),
-                           dataset_seed=lambda req: 123)
-    def preload():
-        if preloaded:
-            base._idle_horizon.preload()
-            for future in base._idle_horizon._preloads:
-                future.result(timeout=5)
-            assert base._idle_horizon.status()['state'] == 'ready'
-    if preloaded:
-        old_pool.close()
-        monkeypatch.setattr(idle_horizon, 'HorizonWorker', ModelWorker)
-        monkeypatch.setattr(idle_horizon, 'wait_for_gpu_release', lambda ids: None)
-        base._idle_horizon = idle_horizon.IdleHorizon(base._horizon_downloader, base._gpu_ids, reference_identity)
-        # Any wait for empty GPUs during a duel must happen AFTER resident unload.
-        def released(ids):
-            assert base._idle_horizon._worker is None
-        monkeypatch.setattr(duel, 'wait_for_gpu_release', released)
+                           SHARD_CACHE_DIR=tmp_path, dataset_seed=lambda req: 123)
     req = SimpleNamespace(packed_dataset=mix, batch_size=4, max_document_tokens=16384,
                           bootstrap_seed=0, n_bootstrap=100, alpha=.05, delta_threshold=.0015)
+    def on_phase(event):
+        events.append(event)
+        if event["phase"] == "paired_scoring" and event["done"] == 2:
+            assert event["percent"] < 100
+            first_pair_scored.set()
+
     def run():
         events.clear()
+        workers_ready.clear()
+        first_pair_scored.clear()
+        sampling_gate.clear()
+        download_started.clear()
         if not deferred:
-            return duel.run_document_duel(base, req, snapshot, snapshot, events.append)
+            return duel.run_document_duel(base, req, snapshot, snapshot, on_phase)
         prepared.clear()
         def resolve(artifact):
             download_started.set()
-            assert reference_gate.wait(5), "reference inference did not overlap downloads"
+            assert sampling_gate.wait(5), "sampling did not overlap downloads"
             return snapshot
         with ModelDownloads(SimpleNamespace(resolve=resolve), "king", "challenger") as downloads:
             assert download_started.wait(5)
             def ready():
                 paths = downloads.result()
-                assert closed.count("horizon") == len(subprocess_calls)
                 prepared.set()
                 return paths["king"], paths["challenger"]
-            return duel.run_document_duel(base, req, None, None, events.append,
+            return duel.run_document_duel(base, req, None, None, on_phase,
                                           prepare_models=ready, check_preparation=downloads.check)
 
     if failure:
-        preload()
-        with pytest.raises(RuntimeError, match="fixture scorer failure"):
+        message = "fixture sampling failure" if failure == "sampler" else "fixture scorer failure"
+        with pytest.raises(RuntimeError, match=message):
             run()
         # Do not rely on garbage collection to close thread-owning generators.
         assert all(generator.gi_frame is None for generator in batch_generators)
         assert not list(tmp_path.glob('duel-text-*'))
-        assert failure in closed
-        if failure == "challenger":
-            assert "king" in closed
+        assert closed.count("king") == closed.count("challenger") == 4 // tp
+        assert not any(e["percent"] == 100 for e in events)
+        if failure == "sampler":
+            assert first_pair_scored.is_set()
+            return
         logs = list((tmp_path / "failed-workers").rglob("*.log"))
         assert len(logs) == 1 and logs[0].read_text() == "fixture scorer failure"
-        if preloaded:
-            base._idle_horizon.close()
         return
     previous_samples = None
-    for expected_misses in [True, False]:
-        preload()
+    for _ in range(2):
         client.calls.clear()
-        verdict, metadata, _ = run()
+        verdict, metadata, workers = run()
         assert all(generator.gi_frame is None for generator in batch_generators)
         assert verdict['accepted']
         # Fixture documents have two scored targets: raw NLL stays separate from BPB.
@@ -180,17 +170,24 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
         samples = verdict['sample_results']
         size = len(samples['documents'])
         assert size == metadata['n_documents']
-        assert samples['scoring_policy'] == verdict['scoring_policy'] == 'horizon-deficit-active-bpb'
-        assert samples['sample_filter'] == 'exclude-both-zero-deficits'
-        assert sum(samples['scoring_included']) == verdict['n_scoring_sequences']
+        assert samples['scoring_policy'] == verdict['scoring_policy'] == 'main4-raw-bpb'
+        assert samples['sample_filter'] == 'none'
+        assert samples['scoring_included'] == [True] * size
+        assert verdict['n_scoring_sequences'] == size
+        assert verdict['n_skipped_sequences'] == verdict['skipped_bytes'] == 0
+        assert "avg_reference_loss" not in verdict
+        assert not any(key.startswith("reference_") for key in samples)
+        assert set(workers["roles"]) == {"mimo_replicas"}
+        assert set(metadata["tokenization"]) == {"mimo"}
         assert [e['percent'] for e in events] == sorted(e['percent'] for e in events)
-        reference_events = [e for e in events if e['phase'] == 'reference_scoring']
-        assert reference_events[-1]['percent'] == 50
-        assert reference_events[-1]['done'] == size
-        if not expected_misses:
-            assert reference_events[0]['done'] > 0
+        assert not any(e["phase"].startswith("reference") for e in events)
         checkpoints = [e for e in events if e['phase'] == 'paired_scoring' and 'provisional_lcb' in e]
         assert len(checkpoints) > 1
+        assert first_pair_scored.is_set()
+        assert next(i for i, e in enumerate(events) if e["phase"] == "paired_scoring") < next(
+            i for i, e in enumerate(events) if e["phase"] == "documents_selected"
+        )
+        assert all(e["done"] == size for e in events if e["phase"] == "paired_scoring" and e["percent"] == 100)
         assert checkpoints[-1]['percent'] == 100
         receipt_events = [e for e in events if e['phase'] == 'building_receipt']
         assert [(e['done'], e['total']) for e in receipt_events] == [(0, size), (size, size)]
@@ -198,8 +195,8 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
         assert checkpoints[-1]['provisional_mu_hat'] == verdict['mu_hat']
         for event in checkpoints:
             n = event['provisional_n_sequences']
-            expected = duel.reference_verdict(
-                samples['king_nll'][:n], samples['challenger_nll'][:n], samples['reference_nll'][:n],
+            expected = duel.raw_bpb_verdict(
+                samples['king_nll'][:n], samples['challenger_nll'][:n],
                 [d['byte_length'] for d in samples['documents'][:n]],
                 bootstrap_seed=req.bootstrap_seed, n_bootstrap=req.n_bootstrap,
                 alpha=req.alpha, delta_threshold=req.delta_threshold,
@@ -207,10 +204,8 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
             assert event['provisional_lcb'] == expected['lcb']
             assert event['provisional_n_bootstrap'] == req.n_bootstrap
         assert samples['scored_tokens'] == [2] * size
-        assert samples['reference_scored_tokens'] == [4] * size
-        assert samples['reference_model'] == {'repository': duel.REPO, 'revision': duel.REVISION}
         assert samples['units'] == {'nll': 'nats', 'token_loss': 'nats/token', 'bits_per_byte': 'bits/byte'}
-        for role, nll, token_loss in [('king', 4.0, 2.0), ('challenger', 2.0, 1.0), ('reference', 2.0, 0.5)]:
+        for role, nll, token_loss in [('king', 4.0, 2.0), ('challenger', 2.0, 1.0)]:
             assert samples[f'{role}_nll'] == [nll] * size
             assert samples[f'{role}_token_loss'] == [token_loss] * size
             assert samples[f'{role}_bits_per_byte'] == pytest.approx([
@@ -223,29 +218,13 @@ def test_cache_miss_hit_and_shared_text_with_read_only_r2(
             assert weighted / total_bytes == pytest.approx(verdict[f'avg_{role}_loss'])
         assert json.loads(json.dumps(samples, allow_nan=False)) == samples
         if previous_samples is not None:
-            assert samples == previous_samples, 'cached Horizon must preserve every sample diagnostic'
+            assert samples == previous_samples
         previous_samples = samples
-        assert bool(metadata['reference_misses']) == expected_misses
         assert len([call for call in client.calls if call[0].endswith('.utf8')]) == metadata['n_documents']
         assert not list(tmp_path.glob('duel-text-*'))
-    assert len(subprocess_calls) == (2 if preloaded else 1)
     assert old_pool.closed
-    assert closed.count("horizon") == (2 if preloaded else 1)
     assert closed.count("king") == closed.count("challenger") == 8 // tp
-    assert sum(options.get('eos_token_id') == 151645 for options in tokenizer_options) == 2
-    # MiMo changes must not invalidate cached reference inference; Horizon changes must.
-    mimo_identity['build'] = 'updated-mimo'
-    preload()
-    _, metadata, _ = run()
-    assert metadata['reference_misses'] == 0
-    assert len(subprocess_calls) == (3 if preloaded else 1)
-    reference_identity['build'] = 'updated-pipeline'
-    preload()
-    _, metadata, _ = run()
-    assert metadata['reference_misses'] > 0
-    assert len(subprocess_calls) == (4 if preloaded else 2)
-    if preloaded:
-        base._idle_horizon.close()
+    assert len(tokenizer_options) == 2
 
 
 def test_mismatched_tokenizers_rejected_before_dataset_reads(tmp_path):
@@ -258,7 +237,7 @@ def test_mismatched_tokenizers_rejected_before_dataset_reads(tmp_path):
 
 
 @pytest.mark.parametrize("tokenizer_only", [False, True])
-def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, tokenizer_only):
+def test_main4_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, tokenizer_only):
     from test_refinecode_competitions import collection_fixture
 
     from teutonic.evaluation.packed_text import MIX_FORMAT, build_catalog
@@ -266,20 +245,20 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, toke
     client, dataset = collection_fixture(include_stack=True)
     catalog = build_catalog(dataset)
     pin = client.add("dataset", "teutonic-text/sampling/fixture.json", canonical(catalog))
-    mix = dict(format=MIX_FORMAT, competition="main3", dataset=dataset.pin, sampling=pin,
-               token_budget=30, categories=[dict(dataset="stack-edu", category="stack-edu", weight=1.)])
+    mix = dict(format=MIX_FORMAT, competition="main4", empty_bucket_policy="discard-v1", dataset=dataset.pin, sampling=pin,
+               token_budget=30, categories=[dict(dataset="stack-edu", category="stack-edu", weight=1., empty_buckets=[])])
     req = SimpleNamespace(packed_dataset=mix, max_document_tokens=64, bootstrap_seed=0,
                           n_bootstrap=100, alpha=.05, delta_threshold=.0005)
     (tmp_path / "tokenizer.json").write_text("{}")
     encoded = []
-    reference_scored = []
+    first_encoded = threading.Event()
     class Tokenizer:
         def __init__(self, path, *, backend, eos_token_id=None):
-            self.mimo = eos_token_id is not None
+            assert eos_token_id == 151645
 
         def encode(self, texts):
-            if self.mimo:
-                encoded.extend(texts)
+            encoded.extend(texts)
+            first_encoded.set()
             return [[2, 3, 151645] for _ in texts]
 
         def status(self):
@@ -298,12 +277,14 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, toke
             pass
 
         def score(self, docs, sequences):
-            reference_scored.extend(docs)
             return [{"id": d.doc_id, "nll": 1., "scored_tokens": len(t)-1}
                     for d, t in zip(docs, sequences, strict=True)]
 
     class Pair(Worker):
         reports = {}
+
+        def preload(self):
+            pass
 
         def score(self, docs, sequences):
             rows = super().score(docs, sequences)
@@ -311,14 +292,15 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, toke
 
     monkeypatch.setattr(duel, "read_client", lambda **kw: client)
     monkeypatch.setattr(duel, "runtime_identity", lambda: {})
-    monkeypatch.setattr(duel, "reference_runtime_identity", lambda: {})
     monkeypatch.setattr(duel, "TextTokenizer", Tokenizer)
-    monkeypatch.setattr(duel, "HorizonWorker", Worker)
     monkeypatch.setattr(duel, "MiMoPool", Pair)
     monkeypatch.setattr(duel, "wait_for_gpu_release", lambda ids: None)
     prepared = []
     def models():
-        assert bool(reference_scored) == tokenizer_only
+        if tokenizer_only:
+            assert first_encoded.wait(5)
+        else:
+            assert not encoded
         prepared.append(True)
         return tmp_path, tmp_path
 
@@ -330,7 +312,7 @@ def test_main3_duel_measures_then_reuses_mimo_tokens(tmp_path, monkeypatch, toke
         return directory, 64
 
     base = SimpleNamespace(_model_worker_pool=None, _gpu_ids=list(range(8)),
-                           _horizon_downloader=SimpleNamespace(root=tmp_path, wait_ready=lambda cb: tmp_path),
+                           SHARD_CACHE_DIR=tmp_path,
                            dataset_seed=lambda req: 2)
     result, metadata, _ = duel.run_document_duel(base, req, None, None, lambda e: None,
                                                  prepare_models=models, prepare_sampling_tokenizer=sampling_inputs)

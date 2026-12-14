@@ -39,6 +39,7 @@ _seed = _doc.get("seed", {})
 _evaluation = _doc.get("evaluation", {})
 CATEGORY_REGISTRY = _doc.get("categories", {})
 CATEGORY_DATASETS = _doc.get("category_datasets", {})
+CHANNEL_INCENTIVES = _doc["channel_incentives"]
 COMPETITION_DEFAULTS = _doc.get("competitions", {})
 _main_evaluation = COMPETITION_DEFAULTS.get("main", {})
 

@@ -9,8 +9,8 @@ and the validator updates subnet weights and publishes the resulting state.
 
 The evaluator update samples complete UTF-8 documents deterministically from
 packed text and byte-offset indexes. Each model scores the same text with its
-native tokenizer. Reward measures improvement in the byte-weighted loss deficit
-against the pinned Horizon reference; ordinary token loss remains available for
+native tokenizer. MAIN4 scores every selected document and compares the king
+and challenger directly in bits per UTF-8 byte. Token loss is available for
 historical charts. The default sampling budget is 60M original MiMo tokens.
 
 The [public dataset manifest](https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json)
@@ -24,11 +24,11 @@ its object paths relative to `https://pub-64e3f687d8a2411ca8595bc760d31654.r2.de
 The evaluator reads these objects from `code/refinecode-text-v2/`; collection
 manifests pin both sources without copying documents between buckets.
 
-Horizon uses a deterministic eight-GPU layer pipeline, followed by four MiMo king
-and four challenger vLLM replicas. Large MiMo documents use two-GPU groups.
-Horizon preloads at startup and after each duel, remaining on the GPUs while idle;
-it unloads before the MiMo phase. GPU readiness is exposed as `horizon_gpu` in health.
-See [deployment and GPU validation](DEPLOY.md); production cutover is pending.
+MAIN4 runs the MiMo king on GPUs 0–3 and the challenger on GPUs 4–7.
+On H200 each side uses two TP2 replicas. On B300 ordinary documents use four
+single-GPU replicas per side and large documents use TP2.
+Only MINI1 and MINI4 load the 7B Horizon reference, on demand.
+See [deployment and GPU validation](DEPLOY.md).
 
 ## Miner CLI
 
@@ -144,7 +144,7 @@ teutonic-miner upload \
 After the upload finishes, commit the model as ready:
 
 ```bash
-teutonic-miner ready --hotkey "$HOTKEY_NAME"
+teutonic-miner ready --hotkey "$HOTKEY_NAME" --channel MAIN4 --max-burn-tao "$MAX_BURN_TAO"
 ```
 
 `ready` is the irreversible submission point. Once it finalizes, that
@@ -158,7 +158,7 @@ For an already saved hotkey, the complete check, registration validation,
 authorization, upload, and ready flow can be run as one command:
 
 ```bash
-teutonic-miner submit \
+teutonic-miner submit --channel MAIN4 --max-burn-tao "$MAX_BURN_TAO" \
   --hotkey "$HOTKEY_NAME" \
   --name "$MODEL_NAME" \
   "$MODEL_DIR"
@@ -176,9 +176,29 @@ teutonic-miner status
 
 ## Competitions
 
-After the MAIN4 cutover, miners can select `MAIN4`, `MIX08` or `MIX10`
-with `teutonic-miner ready --competition MIX08` (also supported by `submit`).
-Omission selects MAIN4. One ready submission per hotkey is shared across all competitions.
+For new submissions, select MAIN4 (channel 0, the default) or MINI1–MINI4
+(channels 1–4). All five use Bittensor mechanism 0. Both `ready` and `submit`
+accept `--channel` or `--competition`. Set `MAX_BURN_TAO` to the maximum
+commitment burn you authorize, in TAO. The registered hotkey's owning coldkey
+signs the write and pays the current burn plus the network fee. Admission requires
+a finalized positive burn receipt for the exact ready payload. Mailbox activation
+uses channel 255 with a zero burn cap. One submission per registration applies
+across the channels.
+
+MINI1 requires a Horizon-deficit bootstrap lower bound above **0.01 bits/byte**.
+MINI2 applies the same threshold to raw bits/byte improvement. MINI3 requires wins
+on at least 60% of documents. MINI4 accepts a challenger that passes any of those three rules.
+
+MAIN4 has a 50% reward slot. MINI1, MINI2, MINI3 and MINI4 each have a 12.5% slot.
+At cutover MIX08 and MIX10 retire. Their current earners keep receiving the same
+weights until a MINI crowns a winner. Each first MINI crown transfers 7.5 percentage
+points from the former MIX10 allocation and 5 from MIX08. Later crowns replace
+only that channel’s incumbent. A seed alone earns no new share.
+
+Preview the scoped PostgreSQL transition with `python scripts/activate_channel_rewards.py`.
+The cutover activates all four seeded MINI channels, retires the MIX competitions and installs the reward policy in one database transaction. [Channel rollout and burn configuration](deployment/mini-shared/README.md)
+
+MAIN4 and retired MIX definitions
 
 | Competition | Data mixture (MiMo input-token budget) | Starting opponent |
 | --- | --- | --- |
@@ -200,14 +220,14 @@ documents discards its quota. The nominal 60M-token budgets yield targets of
 56,967,106 for MAIN4 and 51,726,379 for MIX10. See the [MAIN4 quotas](deployment/main4/category-quotas.csv)
 and [MIX10 quotas](deployment/main4/mix10-category-quotas.csv).
 
-Each competition retains a **60M nominal MiMo-token** whole-document budget and
-**0.0005 bits/byte** threshold. Acceptance uses a byte-weighted bootstrap LCB for reduction
-in loss above the fixed Horizon reference, in bits/byte. PostgreSQL holds the live
-configuration. Documents where both king and challenger match or beat Horizon
-are excluded from the reward denominator and bootstrap; all sample losses are
-still recorded. If every document is excluded, the king stays. The prepared policy
-ID is `horizon-deficit-active-bpb`. Repository defaults take effect only after an
-approved rollout.
+MAIN4 retains a **60M nominal MiMo-token** whole-document budget and
+**0.0005 bits/byte** threshold. For each model, divide the sum of document
+negative log-likelihoods in nats by `ln(2) × total UTF-8 bytes`. The improvement
+is king BPB minus challenger BPB. The paired bootstrap resamples whole documents
+including ties and regressions. The challenger wins only when the lower confidence
+bound strictly exceeds the threshold configured in PostgreSQL. The policy ID is
+`main4-raw-bpb`.
+
 Each MIX challenges its own current king. Historical starting kings remain pinned
 and are published as `starting_king` in `competitions.json`.
 

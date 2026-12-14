@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 import chain_config
 from teutonic.competitions import (
-    ACTIVE_COMPETITIONS,
+    ACTIVE_PACKED_COMPETITIONS,
     BOOTSTRAP_COMPETITIONS,
     CONFIGURED_COMPETITIONS,
     normalize_competition,
@@ -237,7 +237,7 @@ def prepare_configuration(current, key, args, fetch=None, *, index_manifest=None
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    keys = (BOOTSTRAP_COMPETITIONS if args.cutover else ACTIVE_COMPETITIONS) if args.all else (args.competition,)
+    keys = (BOOTSTRAP_COMPETITIONS if args.cutover else ACTIVE_PACKED_COMPETITIONS) if args.all else (args.competition,)
     validate_definitions()
     if args.cutover and not (args.all and args.initialize and args.replace_definition):
         raise ValueError("--cutover requires --all --initialize --replace-definition")

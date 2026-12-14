@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .categories import DEFAULT_RULES_PATH, FLAT, category_of, load_rules
-from .reference_policy import POLICY_VERSION
+from .reference_policy import ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -144,15 +144,17 @@ def category_scores_from_samples(
 
 def _packed_category_scores(samples):
     # Older saved samples lack the new policy marker and keep their old denominator.
-    skip_both_zero = samples.get("scoring_policy") == POLICY_VERSION
-    columns = [samples.get(key) for key in
-               ("documents", "king_nll", "challenger_nll", "reference_nll")]
+    skip_both_zero = samples.get("scoring_policy") == ACTIVE_POLICY_VERSION
+    raw = samples.get("scoring_policy") == RAW_BPB_POLICY_VERSION
+    columns = [samples.get(key) for key in ("documents", "king_nll", "challenger_nll")]
+    if not raw:
+        columns.append(samples.get("reference_nll"))
     if any(not isinstance(column, list) for column in columns):
         return {}
     if not columns[0] or any(len(column) != len(columns[0]) for column in columns):
         return {}
     totals = {}
-    for document, king, challenger, reference in zip(*columns, strict=True):
+    for document, king, challenger, *reference_loss in zip(*columns, strict=True):
         if not isinstance(document, Mapping):
             return {}
         dataset, category, weight = (document.get(key) for key in
@@ -162,7 +164,7 @@ def _packed_category_scores(samples):
             return {}
         if type(weight) is not int or weight <= 0 or any(
             isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value < 0 for value in (king, challenger, reference)
+            or not math.isfinite(value) or value < 0 for value in (king, challenger, *reference_loss)
         ):
             return {}
         label = dataset if dataset == category else f"{dataset}/{category}"
@@ -171,18 +173,24 @@ def _packed_category_scores(samples):
         total[1] += weight
         total[2] += king / math.log(2)
         total[3] += challenger / math.log(2)
-        total[4] += (max(king - reference, 0) - max(challenger - reference, 0)) / math.log(2)
-        total[5] += reference / math.log(2)
-        if not skip_both_zero or king > reference or challenger > reference:
+        included = True
+        if raw:
+            total[4] += (king - challenger) / math.log(2)
+        else:
+            reference = reference_loss[0]
+            total[4] += (max(king - reference, 0) - max(challenger - reference, 0)) / math.log(2)
+            total[5] += reference / math.log(2)
+            included = not skip_both_zero or king > reference or challenger > reference
+        if included:
             total[6] += 1
             total[7] += weight
     return {label: {"n_sequences": count, "n_bytes": weight, "loss_unit": "bits/byte",
-                    "avg_reference_loss": round(reference / weight, 6),
+                    **({} if raw else {"avg_reference_loss": round(reference / weight, 6)}),
                     "avg_king_loss": round(king / weight, 6),
                     "avg_challenger_loss": round(challenger / weight, 6),
                     "mu_hat": round(delta / scoring_bytes, 6) if scoring_bytes else 0.0,
                     **({"n_scoring_sequences": scoring_count, "n_skipped_sequences": count - scoring_count,
                         "scoring_bytes": scoring_bytes, "skipped_bytes": weight - scoring_bytes}
-                       if skip_both_zero else {})}
+                       if skip_both_zero or raw else {})}
             for label, (count, weight, king, challenger, delta, reference, scoring_count, scoring_bytes)
             in sorted(totals.items())}

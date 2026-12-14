@@ -232,7 +232,7 @@ ALTER TABLE control_plane.chain_cursors OWNER TO teutonic_schema_owner;
 --
 
 CREATE TABLE control_plane.competitions (
-    competition_key text NOT NULL DEFAULT 'main' CHECK (competition_key ~ '^(main|main2|main3|main4|math|code|text|mix(0[1-9]|[1-9][0-9]))$'),
+    competition_key text NOT NULL DEFAULT 'main' CHECK (competition_key ~ '^(main|main2|main3|main4|mini[1-4]|math|code|text|mix(0[1-9]|[1-9][0-9]))$'),
     main_competition_id uuid,
     reward_reign_id uuid,
     reward_main_hotkeys text[],
@@ -623,7 +623,7 @@ ALTER TABLE control_plane.registrations OWNER TO teutonic_schema_owner;
 --
 
 CREATE TABLE control_plane.uploads (
-    competition_key text NOT NULL DEFAULT 'main' CHECK (competition_key ~ '^(main|main2|main3|main4|math|code|text|mix(0[1-9]|[1-9][0-9]))$'),
+    competition_key text NOT NULL DEFAULT 'main' CHECK (competition_key ~ '^(main|main2|main3|main4|mini[1-4]|math|code|text|mix(0[1-9]|[1-9][0-9]))$'),
     upload_id uuid DEFAULT gen_random_uuid() NOT NULL,
     registration_id character(64) NOT NULL,
     chain_generation text NOT NULL,
@@ -2577,5 +2577,19 @@ SELECT c.netuid, c.chain_generation, c.name AS competition, c.competition_key,
 ALTER VIEW control_plane.dashboard_competitions OWNER TO teutonic_schema_owner;
 GRANT SELECT ON control_plane.dashboard_competitions TO teutonic_dashboard_view;
 GRANT SELECT ON control_plane.competitions TO teutonic_access_controller;
+
+CREATE TABLE control_plane.mini_dataset_definitions (
+    competition_id uuid NOT NULL REFERENCES control_plane.competitions(competition_id),
+    manifest_sha256 text NOT NULL CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
+    manifest_url text NOT NULL CHECK (manifest_url =
+        's3://dataset/teutonic-text/splits/mini-shared/' || manifest_sha256 || '.json'),
+    manifest_json jsonb NOT NULL CHECK (
+        manifest_json ?& ARRAY['format','channel_ids'] AND
+        manifest_json->>'format' = 'teutonic-mini-shared-mix-v1' AND
+        manifest_json->'channel_ids' = '[1,2,3,4]'::jsonb),
+    PRIMARY KEY (competition_id, manifest_sha256)
+);
+ALTER TABLE control_plane.mini_dataset_definitions OWNER TO teutonic_schema_owner;
+GRANT SELECT ON control_plane.mini_dataset_definitions TO teutonic_validator, teutonic_auditor;
 
 COMMIT;

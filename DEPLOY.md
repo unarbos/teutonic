@@ -4,7 +4,21 @@ This runbook describes the production two-host deployment and the order used to
 start a new competition. Run commands from the repository root unless stated
 otherwise.
 
-## Prepared 19 November update: RefineCode competitions
+## MAIN4 raw BPB and MINI channel rollout
+
+Follow the [channel cutover](deployment/mini-shared/README.md#channel-cutover)
+in order. Stop all Teutonic services on both hosts first. Verify the MINI3
+tokenizer in the H200 evaluator environment before publishing or migrating.
+Keep services stopped until the operator explicitly approves startup.
+Deploy the validator and evaluator together with
+`TEUTONIC_EVALUATION_POLICY_VERSION=main4-raw-bpb`. Verify
+`/health.request_features.channel_policies` lists that policy for channel 0.
+MAIN4 uses the existing dataset pins, budgets and PostgreSQL threshold. Its
+only GPU workers are the MiMo king and challenger. The 375B Horizon runtime,
+snapshot and cache instructions below apply to historical deployments.
+MINI1 and MINI4 load a separate 7B reference on demand.
+
+## Historical 19 November update: RefineCode competitions
 
 The next rollout replaces MAIN with MAIN2, retires MIX01/MIX06, retains MIX07,
 and introduces MIX08/MIX09. See
@@ -14,7 +28,7 @@ This is local preparation; source catalogs and immutable publication must be
 completed and reviewed before activation. The active budget remains 60M and the
 threshold remains 0.0005 bits/byte. The 13 November instructions below are historical.
 
-## Prepared 13 November update: 60M and active-document scoring
+## Historical 13 November update: 60M and active-document scoring
 
 The current local update selects **60M original MiMo tokens** for MAIN, MIX01,
 MIX06 and MIX07, with threshold **0.00075 bits/byte**. The live configurations
@@ -241,7 +255,23 @@ The helper creates a custom-format dump, validates it with `pg_restore`, and
 writes a SHA-256 checksum beside it. Copy both files to protected off-host
 storage.
 
-### Packed-text evaluation with Horizon
+### MAIN4 packed-text evaluation
+
+Use protocol `teutonic-evaluator-v3` and configure the evaluator with the
+following values. Reserve space for both Teutonic snapshots, downloads and
+temporary text under `TEUTONIC_SHARD_CACHE_DIR`.
+
+```dotenv
+TEUTONIC_EVALUATION_POLICY_VERSION=main4-raw-bpb
+TEUTONIC_EVALUATOR_VERSION=document-evaluator-v3
+TEUTONIC_TOKENIZER_BACKEND=gigatoken
+TEUTONIC_TOKENIZER_THREADS=8
+TEUTONIC_VLLM_PYTHON=/absolute/path/to/.venv-vllm/bin/python
+TEUTONIC_VLLM_CACHE_DIR=/path/to/persistent/vllm-kernels
+```
+
+<details>
+<summary>Historical Horizon deployment and 7M acceptance results</summary>
 
 The prepared update uses `teutonic-evaluator-v3` and policy `horizon-deficit-active-bpb`.
 Set `TEUTONIC_EVALUATION_POLICY_VERSION=horizon-deficit-active-bpb` on both
@@ -305,11 +335,20 @@ TEUTONIC_HORIZON_PYTHON=/absolute/path/to/.venv-horizon/bin/python
 TEUTONIC_HORIZON_KERNEL_CACHE_DIR=/path/to/persistent/horizon-pipeline-kernels
 ```
 
+</details>
+
 Keep `TEUTONIC_EVALUATOR_CODE_VERSION` aligned on both hosts. Install the evaluator
 extra and the locally patched Gigatoken wheel described in
 [`patches/gigatoken-horizon/README.md`](patches/gigatoken-horizon/README.md).
 Token-ID comparisons run in the verification script/tests, not during evaluation.
 An explicit `reference` tokenizer backend remains available for diagnostics.
+MINI3 uses Gigatoken's Kimi pretokenizer with the pinned `tiktoken.model`
+and special tokens. The evaluator control environment requires `tiktoken==0.14.0`
+even with Gigatoken enabled. Installing it only in the vLLM worker leaves
+MINI3 unable to initialize. The Kimi reference encoder handles documents containing
+characters the two libraries classify differently. Set
+`TEUTONIC_TOKENIZER_BACKEND=reference` to use the original Kimi encoder for
+every MINI3 document.
 
 Install the MiMo GPU worker in a **separate Python 3.12 environment**, using the tested
 vLLM 0.33.0 / Torch 2.14.0 CUDA 13.0 / Transformers 5.20.2 stack. Do not combine
@@ -364,6 +403,9 @@ MiMo additionally uses `VLLM_USE_FUSED_MOE_GROUPED_TOPK=0` and
 `TRITON_ATTN_DIFFKV`. These settings are fixed in the scorer, not optional service
 flags. No production tokenizer-parity or repeatability reruns are performed.
 
+<details>
+<summary>Historical 375B Horizon pipeline</summary>
+
 Horizon uses a separate **layer-pipeline worker**, derived from
 `artifacts/s3_models_doc_eval/horizon/eval_horizon_fast.py`, with Torch 2.15.0
 CUDA 13.2, Transformers 5.15.1 and Accelerate 1.15.0. Provision a separate
@@ -384,27 +426,20 @@ Existing vLLM reference entries are preserved but cannot be reused by this backe
 Its acceptance script is `scripts/verify_horizon_pipeline_worker.py`; comparisons
 against saved losses run only in validation, never inside live evaluations.
 
+</details>
+
 For an eight-H200 host, set `TEUTONIC_EVALUATOR_GPU_PROFILE=h200` in the
 evaluator environment. The default remains `b300`. H200 uses two MiMo replicas
 per side, each spanning two GPUs, for all document sizes. It reserves 16 GiB of
-KV cache per GPU with a 90% memory-utilization target. Horizon still uses all eight
-GPUs, with 32,768 padded tokens, at most 32 documents per micro-batch, an 8,192-token
-MoE chunk, a 2,048-token output-head chunk, and one queued micro-batch per stage.
-Expert weights are packed incrementally to reduce loading peaks. Small-batch
-padding, full-document context checks, BF16 weights and scoring units are preserved.
+KV cache per GPU with a 90% memory-utilization target.
 H200 MiMo Triton caches default to `/tmp/teutonic/vllm-triton`, separated by
 role and GPU group. Override with `TEUTONIC_VLLM_TRITON_CACHE_DIR` on local storage.
 This avoids sharing compiler metadata through the pod's encrypted FUSE home
 directory, where a repeat test encountered a missing kernel metadata file.
 
-The profile propagates to both worker environments and changes the reference
-cache identity; do not reuse B300 reference-loss caches as H200 acceptance results.
-Use the same pinned dependency environments above and qualify the installed GPU
-driver with actual worker kernels. Run `scripts/verify_packed_duel_gpu.py` on the
-new host before routing validator traffic there. This tests both GPU phases,
-same-checkpoint replica agreement, deterministic sample selection, cache miss/hit
-behavior, and fresh MiMo worker agreement. Hardware acceptance is separate from
-the CPU profile tests; do not infer cross-hardware bitwise equality from the profile.
+Run `scripts/verify_packed_duel_gpu.py` on the new host before routing validator
+traffic there. It checks same-checkpoint replica agreement, deterministic
+selection and repeated scores with fresh MiMo workers.
 
 H200 preparation does not require a database migration or a different competition
 manifest. The validator's scoring policy, threshold and token budget remain the same.
@@ -414,7 +449,6 @@ Set these paths alongside the existing R2 configuration in `.gpu.env`:
 TEUTONIC_EVALUATOR_GPU_PROFILE=h200
 TEUTONIC_PYTHON=/root/teutonic/.venv/bin/python
 TEUTONIC_VLLM_PYTHON=/root/teutonic/.venv-vllm/bin/python
-TEUTONIC_HORIZON_PYTHON=/root/teutonic/.venv-horizon/bin/python
 ```
 
 For manual GPU acceptance, export that environment into the test shell; these
@@ -426,20 +460,8 @@ source .gpu.env
 set +a
 .venv/bin/python scripts/verify_packed_duel_gpu.py \
   --mimo-snapshot "$MIMO_SNAPSHOT" \
-  --horizon-snapshot "$HORIZON_SNAPSHOT" \
   --output-dir "$ACCEPTANCE_OUTPUT/full-duel"
 ```
-
-When a saved Horizon fixture and baseline are available, also run
-`scripts/verify_horizon_pipeline_worker.py` with `--snapshot`, `--fixture`,
-`--baseline` and a fresh `--output` directory, adding
-`--small-batches-only --compare-hardware --processes 2`. This reports differences
-from the saved hardware baseline separately from exact repeatability on the H200
-host, including groups of 1/2/3/8 documents and a fresh model process.
-Review those differences before accepting the new hardware. The small fixture
-does not establish throughput at the full competition budget or memory safety at
-the maximum context length. A reachable `/health` endpoint alone is not GPU
-acceptance; inspect the test reports before switching validator traffic.
 
 Dataset reads require authenticated R2 access to **`dataset`**, under
 `teutonic-text/`. Configure `TEUTONIC_EVALUATOR_R2_ENDPOINT`,
@@ -518,7 +540,7 @@ After GPU acceptance and explicit deployment approval:
 4. Apply the reviewed retirement command below, saving its before-state snapshot.
    Keep services stopped if either configuration or retirement validation fails.
 5. Deploy matching source/version identities on both hosts, install the patched
-   Gigatoken wheel and the separate MiMo/Horizon runtimes, and verify evaluator
+   Gigatoken wheel and the MiMo vLLM runtime, and verify evaluator
    health. Deploy the website assets from the same release.
 6. Restart the validator for finalized UID reconciliation, then the weight
    publisher, remaining control services and dashboard publisher. Verify the four
@@ -581,7 +603,7 @@ reads and text fetches are concurrent across objects. Reads to the same object a
 serialized through body consumption, with bounded retry/backoff for throttling and
 transient failures. Authentication and ETag/hash/range failures fail the evaluation.
 Bounded preparation queues overlap inference.
-A temporary disk cache reuses text between the reference and duel phases.
+A temporary disk cache reuses text between sampling and paired scoring.
 
 Tokenize raw text with no chat template or BOS and append the model's native EOS.
 Score targets after the first token, including EOS. Original MiMo counts govern
@@ -589,118 +611,30 @@ sampling only; actual context lengths are checked separately. Never truncate or
 replace an over-limit document. Each document remains isolated even if its text
 contains an embedded special token. Canonical UTF-8 bytes are the bits/byte denominator.
 
-Checkpoint downloads overlap dataset preparation and Horizon scoring. The evaluator
-starts a CPU/network-only background task for the king and challenger R2 snapshots
-(king then challenger; each transfer retains its existing file concurrency).
-Horizon uses its own tokenizer and the pinned text sample, so it does not wait for
-MiMo weights. MiMo GPU loading still waits for both verified snapshots, all existing
-config/tokenizer/duplicate/reuse checks, and Horizon GPU cleanup.
+MAIN4 samples and stages documents while downloading the two checkpoints.
+Once both checkpoints pass validation the evaluator loads the replicas, even
+if the catalog is still downloading. It checks the sampling tokenizer against
+the verified snapshots before scoring each stream. A bounded queue feeds
+paired batches to the GPUs while selection continues. GPUs 0–3 score the king and
+GPUs 4–7 score the challenger on identical token IDs. Worker logs from failures
+are retained under `TEUTONIC_SHARD_CACHE_DIR/failed-workers/`.
 
-Download failures are checked between reference batches. On a reference failure,
-the evaluator joins the in-flight download before releasing cache locks or running
-cleanup; it skips starting the next role's download. Completed reference scores
-remain reusable under their existing cache identity. Sampling, tokenization, loss
-calculation and the reward threshold are unchanged.
+The evaluator records paired document totals in nats as `king_nll` and
+`challenger_nll`, aligned with `documents` and `scored_tokens` in
+`verdict.sample_results`. Each model's corpus BPB is its summed NLL divided by
+`ln(2) × total UTF-8 bytes`. Improvement is king BPB minus challenger BPB.
+The paired bootstrap resamples whole documents with replacement, including
+ties and regressions. Its lower confidence bound must strictly exceed the
+configured threshold. The validator recomputes the verdict from these scores.
 
-Result dataset metadata reports `model_download_seconds` (the overlapping task),
-`model_download_wait_seconds` (download time still remaining after Horizon),
-`model_validation_seconds`, and `model_preparation_wait_seconds` (the full gate
-before MiMo). These overlap with `reference_phase_seconds` and must not all be
-summed as sequential phases. Progress events include per-role `model_downloads`
-states. Hardware throughput and total wall-time savings require a GPU acceptance
-run; local tests verify ordering, cached-reference behavior and failure cleanup.
+While sampling continues, progress tracks the share of the effective token budget
+scored by both models. The document total grows as batches arrive. Provisional
+scores refresh at batch boundaries crossing 10% checkpoints. Progress reaches
+100% once sampling ends and every selected document has paired scores. Only the final score decides the duel.
+Every selected document has `scoring_included=true`. The audit includes
+`n_scoring_sequences`, `scoring_bytes` and zero skipped counts.
 
-Reference cache misses use the deterministic Horizon layer pipeline across eight
-GPUs, with layer counts `[8,8,8,8,8,9,9,3]`. Its micro-batches have a 131,072 padded
-token budget and at most 128 documents; queues hold at most two micro-batches.
-Requests contain at most 1,024 documents and 4,194,304 native tokens. The text
-prefetch bound can produce smaller requests. Documents are stably sorted by
-length within each request, scored with full causal context, and returned in
-sampling order. A long document remains intact even above the micro-batch budget;
-supported production lengths still require GPU memory qualification. No KV cache
-is allocated for generation. After that process
-group exits and memory is released, king and challenger run as four independent single-GPU replicas each,
-on GPUs 0–3 and 4–7, with 16 GiB KV cache per GPU. A deterministic token-balanced
-dispatcher sends identical subsets to matching king/challenger replicas. Documents
-above the 128,974-token single-GPU boundary (subject to the new vLLM GPU acceptance checks) use two TP2 groups per side,
-with 32 GiB KV per GPU and a context sized for the complete document. Ordinary
-documents always use TP1. Switching layouts unloads the previous workers first.
-This is tensor-parallel long-document scoring, replacing the old FA4 sequence-parallel
-mechanism; GPU memory/determinism validation is required for each supported length.
-Each phase streams bounded batches of up to 128 documents while preparing the next
-batches. Both MiMo engines receive identical token IDs. Native EOS is included in
-the scored targets; the ignored one-token generation is not part of NLL.
-
-Every completed evaluation saves aligned per-document arrays in
-`verdict.sample_results` in the evaluator JSON record and in the validator database's
-`control_plane.evaluations.verdict_summary.sample_results`. The `documents` array
-contains document IDs, source locations, text hashes and UTF-8 byte lengths; array
-index `i` refers to that same document in every score column. `reference` means
-Horizon, identified by `reference_model.repository` and its pinned revision.
-
-| Per-sample fields | Meaning |
-| --- | --- |
-| `king_nll`, `challenger_nll`, `reference_nll` | Summed negative log-likelihood in nats |
-| `king_token_loss`, `challenger_token_loss`, `reference_token_loss` | NLL divided by that model's scored-token count, in nats/token |
-| `king_bits_per_byte`, `challenger_bits_per_byte`, `reference_bits_per_byte` | NLL divided by `ln(2) * documents[i].byte_length` |
-| `scored_tokens` | Shared MiMo scored-token count for king and challenger |
-| `reference_scored_tokens` | Horizon's own scored-token count, also recovered on reference-cache hits |
-
-These diagnostics use the existing inference results and do not change scoring or
-require a database migration. Existing NLL fields remain compatible with category
-aggregation. Older records are unchanged; failed/incomplete evaluations do not
-produce a complete sample-results record. Raw document text is not stored here.
-
-The reward and bootstrap exclude a document when both king and challenger losses
-are at or below Horizon's loss. Their two capped deficits are then both zero.
-The reward denominator is the total UTF-8 bytes of the remaining documents, and
-bootstrap draws come only from that population. Equal positive deficits remain
-included, as do regressions. If no documents qualify, mean reward and LCB are zero
-and the king stays. The threshold remains 0.00075 bits/byte.
-
-All selected documents still receive inference and remain saved. The verdict
-records `n_scoring_sequences`, `n_skipped_sequences`, `scoring_bytes` and
-`skipped_bytes`; `sample_results.scoring_included` marks each document's eligibility.
-Raw average losses and historical token-loss charts continue to cover the whole
-sample. New category rewards use each category's eligible-byte denominator, while
-old records without the new policy marker retain their original denominator.
-
-During evaluation, the progress bar measures two document-scoring stages: Horizon
-occupies 0–50%, and paired king/challenger scoring occupies 50–100%. This is work
-completion, not a time estimate. The displayed document counter belongs to the
-current stage. Cached Horizon results count immediately; identical-text documents
-count individually even when one reference inference serves multiple samples.
-Downloads, model loading and validation do not advance scoring progress.
-
-At the first completed batch crossing each 10% checkpoint of paired scoring, the
-evaluator refreshes provisional `mu_hat` and LCB using the same byte-weighted
-Horizon-deficit bootstrap, seed, alpha and bootstrap count as the final verdict.
-Only fully paired documents enter that checkpoint. The last LCB remains visible
-through worker events and heartbeats, and the 100% checkpoint becomes the final
-verdict. Partial checkpoints are informational and never trigger early stopping
-or promotion. Progress uses the existing PostgreSQL `progress_summary` fields
-and dashboard views; no SQL migration is needed. Horizon-only scoring cannot
-produce a paired LCB, so the website waits for the first paired checkpoint.
-
-Cache reference losses by checkpoint, tokenizer, text, policy, scorer/adapter code,
-inference settings and dependency versions. Older Transformers cache entries cannot
-match the vLLM identity. A fully cached sample skips the reference GPU phase.
-MiMo engines currently reload for each duel. Workers have bounded loading/scoring
-timeouts and owned process-group cleanup; GPU memory must be released before the
-next phase. Failed-worker logs are retained beneath `TEUTONIC_HORIZON_CACHE_DIR` /
-`failed-workers/`; temporary corpus text is removed on success or failure.
-
-Reward is byte-weighted reduction in `max(model_bpb - horizon_bpb, 0)`.
-Promotion requires the paired document-bootstrap lower confidence bound to exceed
-an explicitly chosen threshold in **bits/byte**. There are no raw-loss retention
-vetoes and no early stopping. A regression that remains better than Horizon is neutral.
-The old numeric 0.0015 nats/token threshold is not an equivalent calibration.
-
-The integrated real-pair 7M test passed on **8×B300** with all 25 MIX06 categories.
-Final Horizon padding repeatability also passed. The prepared next budget is 60M;
-the active configurations read on 13 November remain at 35M until the approved
-budget-only cutover. A full 60M runtime has not been measured for this update.
-The replay command reads R2/Hugging Face and
+The replay command uses local snapshots, reads R2 and
 writes local results; it never promotes a model or changes R2:
 
 ```bash
@@ -713,46 +647,8 @@ writes local results; it never promotes a model or changes R2:
 ```
 
 The mix's sampling object must already be published and hash-verified for that replay.
-Before the completed dataset is published, model-only GPU checks can run against
-local snapshots without any R2 access:
-
-```bash
-.venv/bin/python scripts/verify_horizon_gpu.py \
-  --snapshot /path/to/verified/horizon --report artifacts/horizon-gpu.json \
-  --throughput-lengths 512 4096
-.venv/bin/python scripts/verify_mimo_gpu.py \
-  --snapshot /path/to/verified/king --report artifacts/mimo-self-duel.json
-```
-
-The Horizon check compares the production chunked NLL function with a full
-forward pass. The MiMo check loads all eight replicas and compares identical
-checkpoints. Their inputs are synthetic, so their timings are not a production
-corpus benchmark. Neither script publishes data or promotes a model.
-
-While the full UTF-8 export is still running, exercise the complete two-phase
-orchestrator with a local packed-text fixture and real models:
-
-```bash
-TEUTONIC_ATTN_IMPLEMENTATION=flash_attention_4 \
-  .venv/bin/python scripts/verify_packed_duel_gpu.py \
-  --mimo-snapshot /path/to/verified/king \
-  --horizon-snapshot /path/to/verified/horizon \
-  --output-dir artifacts/packed-fixture-gpu
-```
-
-Use a new output directory for each run. This script replaces only dataset
-transport with local byte-range reads and uses the existing verified Horizon
-snapshot directly. It makes no R2 requests or uploads. It runs real Horizon and
-MiMo scoring, then repeats the same sample to verify reference-cache reuse,
-identical scores, zero self-duel reward, text-cache cleanup, and streamed batches.
-This validates orchestration before export completion; it does not replace the
-later authenticated R2 replay or real-corpus performance measurement.
-
-Run with legacy `datasets` access denied. Verify K2 summed NLL against a trusted forward,
-self-duel zero reward, GPU memory, phase cleanup, deterministic sample replay, and
-cold/warm reference-cache behavior. Benchmark loading, tokenizer throughput, inference,
-and input stalls separately; historical Teutonic-only times do not predict K2 latency.
-Inspect `/health.horizon_download` for checkpoint preparation progress and failures.
+For a local fixture, use the GPU acceptance command above. It runs the same
+self-duel twice and verifies identical scores and zero reward.
 
 ## Publish genesis and start the competition
 

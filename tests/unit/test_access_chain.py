@@ -8,6 +8,7 @@ from nacl.signing import SigningKey
 
 from teutonic.access import FinalizedChainScanner, encode_ss58_public_key, ready_signal_payload
 from teutonic.credentials import activation_signal_payload
+from test_ready_channels import paid_write
 
 
 NETUID = 306
@@ -111,10 +112,11 @@ class FinalizedChainScannerTests(unittest.TestCase):
     def test_scans_activation_and_ready_before_advancing_head(self) -> None:
         hotkey = encode_ss58_public_key(bytes(SigningKey.generate().verify_key))
         activation = activation_signal_payload(b"s" * 64)
-        ready = ready_signal_payload(REGISTRATION, MANIFEST)
+        ready = ready_signal_payload(REGISTRATION, MANIFEST, "main4")
+        paid_block, receipt = paid_write(0, NETUID, hotkey, ready)
         blocks = {
             101: ({"extrinsics": [commitment(hotkey, activation)]}, [event(hotkey, 0)]),
-            102: ({"extrinsics": [commitment(hotkey, ready)]}, [event(hotkey, 0)]),
+            102: (paid_block, [receipt]),
             103: ({"extrinsics": []}, []),
         }
         repository = FakeRepository()

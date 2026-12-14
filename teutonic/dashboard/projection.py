@@ -13,8 +13,9 @@ from psycopg.errors import QueryCanceled
 from psycopg.rows import dict_row
 
 from teutonic.evaluation.category_scores import category_scores_from_samples
-from teutonic.evaluation.packed_text import MIX_FORMAT, effective_token_budget, validate_mix
-from teutonic.evaluation.reference_policy import LEGACY_POLICY_VERSION, POLICY_VERSION
+from teutonic.evaluation.mini_channels import DOCUMENT_FORMATS, SEEDS, SHARED_FORMAT, validate_document_mix
+from teutonic.evaluation.packed_text import MIX_FORMAT, effective_token_budget
+from teutonic.evaluation.reference_policy import LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION
 
 DASHBOARD_LOCK_ID = 6_082_759_349_011_801
 
@@ -290,9 +291,18 @@ def _dataset_sources(rows):
     result = []
     for row in rows:
         manifest = row["manifest_json"]
-        if manifest.get("format") == MIX_FORMAT:
-            validate_mix(manifest)
-            for category in sorted(manifest["categories"], key=lambda c: c["category"]):
+        if manifest.get("format") in DOCUMENT_FORMATS:
+            validate_document_mix(manifest)
+            if manifest["format"] == SHARED_FORMAT:
+                categories = [
+                    {"category": group["name"], "dataset": source,
+                     "weight": group["quota_basis_points"] * share / 100_000_000}
+                    for group in manifest["groups"]
+                    for source, share in group["dataset_quota_basis_points"].items()
+                ]
+            else:
+                categories = sorted(manifest["categories"], key=lambda c: c["category"])
+            for category in categories:
                 result.append({
                     "name": category["category"], "dataset": category["dataset"],
                     "proportion": float(row["sample_proportion"]) * category["weight"],
@@ -327,6 +337,12 @@ def _dataset_sources(rows):
 
 def _packed_dataset_metadata(rows):
     manifests = [row["manifest_json"] for row in rows]
+    if len(manifests) == 1 and manifests[0].get("format") == SHARED_FORMAT:
+        manifest = validate_document_mix(manifests[0])
+        # Reviewed nominal 60M release; short socratic-math-dialogue is below 1M.
+        discarded = 163_853
+        return {"token_budget": manifest["token_budget"], "loss_unit": "bits/byte",
+                "effective_tokens": manifest["token_budget"] - discarded, "discarded_tokens": discarded}
     if all(manifest.get("format") == MIX_FORMAT for manifest in manifests):
         nominal = sum(manifest["token_budget"] for manifest in manifests)
         result = {"token_budget": nominal, "loss_unit": "bits/byte"}
@@ -393,6 +409,9 @@ class DashboardProjectionRepository:
         self.chain_generation = chain_generation
         self.competition = competition
         self.chain_name = chain_name
+        seed = SEEDS.get(competition)
+        if seed:
+            seed_repo, seed_digest, seed_repo_backend = seed["repo"], "hf:" + seed["revision"], "hf"
         self.seed_repo = seed_repo
         self.seed_digest = seed_digest
         self.seed_repo_backend = seed_repo_backend
@@ -666,7 +685,7 @@ class DashboardProjectionRepository:
         digest = str(row["public_model_digest"])
         return {
             **self._identity(row),
-            "model_repo": row["public_model_name"],
+            "model_repo": self.seed_repo if self.competition in SEEDS and row["reign_number"] == 0 else row["public_model_name"],
             "model_digest": digest,
             "model_reference": row["public_model_reference"],
             "king_digest": digest,
@@ -685,7 +704,7 @@ class DashboardProjectionRepository:
         return {
             **self._identity(row),
             "reign_number": int(row["reign_number"]),
-            "model_repo": row["public_model_name"],
+            "model_repo": self.seed_repo if self.competition in SEEDS and row["reign_number"] == 0 else row["public_model_name"],
             "model_digest": str(row["public_model_digest"]),
             "model_reference": row["public_model_reference"],
             "crowned_at": _iso(row["crowned_at"]),
@@ -777,8 +796,8 @@ class DashboardProjectionRepository:
             "error_code": error_code,
             "error_message": PUBLIC_ERROR_MESSAGES.get(error_code) if error_code else None,
             "policy_version": row["policy_version"],
-            "loss_unit": "bits/byte" if row["policy_version"] in {LEGACY_POLICY_VERSION, POLICY_VERSION} else "nats/token",
-            "reward_metric": "horizon-deficit-reduction" if row["policy_version"] in {LEGACY_POLICY_VERSION, POLICY_VERSION} else "raw-loss-reduction",
+            "loss_unit": "bits/byte" if row["policy_version"] in {LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION} else "nats/token",
+            "reward_metric": "horizon-deficit-reduction" if row["policy_version"] in {LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION} else "raw-loss-reduction",
             "avg_reference_loss": _float(row.get("avg_reference_loss")),
             "avg_king_token_loss": _float(row.get("avg_king_token_loss")),
             "avg_challenger_token_loss": _float(row.get("avg_challenger_token_loss")),

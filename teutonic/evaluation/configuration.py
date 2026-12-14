@@ -63,9 +63,9 @@ def manifest_from_storage(manifest):
 
 
 def validate_dataset_manifest(manifest: object) -> Mapping[str, Any]:
-    from .packed_text import MIX_FORMAT, validate_mix
-    if isinstance(manifest, Mapping) and manifest.get("format") == MIX_FORMAT:
-        return validate_mix(dict(manifest))
+    from .mini_channels import DOCUMENT_FORMATS, validate_document_mix
+    if isinstance(manifest, Mapping) and manifest.get("format") in DOCUMENT_FORMATS:
+        return validate_document_mix(dict(manifest))
     if isinstance(manifest, Mapping):
         shards = manifest.get("shards")
         if not isinstance(shards, list) or not shards:
@@ -163,8 +163,9 @@ class DatasetManifestSnapshot:
         if not _NAME.fullmatch(self.name):
             raise ValueError("dataset manifest name is invalid")
         parsed = urlparse(self.manifest_url)
-        from .packed_text import MIX_FORMAT, validate_pin
-        if self.manifest.get("format") == MIX_FORMAT:
+        from .mini_channels import DOCUMENT_FORMATS
+        from .packed_text import validate_pin
+        if self.manifest.get("format") in DOCUMENT_FORMATS:
             validate_pin({"bucket": parsed.netloc, "key": parsed.path.lstrip("/"), "sha256": self.manifest_sha256})
             if parsed.scheme != "s3":
                 raise ValueError("packed-text manifest must use an authenticated S3 pin")
@@ -214,9 +215,9 @@ class EvaluationSettings:
             raise ValueError("evaluation configuration needs dataset manifests")
         if self.shards_per_dataset < 1:
             raise ValueError("evaluation shards_per_dataset must be positive")
-        from .packed_text import MIX_FORMAT, validate_mix
-        if self.long_documents and self.long_documents.get("format") == MIX_FORMAT:
-            validate_mix(dict(self.long_documents))
+        from .mini_channels import DOCUMENT_FORMATS, validate_document_mix
+        if self.long_documents and self.long_documents.get("format") in DOCUMENT_FORMATS:
+            validate_document_mix(dict(self.long_documents))
             if self.n != 0 or len(self.manifests) != 1 or self.manifests[0].manifest != self.long_documents:
                 raise ValueError("packed-text settings must contain one matching document-only mix")
         else:
@@ -390,9 +391,9 @@ def evaluation_config_version(
         },
     }
     if long_documents is not None:
-        from .packed_text import MIX_FORMAT, validate_mix
-        if long_documents.get("format") == MIX_FORMAT:
-            value["long_documents"] = validate_mix(dict(long_documents))
+        from .mini_channels import DOCUMENT_FORMATS, validate_document_mix
+        if long_documents.get("format") in DOCUMENT_FORMATS:
+            value["long_documents"] = validate_document_mix(dict(long_documents))
             value["protocol_version"] = 3
             value["sampling_policy"] = "packed-document-buckets"
         else:

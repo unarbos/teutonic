@@ -212,7 +212,7 @@ def test_evaluator_locks_caches_before_resolution_and_releases_on_failure(tmp_pa
         "RangeDownloadError": RangeDownloadError,
         "cleanup_model_cache": Mock(side_effect=cleanup),
         "internal_request_from_v3": lambda *args: SimpleNamespace(),
-        "apply_eval_limits": lambda *args: {}, "sys": sys,
+        "apply_eval_limits": lambda *args: {}, "sys": sys, "request_channel_id": lambda _: 0,
         "check_eval_runtime": lambda *args: None,
     }
     engine_function("run_eval", namespace)(

@@ -181,12 +181,10 @@ class GetOnlyObjects:
 
 
 def run(args):
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from teutonic.evaluation.packed_text import validate_mix
     from teutonic.evaluator import document_duel, engine
-    from teutonic.evaluator.horizon import CONFIG_SHA256, INDEX_SHA256, file_hash
 
     args.output_dir.mkdir(parents=True, exist_ok=False)
     client = GetOnlyObjects(args.inventory_dir)
@@ -195,16 +193,11 @@ def run(args):
         mix = validate_mix({**mix, "token_budget": args.token_budget})
     snapshot = str(args.mimo_snapshot.resolve())
     challenger = str((args.challenger_snapshot or args.mimo_snapshot).resolve())
-    for name, expected in (("config.json", CONFIG_SHA256), ("model.safetensors.index.json", INDEX_SHA256)):
-        if file_hash(args.horizon_snapshot / name) != expected:
-            raise ValueError("Horizon pin mismatch")
     engine._gpu_ids = engine.parse_gpu_ids()
-    state = args.output_dir / "reference-state"
-    state.mkdir()
-    engine._horizon_downloader = SimpleNamespace(root=state, wait_ready=lambda cb: args.horizon_snapshot.resolve())
+    engine.SHARD_CACHE_DIR = args.output_dir / "duel-state"
     req = engine.EvalRequest(king_repo=snapshot, challenger_repo=challenger, packed_dataset=mix,
                              block_hash="0x" + "a" * 64, hotkey=args.hotkey,
-                             n_bootstrap=args.n_bootstrap, delta_threshold=.0015)
+                             n_bootstrap=args.n_bootstrap)
     config, _ = engine.load_model_config(snapshot, req, "king")
     req.max_document_tokens = config.max_position_embeddings
     req.vocab_size = config.vocab_size
@@ -254,7 +247,7 @@ def run(args):
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         if snapshot == challenger and (verdict["accepted"] or abs(verdict["mu_hat"]) > 1e-6):
             raise AssertionError("self-duel produced a reward")
-        if list(state.glob("duel-text-*")):
+        if list(engine.SHARD_CACHE_DIR.glob("duel-text-*")):
             raise AssertionError("temporary text cache was not cleaned")
         (args.output_dir / "passed.json").write_text(json.dumps({"passed": True, "seconds": report["seconds"]}))
     except BaseException as error:
@@ -281,7 +274,6 @@ def main():
     p.add_argument("--token-budget", type=int)
     p.add_argument("--hotkey", default="codeio-live-r2-70m")
     p.add_argument("--n-bootstrap", type=int, default=1000)
-    p.add_argument("--horizon-snapshot", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--expected-selection", type=Path)
     args = parser.parse_args()

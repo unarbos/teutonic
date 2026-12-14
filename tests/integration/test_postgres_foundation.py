@@ -243,6 +243,7 @@ class PostgresFoundationTests(unittest.TestCase):
                 "king_reigns",
                 "metagraph_snapshots",
                 "metagraph_uid_assignments",
+                "mini_dataset_definitions",
                 "model_promotions",
                 "notification_outbox",
                 "public_state_revision",

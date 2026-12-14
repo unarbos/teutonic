@@ -24,18 +24,15 @@ def main():
     from teutonic.evaluation.packed_text import validate_mix
     from teutonic.evaluator import engine
     from teutonic.evaluator.document_duel import run_document_duel
-    from teutonic.evaluator.horizon import HorizonDownload
 
     mix = validate_mix(json.loads(args.mix.read_text()))
     mix = validate_mix({**mix, "token_budget": args.token_budget})
     if args.self_duel and args.king_snapshot.resolve() != args.challenger_snapshot.resolve():
         parser.error("--self-duel requires identical snapshot paths")
     engine._gpu_ids = engine.parse_gpu_ids()
-    engine._horizon_downloader = HorizonDownload.from_env(engine.MODEL_CACHE_DIR)
-    engine._horizon_downloader.prepare()
     req = engine.EvalRequest(king_repo=str(args.king_snapshot), challenger_repo=str(args.challenger_snapshot),
                              packed_dataset=mix, block_hash=args.block_hash, hotkey=args.hotkey,
-                             n_bootstrap=1000, delta_threshold=.0015)
+                             n_bootstrap=1000)
     configs = [engine.load_model_config(str(path), req, role)[0]
                for path, role in [(args.king_snapshot, "king"), (args.challenger_snapshot, "challenger")]]
     if engine.compare_model_configs(*configs):

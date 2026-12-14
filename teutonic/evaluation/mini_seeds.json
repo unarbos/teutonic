@@ -1,0 +1,51 @@
+{
+  "mini1": {
+    "repo": "dendriteholdings/teutonic-II-5B-genesis-tok-K2-Horizon-375B-A23B",
+    "revision": "7d97e3437184f6e71c9f55524c87340bea469e3b",
+    "files": {
+      "chat_template.jinja": "5008a8535f850190e119cbb64dcf74c9483c8b483e8e3558795d71e1c3e31e10",
+      "config.json": "6d950450b11492418752b937b6910ed78ed15ebf2a9ddca1e7742856754afc00",
+      "configuration_mimo_v2.py": "4ecf7496d022aeca24e58d523302d3ea1ad78784e8bc50b3af7134526c623d80",
+      "modeling_mimo_v2.py": "08ee07cc45353e4bf01c7e2d207764f561f24c14d2bc258497928cd81f0c3f37",
+      "special_tokens_map.json": "e9be461abfcb63da71fb65db470e075682e7573e469cc658aeeb6632a6144ae1",
+      "tokenizer.json": "2fa69519ff1ee3ee55ac50927b00058e88b9eb90802fabaf3c6b05804601c53b",
+      "tokenizer_config.json": "581375b2ce8d56d59f609f08a7165365ac53b6543f3442ef0117b4951b0d747c"
+    }
+  },
+  "mini2": {
+    "repo": "dendriteholdings/teutonic-II-5B-genesis-tok-gemma-4-31B-it",
+    "revision": "78f105effbf3e23f52ac75e64210d98221800c9f",
+    "files": {
+      "chat_template.jinja": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+      "config.json": "cb5b1e905f0100f9b4644b68a4938da3fbcffbe7bf95fe38e58bdbf31aa36e65",
+      "configuration_mimo_v2.py": "4ecf7496d022aeca24e58d523302d3ea1ad78784e8bc50b3af7134526c623d80",
+      "modeling_mimo_v2.py": "08ee07cc45353e4bf01c7e2d207764f561f24c14d2bc258497928cd81f0c3f37",
+      "tokenizer.json": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+      "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
+    }
+  },
+  "mini3": {
+    "repo": "dendriteholdings/teutonic-II-5B-genesis-tok-Kimi-K3.1-Pro",
+    "revision": "46ec1f0f33df83e025be9278404ef6c63058d856",
+    "files": {
+      "config.json": "1aa24e6268c7dd516e329ff1ef1c3d10524c9cec37c55df26484812965603341",
+      "configuration_mimo_v2.py": "4ecf7496d022aeca24e58d523302d3ea1ad78784e8bc50b3af7134526c623d80",
+      "encoding_k3.py": "12f5e7ef583339f0bf489a37072d535fa86ec4da1e9fbd2f159cd7ab3cf739a2",
+      "modeling_mimo_v2.py": "08ee07cc45353e4bf01c7e2d207764f561f24c14d2bc258497928cd81f0c3f37",
+      "tiktoken.model": "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103",
+      "tokenization_kimi.py": "204ee39fbf13a6d6608b0d3ca1b4b04a14ac5f0a062a7fdee02e61f5d936f9c6",
+      "tokenizer_config.json": "9fc322181b8ec44236e148916aea4b6c2467b66ded7bfaff0efe623ad750b852"
+    }
+  },
+  "mini4": {
+    "repo": "dendriteholdings/teutonic-II-5B-genesis",
+    "revision": "f1d407fe9c2685b53253cd89936135e5705e3679",
+    "files": {
+      "config.json": "a17044f15b021b16cc7b3684beacd7c6ece2d6aea95e1eec79986d00598f1be9",
+      "configuration_mimo_v2.py": "4ecf7496d022aeca24e58d523302d3ea1ad78784e8bc50b3af7134526c623d80",
+      "modeling_mimo_v2.py": "08ee07cc45353e4bf01c7e2d207764f561f24c14d2bc258497928cd81f0c3f37",
+      "tokenizer.json": "71e1168ef6233c01973f3b8b90abcd86236e146f7aee8da59655d2ca51afdb20",
+      "tokenizer_config.json": "2cb1d781e7d20a1386d6a6c2c89fdc9b18a9c6f277071488f39dbfc02829589e"
+    }
+  }
+}

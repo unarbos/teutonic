@@ -12,14 +12,21 @@ import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
-import boto3
 import bittensor as bt
+import boto3
 import httpx
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from nacl.signing import SigningKey
 
+from miner.ready_channels import (
+    add_ready_args,
+    finalized_commitment,
+    post_channel_commitment,
+    ready_cap,
+)
 from teutonic.access import (
     MailboxCipher,
     Manifest,
@@ -28,6 +35,7 @@ from teutonic.access import (
     ready_signal_payload,
 )
 from teutonic.access.crypto import encode_signature
+from teutonic.competitions import ACTIVATION_CHANNEL, READY_CHANNELS
 from teutonic.credentials import (
     activation_message,
     activation_signal_payload,
@@ -35,7 +43,6 @@ from teutonic.credentials import (
     registration_id,
 )
 from teutonic.storage.artifacts import model_digest_from_inventory, sha256_file
-
 
 ROOT = Path(__file__).resolve().parents[2]
 NETUID = 306
@@ -255,7 +262,9 @@ def main() -> int:
     global MINER_HOTKEY_NAME, MINER_HOTKEY
     parser = argparse.ArgumentParser(description="Run one real testnet miner submission")
     parser.add_argument("--hotkey-name", required=True)
+    add_ready_args(parser)
     args = parser.parse_args()
+    cap = ready_cap(args.competition, args.max_burn_tao)
     if re.fullmatch(r"testXXc(?:[1-9][0-9]*)", args.hotkey_name) is None:
         raise RuntimeError("test harness accepts only numbered testXXc hotkeys")
     MINER_HOTKEY_NAME = args.hotkey_name
@@ -272,7 +281,9 @@ def main() -> int:
     challenger: Path | None = None
     try:
         uid, registration_block, registration = finalized_registration(subtensor)
-        current = subtensor.get_commitment(NETUID, uid)
+        state = SimpleNamespace(netuid=NETUID, uid=uid, hotkey=MINER_HOTKEY, registration_id=registration,
+                                registration_block=registration_block, observed_finalized_block=subtensor.substrate.get_block_number(subtensor.substrate.get_chain_finalised_head()))
+        current = finalized_commitment(subtensor, state)
         if current.startswith("r2ready:v1"):
             previous = ReadySignal.parse(
                 current,
@@ -308,16 +319,7 @@ def main() -> int:
             f"Submitting finalized activation commitment from {MINER_HOTKEY_NAME}...",
             flush=True,
         )
-        activation = subtensor.set_commitment(
-            wallet=wallet,
-            netuid=NETUID,
-            data=activation_payload,
-            raise_error=True,
-            wait_for_inclusion=True,
-            wait_for_finalization=True,
-        )
-        if not activation.success:
-            raise RuntimeError(f"on-chain activation failed: {activation.message}")
+        post_channel_commitment(subtensor, wallet, state, activation_payload, ACTIVATION_CHANNEL, 0)
 
         ciphertext = public_mailbox(registration)
         envelope = MailboxCipher.decrypt_for_test(ciphertext, miner_nacl_key())
@@ -337,18 +339,9 @@ def main() -> int:
         manifest = signed_manifest(challenger, registration, wallet)
         upload_challenger(challenger, manifest, envelope)
 
-        payload = ready_signal_payload(registration, manifest.manifest_sha256)
+        payload = ready_signal_payload(registration, manifest.manifest_sha256, args.competition)
         print(f"Submitting finalized ready commitment from {MINER_HOTKEY_NAME}...", flush=True)
-        commitment = subtensor.set_commitment(
-            wallet=wallet,
-            netuid=NETUID,
-            data=payload,
-            raise_error=True,
-            wait_for_inclusion=True,
-            wait_for_finalization=True,
-        )
-        if not commitment.success:
-            raise RuntimeError(f"on-chain ready commitment failed: {commitment.message}")
+        post_channel_commitment(subtensor, wallet, state, payload, READY_CHANNELS[args.competition], cap)
         print(
             "Finalized ready commitment submitted; validator processing is independent",
             flush=True,

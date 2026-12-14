@@ -101,14 +101,14 @@ def public_data_url(path: str) -> str | None:
     if path == "/benchmarks/results.json":
         return PUBLIC_BENCHMARK_URL
     if re.fullmatch(
-        r"/benchmarks/(?:king-benchmark-daily|competitions/(?:main2|main3|main4|mix0[1-9]|mix10))/"
+        r"/benchmarks/(?:king-benchmark-daily|competitions/(?:main2|main3|main4|mini[1-4]|mix0[1-9]|mix10))/"
         r"(?:all-kings/(?:results|latest)|kings/[A-Za-z0-9_-]+/results)\.json", path
     ):
         return PUBLIC_BENCHMARK_ORIGIN + path.removeprefix("/benchmarks")
     if path in {"/dashboard.json", "/competitions.json", "/datasets/manifest.json"}:
         return PUBLIC_DASHBOARD_ORIGIN + path
     if re.fullmatch(
-        r"/competitions/(main|main2|main3|main4|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/"
+        r"/competitions/(main|main2|main3|main4|mini[1-4]|math|code|text|mix(?:0[1-9]|[1-9][0-9]))/"
         r"(dashboard\.json|datasets/manifest\.json)", path
     ):
         return PUBLIC_DASHBOARD_ORIGIN + path
@@ -195,8 +195,8 @@ def preview_payloads(established: int, *, rollout: bool = False) -> dict:
                 })
                 if rollout:
                     history[-1].update(
-                        policy_version="horizon-deficit-active-bpb", loss_unit="bits/byte",
-                        reward_metric="horizon-deficit-reduction", avg_reference_loss=loss - .05,
+                        policy_version="main4-raw-bpb", loss_unit="bits/byte",
+                        reward_metric="raw-loss-reduction",
                         avg_king_token_loss=loss, avg_challenger_token_loss=loss - .001,
                     )
         payloads[f"/{prefix}dashboard.json"] = {
@@ -248,6 +248,44 @@ def preview_payloads(established: int, *, rollout: bool = False) -> dict:
     return payloads
 
 
+def channel_preview_payloads():
+    """Preview reign zero with release pins and synthetic incumbent payouts."""
+    payloads = preview_payloads(2, rollout=True)
+    index = payloads["/competitions.json"]["competitions"]
+    seeds = json.loads((ROOT / "teutonic/evaluation/mini_seeds.json").read_bytes())
+    bundle = ROOT / "deployment/mini-shared"
+    mix = json.loads((bundle / "manifest.json").read_bytes())
+    pin = json.loads((bundle / "pin.json").read_bytes())
+    payouts = {"main4": .5, "mix08": .2, "mix10": .3}
+    transition = {"version": "mini-channels-v9", "kings": {}, "previous": {
+        "version": "main4-v8", "kings": {k: "DEMO-" + k.upper() for k in payouts},
+        "previous": {"version": "stack-edu-main3-v7", "kings": {}, "legacy": []}}}
+    for item in index:
+        key = item["competition"]
+        item["active"] = key == "main4"
+        item["reward_transition"] = transition if key == "main" else None
+        payloads["/" + item["dashboard"]]["king_payout"]["weight"] = payouts.get(key, 0)
+    base = payloads["/competitions/main4/dashboard.json"]
+    manifest = payloads["/competitions/main4/datasets/manifest.json"]
+    for key, spec in seeds.items():
+        chain = dict(base["chain"], competition=key, seed_repo=spec["repo"], seed_digest="hf:" + spec["revision"])
+        king = dict(base["king"], reign_number=0, model_repo=spec["repo"], hotkey="DEMO-SEED")
+        prefix = f"competitions/{key}/"
+        payloads["/" + prefix + "dashboard.json"] = dict(base, chain=chain, king=king,
+            history=[], king_chain=[king], king_payout={"weight": 0, "alpha_per_hour": None, "usd_per_hour": None})
+        sources = [dict(name=g["name"], dataset=dataset, proportion=g["quota_basis_points"] * share / 1e8,
+                        enabled=True, dtype="utf-8", tokenization_mode="packed-text", tokenizer="per-model",
+                        manifest_url="s3://dataset/" + pin["key"], manifest_sha256=pin["sha256"])
+                   for g in mix["groups"] for dataset, share in g["dataset_quota_basis_points"].items()]
+        payloads["/" + prefix + "datasets/manifest.json"] = dict(manifest, chain=chain, dataset_label=key,
+            config_version=pin["sha256"], token_budget=mix["token_budget"], effective_tokens=59836147,
+            discarded_tokens=163853, delta_threshold=.01, sources=sources)
+        index.append(dict(competition=key, active=True, has_king=True, starting_king=king,
+                          eval_n=0, document_tokens=mix["token_budget"], delta_threshold=.01,
+                          dashboard=prefix + "dashboard.json"))
+    return payloads
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="address to bind (default: loopback)")
@@ -255,6 +293,7 @@ def main() -> None:
     parser.add_argument(
         "--demo", action="store_true", help="use synthetic activity instead of live public feeds"
     )
+    parser.add_argument("--channel-demo", action="store_true", help="preview the MAIN4 and MINI channel cutover")
     parser.add_argument("--rollout-demo", action="store_true",
                         help="synthetic four-competition, 60M, packed-text rollout preview")
     parser.add_argument("--mix-kings", type=int, choices=range(7), default=2,
@@ -271,7 +310,8 @@ def main() -> None:
         eid = "00000000-0000-4000-8000-000000000003"
         receipt = {**metadata, "evaluation_id": eid, "url":
                    f"/competitions/main3/evaluations/{eid}/samples/{metadata['sha256']}.jsonl.gz"}
-    args.demo = args.demo or args.rollout_demo
+    args.demo = args.demo or args.rollout_demo or args.channel_demo
+    channel_payloads = channel_preview_payloads() if args.channel_demo else None
     public_feeds = PublicFeedCache()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -284,7 +324,7 @@ def main() -> None:
             url = urlsplit(self.path)
             path = url.path
             upstream = public_data_url(path)
-            payloads = preview_payloads(args.mix_kings, rollout=args.rollout_demo) if args.demo else {}
+            payloads = channel_payloads or (preview_payloads(args.mix_kings, rollout=args.rollout_demo) if args.demo else {})
             if receipt:
                 if path == receipt["url"]:
                     self.respond(receipt_bytes, "application/gzip")

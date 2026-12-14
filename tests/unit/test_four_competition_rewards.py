@@ -28,8 +28,8 @@ def test_cutover_preserves_history_and_pays_only_four_positions():
     }
     assert set(new["retired_rewards"]) == {"mix02", "mix03", "mix05"}
     assert begin_four_competition_policy(new) == new
-    assert ACTIVE_COMPETITIONS == ("main4", "mix08", "mix10")
-    assert {k: v["incentive"] for k, v in chain_config.COMPETITION_DEFAULTS.items() if v["incentive"]} == ACTIVE_INCENTIVES
+    assert ACTIVE_COMPETITIONS == ("main4", "mini1", "mini2", "mini3", "mini4")
+    assert chain_config.CHANNEL_INCENTIVES == ACTIVE_INCENTIVES
 
 
 @pytest.mark.parametrize("key", ["mix02", "mix03", "mix04", "mix05", "math", "mix99"])

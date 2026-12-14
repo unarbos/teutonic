@@ -3,7 +3,7 @@
   var ENDPOINT = "/dashboard.json";
   var DATASET_MANIFEST_URL = "/datasets/inventory.json";
   var BENCHMARK_STORAGE_BASE = "https://pub-c982d552b8044578b4a79e653700ec73.r2.dev/";
-  var BENCHMARK_COMPETITIONS = ["main", "main2", "main3", "main4", "mix01", "mix02", "mix03", "mix04", "mix05", "mix06", "mix07", "mix08", "mix09", "mix10"];
+  var BENCHMARK_COMPETITIONS = ["main", "main2", "main3", "main4", "mini1", "mini2", "mini3", "mini4", "mix01", "mix02", "mix03", "mix04", "mix05", "mix06", "mix07", "mix08", "mix09", "mix10"];
   var MODEL_STORAGE_BASE = "https://pub-0821d4e196224864af220294345fd141.r2.dev/";
   var POLL_MS = 15000;
   var DATASET_POLL_MS = 60000;
@@ -64,13 +64,13 @@
     var view = byCategory ? TeutonicDashboardV1.categoryScoresPresentation(item) : TeutonicDashboardV1.sourceScoresPresentation(item);
     if (!byCategory && !view.count) return null;
     var section = document.createElement("section"), heading = document.createElement("h3"), wrap = document.createElement("div"), table = document.createElement("table"), head = document.createElement("thead"), headRow = document.createElement("tr"), body = document.createElement("tbody");
-    var unit = TeutonicDashboardV1.lossUnit(item), packed = unit === "bits/byte";
+    var unit = TeutonicDashboardV1.lossUnit(item), hasReference = unit === "bits/byte" && item.policy_version !== "main4-raw-bpb";
     section.className = "history-source-scores"; section.dataset.breakdown = byCategory ? "category" : "dataset"; heading.textContent = (byCategory ? "LOSS BY CATEGORY · " : "LOSS BY DATASET · ") + view.count + " · " + unit; section.appendChild(heading);
     if (!view.count) { var empty = document.createElement("p"); empty.className = "history-shards-empty"; empty.textContent = item.category_scores_pending ? "CATEGORY LOSS IS BEING PREPARED" : "CATEGORY LOSS UNAVAILABLE FOR THIS EVALUATION"; section.appendChild(empty); return section; }
     wrap.className = "history-source-score-wrap"; table.className = "history-source-score-table";
-    [byCategory ? "CATEGORY" : "DATASET", "KING LOSS", "CHALL LOSS"].concat(packed ? ["HORIZON LOSS", "DEFICIT REDUCTION"] : ["Δ"]).concat([byCategory ? "DOCUMENTS" : "N"]).forEach(function(label) { var th = document.createElement("th"); th.textContent = label; if (label === "Δ") th.title = "King loss minus challenger loss"; if (label === "DEFICIT REDUCTION") th.title = "Byte-weighted reduction in max(model loss − Horizon loss, 0); positive favors the challenger"; headRow.appendChild(th); });
+    [byCategory ? "CATEGORY" : "DATASET", "KING LOSS", "CHALL LOSS"].concat(hasReference ? ["HORIZON LOSS", "DEFICIT REDUCTION"] : ["Δ"]).concat([byCategory ? "DOCUMENTS" : "N"]).forEach(function(label) { var th = document.createElement("th"); th.textContent = label; if (label === "Δ") th.title = "King loss minus challenger loss"; if (label === "DEFICIT REDUCTION") th.title = "Byte-weighted reduction in max(model loss − Horizon loss, 0); positive favors the challenger"; headRow.appendChild(th); });
     head.appendChild(headRow); table.appendChild(head);
-    view.rows.forEach(function(score) { var row = document.createElement("tr"), delta = finite(score.muHat); cell(row, score.source, "history-source-name", score.source); cell(row, metric(score.kingLoss, 5), "mono"); cell(row, metric(score.challengerLoss, 5), "mono"); if (packed) cell(row, metric(score.referenceLoss, 5), "mono"); cell(row, delta == null ? "--" : (delta > 0 ? "+" : "") + delta.toFixed(5), "mono history-source-delta " + (delta > 0 ? "positive" : delta < 0 ? "negative" : "neutral")); cell(row, number(score.nSequences), "mono"); body.appendChild(row); });
+    view.rows.forEach(function(score) { var row = document.createElement("tr"), delta = finite(score.muHat); cell(row, score.source, "history-source-name", score.source); cell(row, metric(score.kingLoss, 5), "mono"); cell(row, metric(score.challengerLoss, 5), "mono"); if (hasReference) cell(row, metric(score.referenceLoss, 5), "mono"); cell(row, delta == null ? "--" : (delta > 0 ? "+" : "") + delta.toFixed(5), "mono history-source-delta " + (delta > 0 ? "positive" : delta < 0 ? "negative" : "neutral")); cell(row, number(score.nSequences), "mono"); body.appendChild(row); });
     table.appendChild(body); wrap.appendChild(table); section.appendChild(wrap); return section;
   }
   function historyShardRow(item, index, detailKey) {
@@ -84,7 +84,14 @@
     }
     var evaluationMetadata = document.createElement("dl"); evaluationMetadata.className = "history-error-metadata history-eval-metadata";
     [["SAMPLES", run.samples, run.samplesTitle], ["EARLY STOP", run.earlyStopLabel, "Whether evaluation stopped before all planned samples"]].forEach(function(entry) { var group = document.createElement("div"), label = document.createElement("dt"), value = document.createElement("dd"); label.textContent = entry[0]; value.textContent = entry[1]; value.title = entry[2]; group.appendChild(label); group.appendChild(value); evaluationMetadata.appendChild(group); });
-    var units = document.createElement("p"); units.textContent = "Loss and reward units: " + TeutonicDashboardV1.lossUnit(item) + (TeutonicDashboardV1.lossUnit(item) === "bits/byte" ? " · Horizon loss: " + metric(item.avg_reference_loss, 5) + " · Reward: byte-weighted Horizon-deficit reduction" : " · Historical raw-loss reduction"); panel.appendChild(units);
+    var units = document.createElement("p");
+    var lossUnit = TeutonicDashboardV1.lossUnit(item);
+    if (item.policy_version === "main4-raw-bpb") {
+      units.textContent = "Improvement = king loss − challenger loss in bits/byte, weighted by document bytes.";
+    } else {
+      units.textContent = "Loss and reward units: " + lossUnit + (lossUnit === "bits/byte" ? " · Horizon loss: " + metric(item.avg_reference_loss, 5) + " · Reward: byte-weighted Horizon-deficit reduction" : " · Historical raw-loss reduction");
+    }
+    panel.appendChild(units);
     panel.appendChild(evaluationMetadata);
     var receipt = item.sample_receipt;
     if (receipt && /^\/(?:competitions\/[a-z0-9_-]+\/)?evaluations\/[a-f0-9-]+\/samples\/[a-f0-9]{64}\.jsonl\.gz$/.test(receipt.url)) {
@@ -818,7 +825,7 @@
       var index = await fetchJson("/competitions.json"), currentCompetitions = new Set();
       index.competitions.forEach(function (item) {
         var key = item.competition;
-        if (!/^(main|main2|main3|main4|math|code|text|mix(0[1-9]|[1-9][0-9]))$/.test(key)) return;
+        if (!/^(main|main2|main3|main4|mini[1-4]|math|code|text|mix(0[1-9]|[1-9][0-9]))$/.test(key)) return;
         var state = key === "main" ? mainMixState : specialists.find(function (s) { return s.key === key; });
         if (!state) {
           state = { key: key, prefix: key === "main" ? "/" : "/competitions/" + key + "/", dashboard: null, failed: false, polling: false, loadingDataset: false, dataset: null, datasetFailed: false, datasetRow: document.createElement("tr") };
@@ -882,7 +889,7 @@
       budget = number(manifest.effective_tokens) + " target / " + budget + " nominal";
     }
     cell(row, budget);
-    cell(row, state.hasKing ? "OWN KING" : ["main4", "mix10"].includes(state.key) ? "PINNED MAIN3 KING" : ["mix08", "mix09"].includes(state.key) ? "PINNED 5EEZ-V9" : state.key === "mix07" ? "PINNED MIX05 KING" : "PINNED MAIN KING");
+    cell(row, state.hasKing ? "OWN KING" : ["main4", "mix10"].includes(state.key) ? "PINNED MAIN3 KING" : ["mix08", "mix09"].includes(state.key) ? "PINNED 5EEZ-V9" : state.key === "mix07" ? "PINNED MIX05 KING" : /^mini[1-4]$/.test(state.key) ? "CHANNEL SEED" : "PINNED MAIN KING");
     cell(row, manifest ? "> " + metric(manifest.delta_threshold, 5) + " " + (manifest.loss_unit || "nats/token") : "--");
     datasetCell(row, "MANIFEST", "", state.prefix + "datasets/manifest.json");
   }

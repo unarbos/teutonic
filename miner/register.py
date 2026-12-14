@@ -12,15 +12,6 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import chain_config
-
-from teutonic.access.contracts import ReadySignal
-from teutonic.access.crypto import verify_hotkey_signature
-from teutonic.credentials import (
-    ActivationSignal,
-    activation_message,
-    activation_signal_payload,
-)
-
 from miner.common import (
     REGISTRATION_FILE,
     add_wallet_arguments,
@@ -29,6 +20,15 @@ from miner.common import (
     state_dir_from_args,
     subtensor_connection,
     wallet_from_args,
+)
+from miner.ready_channels import finalized_commitment, post_channel_commitment
+from teutonic.access.contracts import ReadySignal
+from teutonic.access.crypto import verify_hotkey_signature
+from teutonic.competitions import ACTIVATION_CHANNEL
+from teutonic.credentials import (
+    ActivationSignal,
+    activation_message,
+    activation_signal_payload,
 )
 
 
@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
             state = wait_for_registration(args, wallet, subtensor)
 
         state.save(state_dir / REGISTRATION_FILE)
-        current = str(subtensor.get_commitment(args.netuid, state.uid) or "")
+        current = finalized_commitment(subtensor, state)
         if current.startswith("r2ready:v1"):
             ready = ReadySignal.parse(
                 current,
@@ -191,16 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = activation_signal_payload(bytes(wallet.hotkey.sign(message.encode())))
             print("Submitting signed mailbox activation commitment and waiting for finalization")
-            result = subtensor.set_commitment(
-                wallet=wallet,
-                netuid=state.netuid,
-                data=payload,
-                raise_error=True,
-                wait_for_inclusion=True,
-                wait_for_finalization=True,
-            )
-            if not result.success:
-                raise RuntimeError(f"activation commitment failed: {result.message}")
+            post_channel_commitment(subtensor, wallet, state, payload, ACTIVATION_CHANNEL, 0)
 
     print(
         f"registered hotkey={state.hotkey} uid={state.uid} "

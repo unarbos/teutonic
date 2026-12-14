@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Mapping
 
+from teutonic.competitions import READY_CHANNELS
 from teutonic.storage.artifacts import ArtifactIntegrityError, model_digest_from_inventory
 
 
@@ -16,7 +17,7 @@ _HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _LEGACY_READY_SIGNAL = re.compile(
     r"^r2ready:v1\|(?P<registration_id>[0-9a-f]{64})\|(?P<manifest_sha256>[0-9a-f]{64})$"
 )
-_COMPACT_READY_SIGNAL = re.compile(r"^r2ready:v1:(?P<identity>[A-Za-z0-9_-]{86})(?::(?P<competition>main|main2|main3|main4|math|code|text|mix(?:0[1-9]|[1-9][0-9])))?$")
+_COMPACT_READY_SIGNAL = re.compile(r"^r2ready:v1:(?P<identity>[A-Za-z0-9_-]{86})(?::(?P<competition>main|main2|main3|main4|mini[1-4]|math|code|text|mix(?:0[1-9]|[1-9][0-9])))?$")
 
 
 def ready_signal_payload(registration_id: str, manifest_sha256: str, competition: str = "main") -> str:
@@ -26,7 +27,7 @@ def ready_signal_payload(registration_id: str, manifest_sha256: str, competition
     if not _HEX_DIGEST.fullmatch(manifest_sha256):
         raise ValueError("ready signal manifest SHA-256 must be a lowercase digest")
     competition = competition.strip().lower()
-    if competition not in {"main", "main2", "main3", "main4", "math", "code", "text"} and not re.fullmatch(r"mix(?:0[1-9]|[1-9][0-9])", competition):
+    if competition not in READY_CHANNELS and competition not in {"main", "main2", "main3", "main4", "math", "code", "text"} and not re.fullmatch(r"mix(?:0[1-9]|[1-9][0-9])", competition):
         raise ValueError("unknown competition")
     identity = bytes.fromhex(registration_id) + bytes.fromhex(manifest_sha256)
     encoded = base64.urlsafe_b64encode(identity).rstrip(b"=").decode("ascii")

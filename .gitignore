@@ -59,3 +59,6 @@ models/
 .teutonic-miner/
 artifacts/
 dev-website/
+
+# Local deployment notes
+/deployment/**/*.md

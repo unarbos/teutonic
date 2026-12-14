@@ -93,10 +93,10 @@ class EvaluationPolicyConfig:
 
     def dataset_request(self, *, block_hash: str, hotkey: str) -> dict[str, Any]:
         if self.dataset_source == "packed_text":
-            from teutonic.evaluation.packed_text import validate_mix
+            from teutonic.evaluation.mini_channels import validate_document_mix
             if self.n != 0 or self.early_stopping.enabled or len(self.dataset_manifests) != 1:
                 raise ValueError("packed-text evaluation is document-only without early stopping")
-            return dict(validate_mix(dict(self.dataset_manifests[0].manifest)))
+            return dict(validate_document_mix(dict(self.dataset_manifests[0].manifest)))
         settings = EvaluationSettings(
             config_version=self.dataset_version,
             dataset_label=self.dataset_label,

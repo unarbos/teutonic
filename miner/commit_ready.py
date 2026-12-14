@@ -19,9 +19,15 @@ from miner.common import (
     subtensor_connection,
     wallet_from_args,
 )
+from miner.ready_channels import (
+    add_ready_args,
+    finalized_commitment,
+    post_channel_commitment,
+    ready_cap,
+)
 from teutonic.access.contracts import Manifest, ReadySignal, ready_signal_payload
 from teutonic.access.crypto import verify_hotkey_signature
-from teutonic.competitions import ACTIVE_COMPETITIONS, normalize_competition
+from teutonic.competitions import READY_CHANNELS
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -31,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "ready identity on chain."
         )
     )
-    parser.add_argument("--competition", type=normalize_competition, choices=ACTIVE_COMPETITIONS, default="main4")
+    add_ready_args(parser)
     add_wallet_arguments(parser)
     return parser.parse_args(argv)
 
@@ -56,6 +62,7 @@ def remove_local_auth(state_dir) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    cap = ready_cap(args.competition, args.max_burn_tao)
     wallet = wallet_from_args(args)
     state_dir = state_dir_from_args(args, wallet)
     state = load_registration(state_dir, wallet)
@@ -65,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     with subtensor_connection(state.network) as subtensor:
         current_state = require_current_registration(subtensor, saved=state, wallet=wallet)
         current_state.save(state_dir / REGISTRATION_FILE)
-        current = str(subtensor.get_commitment(state.netuid, state.uid) or "")
+        current = finalized_commitment(subtensor, current_state)
         if current.startswith("r2ready:v1"):
             existing = ReadySignal.parse(
                 current,
@@ -79,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
                 and existing.manifest_sha256 == manifest.manifest_sha256
                 and existing.competition == args.competition
             ):
+                if finalized_commitment(subtensor, current_state, include_legacy_ready=False) != current:
+                    raise RuntimeError("legacy ready commitment already consumed this registration")
                 remove_local_auth(state_dir)
                 print("matching ready commitment already exists")
                 return 0
@@ -86,16 +95,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("registration already committed a different model manifest or competition")
 
         print("Submitting ready commitment and waiting for finalization", flush=True)
-        result = subtensor.set_commitment(
-            wallet=wallet,
-            netuid=state.netuid,
-            data=payload,
-            raise_error=True,
-            wait_for_inclusion=True,
-            wait_for_finalization=True,
-        )
-        if not result.success:
-            raise RuntimeError(f"ready commitment failed: {result.message}")
+        post_channel_commitment(subtensor, wallet, current_state, payload, READY_CHANNELS[args.competition], cap)
 
     remove_local_auth(state_dir)
     print(f"ready_finalized registration_id={state.registration_id}")

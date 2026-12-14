@@ -99,9 +99,10 @@ def input_hash(tokens):
     return hashlib.sha256(np.asarray(tokens, dtype="<i8").tobytes()).hexdigest()
 
 
-def score_batch(llm, params, rows, role, configuration=None):
+def score_batch(llm, params, rows, role, configuration=None, *, eos=None):
     maximum = (configuration or settings(role))["max_model_len"]
-    eos = 1 if role == "horizon" else 151645
+    if eos is None:
+        eos = 1 if role == "horizon" else 151645
     if (not rows or len(rows) > 128 or len({r["id"] for r in rows}) != len(rows)
             or any(not 2 <= len(r["tokens"]) < maximum or r["tokens"][-1] != eos for r in rows)):
         raise ValueError("invalid document batch, context length or EOS; no truncation allowed")
@@ -123,6 +124,9 @@ def score_batch(llm, params, rows, role, configuration=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", action="store_true")
+    parser.add_argument("--mini", action="store_true")
+    parser.add_argument("--document-eos", type=int)
+    parser.add_argument("--mini-exclusive", action="store_true")
     parser.add_argument("--role", choices=["horizon", "king", "challenger"])
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--response-fd", type=int)
@@ -145,7 +149,11 @@ def main():
         raise OSError(ctypes.get_errno(), "could not bind worker lifetime to evaluator")
     if parent == 1 or os.getppid() != parent:
         os.killpg(os.getpgrp(), signal.SIGKILL)
-    for name, expected in deterministic_env(args.role).items():
+    environment = deterministic_env(args.role)
+    if args.mini:
+        from teutonic.evaluator.mini_pool import MINI_ENV
+        environment.update(MINI_ENV)
+    for name, expected in environment.items():
         if os.environ.get(name) != expected:
             raise RuntimeError(f"worker environment mismatch: {name}")
     from vllm import LLM, SamplingParams
@@ -154,7 +162,11 @@ def main():
         def send(message):
             replies.write(json.dumps(message, allow_nan=False) + "\n")
         started = time.monotonic()
-        configuration = settings(args.role, args.tensor_parallel_size, args.max_model_len)
+        if args.mini:
+            from teutonic.evaluator.mini_pool import mini_settings
+            configuration = mini_settings(args.role, args.max_model_len, exclusive=args.mini_exclusive)
+        else:
+            configuration = settings(args.role, args.tensor_parallel_size, args.max_model_len)
         llm = LLM(model=str(args.snapshot), **configuration)
         send({"type": "ready", "identity": runtime, "settings": configuration,
               "load_seconds": time.monotonic() - started})
@@ -168,7 +180,7 @@ def main():
             if command["type"] != "score":
                 raise ValueError("unknown scorer command")
             started = time.monotonic()
-            rows = score_batch(llm, params, command["rows"], args.role, configuration)
+            rows = score_batch(llm, params, command["rows"], args.role, configuration, eos=args.document_eos)
             send({"type": "scores", "batch": command["batch"], "rows": rows,
                   "seconds": time.monotonic() - started})
 

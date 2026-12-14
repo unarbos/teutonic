@@ -49,7 +49,7 @@ def _prefetch_candidates(dataset, documents, pool, workers):
 
 def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_documents=256,
                             candidate_batch_size=None, index_workers=64, measure_tokens=None,
-                            candidate_text_workers=0):
+                            candidate_text_workers=0, mini=False, targets=None):
     """Yield accepted documents in category/bucket/draw order, without a final shuffle."""
     if batch_documents < 1 or (candidate_batch_size is not None and candidate_batch_size < 1) or not 1 <= index_workers <= 64:
         raise ValueError("invalid sampling read bounds")
@@ -82,7 +82,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
     def sample_category(item):
         category, targets = item
         document_ids = set()
-        measured = category["dataset"] in ESTIMATED_DATASETS
+        measured = mini or category["dataset"] in ESTIMATED_DATASETS
         draw_limit = candidate_batch_size
         if draw_limit is None:
             draw_limit = max(64, candidate_text_workers) if measured else 64
@@ -95,14 +95,14 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
             for row in rows:
                 population += row["hi"] - row["lo"]
                 ends.append(population)
-            if "small_buckets" in category:
-                small = 0 < population < MIN_BUCKET_DOCUMENTS
-                if small != (name in category["small_buckets"]):
-                    raise ValueError("catalog population differs from pinned small buckets")
-                if small:
-                    summaries.append({**category, "bucket": name, "population": population, "target_tokens": 0,
-                                      "discarded_tokens": target, "sampled_tokens": 0, "documents": 0})
-                    continue
+            small = 0 < population < MIN_BUCKET_DOCUMENTS
+            pinned = "small_buckets" in category
+            if pinned and small != (name in category["small_buckets"]):
+                raise ValueError("catalog population differs from pinned small buckets")
+            if (small and (mini or pinned)) or (mini and not population and not pinned):
+                summaries.append({**category, "bucket": name, "population": population, "target_tokens": 0,
+                                  "discarded_tokens": target, "sampled_tokens": 0, "documents": 0})
+                continue
             if name in category.get("empty_buckets", []):
                 if population:
                     raise ValueError(f"reviewed empty bucket contains documents: {category}/{name}")
@@ -182,7 +182,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
         ThreadPoolExecutor(max_workers=index_workers) as reads,
         ThreadPoolExecutor(max_workers=max(1, candidate_text_workers), thread_name_prefix="candidate-text") as text_reads,
     ):
-        for item in category_targets(mix):
+        for item in (category_targets(mix) if targets is None else targets):
             for doc in sample_category(item):
                 if doc.doc_id in document_ids:
                     raise ValueError("duplicate document ID across categories")
@@ -197,7 +197,7 @@ def sample_document_batches(dataset, catalog, mix, seed, *, summaries, batch_doc
 
 def sampling_metadata(documents, summaries):
     budgets = {}
-    if summaries and "empty_buckets" in summaries[0]:
+    if any("empty_buckets" in row or "discarded_tokens" in row for row in summaries):
         effective = sum(row["target_tokens"] for row in summaries)
         discarded = sum(row.get("discarded_tokens", 0) for row in summaries)
         budgets = {"nominal_tokens": effective + discarded, "effective_tokens": effective,

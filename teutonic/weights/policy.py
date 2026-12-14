@@ -18,6 +18,8 @@ LATEST_KING_POLICY = "latest-king-bonus-v4"
 REFINECODE_POLICY = "refinecode-competitions-v5"
 REFINECODE_REPLACEMENT_POLICY = "refinecode-replacement-v6"
 MAIN4_POLICY = "main4-v8"
+CHANNEL_POLICY = "mini-channels-v9"
+CHANNEL_SLOTS = ("main4", "mini1", "mini2", "mini3", "mini4")
 STACK_EDU_POLICY = "stack-edu-main3-v7"
 REFINECODE_COMPETITIONS = ("main2", "mix07", "mix08", "mix09")
 
@@ -46,10 +48,15 @@ def begin_main4(state):
     return {"version": MAIN4_POLICY, "previous": deepcopy(state), "kings": {}}
 
 
-def main4_rewards(state):
+def begin_channel_rewards(state):
+    validate_transition(state)
+    if state["version"] != MAIN4_POLICY:
+        raise ValueError("channel cutover requires the MAIN4 reward policy")
+    return {"version": CHANNEL_POLICY, "previous": deepcopy(state), "kings": {}}
+
+
+def _main4_portions(state):
     previous, winners = state["previous"], state["kings"]
-    if not winners:
-        return replacement_rewards(previous)
 
     incumbent = dict(previous["kings"])
     legacy = iter(previous["legacy"])
@@ -63,11 +70,31 @@ def main4_rewards(state):
         ("mix10", "mix09", 20), ("mix10", "mix07", 10),
         ("mix08", "mix08", 20),
     )
-    percentages = {}
     for successor, prior, percent in portions:
-        hotkey = winners.get(successor, incumbent[prior])
+        yield successor, winners.get(successor, incumbent[prior]), percent
+
+
+def main4_rewards(state):
+    if not state["kings"]:
+        return replacement_rewards(state["previous"])
+    percentages = {}
+    for _, hotkey, percent in _main4_portions(state):
         percentages[hotkey] = percentages.get(hotkey, 0) + percent
     return tuple(percentages), tuple(percent / 100 for percent in percentages.values())
+
+
+def channel_rewards(state):
+    previous, winners = state["previous"], state["kings"]
+    if not winners:
+        return replacement_rewards(previous)
+    # Quarter-percent units preserve partially transferred and shared-hotkey positions exactly.
+    units = {}
+    for old_slot, incumbent, percent in _main4_portions(previous):
+        slots = ("main4",) if old_slot == "main4" else CHANNEL_SLOTS[1:]
+        for slot in slots:
+            hotkey = winners.get(slot, incumbent)
+            units[hotkey] = units.get(hotkey, 0) + 4 * percent // len(slots)
+    return tuple(units), tuple(n / 400 for n in units.values())
 
 
 def competition_rewards(main_history: Sequence[str], split_kings: Mapping[str, str]):
@@ -90,6 +117,14 @@ def competition_rewards(main_history: Sequence[str], split_kings: Mapping[str, s
 
 def validate_transition(state):
     MIX_COMPETITIONS = tuple(f"mix{i:02d}" for i in range(1, 8))  # Historical policies.
+    if isinstance(state, dict) and state.get("version") == CHANNEL_POLICY:
+        previous, kings = state.get("previous"), state.get("kings")
+        if (not isinstance(previous, dict) or previous.get("version") != MAIN4_POLICY
+                or not isinstance(kings, dict) or set(kings) - set(CHANNEL_SLOTS)
+                or any(not isinstance(h, str) or not h for h in kings.values())):
+            raise ValueError("invalid channel reward transition")
+        validate_transition(previous)
+        return
     if isinstance(state, dict) and state.get("version") == MAIN4_POLICY:
         old, kings = state.get("previous"), state.get("kings")
         if (not isinstance(old, dict) or old.get("version") != STACK_EDU_POLICY
@@ -166,6 +201,8 @@ def validate_transition(state):
 def replacement_rewards(state):
     """Calculate the versioned allocation, retaining historical policy semantics."""
     validate_transition(state)
+    if state["version"] == CHANNEL_POLICY:
+        return channel_rewards(state)
     if state["version"] == MAIN4_POLICY:
         return main4_rewards(state)
     if state["version"] in {REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY}:
@@ -213,8 +250,9 @@ def replacement_after_win(state, competition, hotkey):
     MIX_COMPETITIONS = tuple(f"mix{i:02d}" for i in range(1, 8))  # Historical policies.
     validate_transition(state)
     result = deepcopy(state)
-    if result["version"] == MAIN4_POLICY:
-        if competition not in {"main4", "mix08", "mix10"} or not isinstance(hotkey, str) or not hotkey:
+    if result["version"] in {CHANNEL_POLICY, MAIN4_POLICY}:
+        slots = CHANNEL_SLOTS if result["version"] == CHANNEL_POLICY else ("main4", "mix08", "mix10")
+        if competition not in slots or not isinstance(hotkey, str) or not hotkey:
             raise ValueError("retired competition or empty winner cannot receive rewards")
         result["kings"][competition] = hotkey
         return result
@@ -271,7 +309,7 @@ def replacement_after_win(state, competition, hotkey):
 def begin_mix07_replacement(state):
     """Retain MIX04's full reward slot until MIX07 is actually crowned."""
     validate_transition(state)
-    if state["version"] in {FOUR_COMPETITION_POLICY, LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY, MAIN4_POLICY}:
+    if state["version"] in {FOUR_COMPETITION_POLICY, LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY, MAIN4_POLICY, CHANNEL_POLICY}:
         raise ValueError("MIX07 replacement is already complete; four-competition policy is active")
     result = deepcopy(state)
     if result["version"] == "mix-successor-v2":
@@ -286,7 +324,7 @@ def begin_mix07_replacement(state):
 def begin_four_competition_policy(state):
     """Retire three reward slots without inventing kings or changing old state."""
     validate_transition(state)
-    if state["version"] in {LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY, MAIN4_POLICY}:
+    if state["version"] in {LATEST_KING_POLICY, REFINECODE_POLICY, REFINECODE_REPLACEMENT_POLICY, STACK_EDU_POLICY, MAIN4_POLICY, CHANNEL_POLICY}:
         raise ValueError("cannot downgrade the latest king policy through the old cutover")
     if state["version"] == FOUR_COMPETITION_POLICY:
         return deepcopy(state)

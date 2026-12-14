@@ -23,3 +23,11 @@ cutover.kings.mix10 = "ten";
 assert.deepEqual(ui.competitionRewardShares(cutover), {main4: .5, mix08: .2, mix10: .3});
 delete cutover.kings.main4;
 assert.deepEqual(ui.competitionRewardShares(cutover), {main3: .4, mix07: .1, mix08: .2, mix10: .3});
+
+cutover.kings.main4 = "winner";
+const channels = {version: "mini-channels-v9", previous: cutover, kings: {}};
+assert.deepEqual(ui.competitionRewardShares(channels), {main4: .5, mix08: .2, mix10: .3});
+channels.kings.mini3 = "challenger";
+assert.deepEqual(ui.competitionRewardShares(channels), {main4: .5, mix08: .15, mix10: .225, mini3: .125});
+for (const key of ["mini1", "mini2", "mini4"]) channels.kings[key] = "shared";
+assert.deepEqual(ui.competitionRewardShares(channels), {main4: .5, mini1: .125, mini2: .125, mini3: .125, mini4: .125});

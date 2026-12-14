@@ -238,7 +238,8 @@ class ValidatorScheduler:
         request = EvaluationRequestV3.from_mapping(claim.request)
         validate_result_v3(result, request)
         persisted = dict(result)
-        persisted.setdefault("delta", persisted["delta_threshold"])
+        if "delta_threshold" in persisted:
+            persisted.setdefault("delta", persisted["delta_threshold"])
         disposition = self.repository.complete_verdict(
             claim.evaluation_id,
             result=persisted,

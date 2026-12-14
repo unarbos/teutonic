@@ -4,11 +4,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from teutonic.competitions import ACTIVATION_CHANNEL
 from teutonic.credentials import ActivationSignal
 
+from .channel_ready import channel_writes, paid_ready_signals
 from .contracts import MetagraphSnapshot, ReadySignal, UidAssignment
 from .repository import AccessControllerRepository, ControllerInvariantError
-
 
 log = logging.getLogger("teutonic.access.chain")
 
@@ -74,6 +75,8 @@ def _commitments_from_block(
         value = getattr(event, "value", event)
         if not isinstance(value, Mapping):
             continue
+        record = value
+        value = record.get("event", record)
         attributes = value.get("attributes")
         try:
             observed_netuid = (
@@ -81,7 +84,7 @@ def _commitments_from_block(
                 if isinstance(attributes, Mapping)
                 else -1
             )
-            extrinsic_index = int(value["extrinsic_idx"])
+            extrinsic_index = int(record["extrinsic_idx"])
         except (KeyError, TypeError, ValueError):
             continue
         if (
@@ -89,7 +92,7 @@ def _commitments_from_block(
             or value.get("event_id") != "Commitment"
             or not isinstance(attributes, Mapping)
             or observed_netuid != netuid
-            or value.get("extrinsic_idx") is None
+            or record.get("extrinsic_idx") is None
         ):
             continue
         commitment_events[extrinsic_index] = (
@@ -128,9 +131,14 @@ def activation_signals_from_block(
     block_number: int,
 ) -> tuple[ActivationSignal, ...]:
     signals: list[ActivationSignal] = []
-    for payload, hotkey, extrinsic_index, event_index in _commitments_from_block(
-        block, events, netuid=netuid, block_number=block_number
-    ):
+    events = tuple(events)
+    legacy = _commitments_from_block(block, events, netuid=netuid, block_number=block_number)
+    channel_activations = (
+        (payload, hotkey, idx, position)
+        for channel, payload, hotkey, idx, position in channel_writes(block, events, netuid=netuid)
+        if channel == ACTIVATION_CHANNEL
+    )
+    for payload, hotkey, extrinsic_index, event_index in (*legacy, *channel_activations):
         if not payload.startswith("r2activate:v1"):
             continue
         try:
@@ -163,30 +171,7 @@ def ready_signals_from_block(
     block_number: int,
 ) -> tuple[ReadySignal, ...]:
     """Extract authenticated ready signals using finalized event positions."""
-    signals: list[ReadySignal] = []
-    for payload, hotkey, extrinsic_index, event_index in _commitments_from_block(
-        block, events, netuid=netuid, block_number=block_number
-    ):
-        if not payload.startswith("r2ready:v1"):
-            continue
-        try:
-            signals.append(
-                ReadySignal.parse(
-                    payload,
-                    signalling_hotkey=hotkey,
-                    block_number=block_number,
-                    extrinsic_index=extrinsic_index,
-                    event_index=event_index,
-                )
-            )
-        except ValueError as exc:
-            log.warning(
-                "ignoring malformed ready signal block=%d extrinsic=%d: %s",
-                block_number,
-                extrinsic_index,
-                exc,
-            )
-    return tuple(signals)
+    return tuple(paid_ready_signals(block, events, netuid=netuid, block_number=block_number))
 
 
 class FinalizedChainScanner:

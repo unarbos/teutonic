@@ -26,6 +26,10 @@
       <div class="hero-links" aria-label="Teutonic model and project links">
         <span><i id="king-health" class="status-dot" aria-hidden="true"></i> <span id="primary-king-label">MAIN KING:</span> <a id="king-link" href="#">--</a> <span class="model-revision">@ <a id="king-revision" href="#">--</a></span></span>
         <span>GENESIS: <a id="genesis-link" href="#">--</a> <span class="model-revision">@ <a id="genesis-revision" href="#">--</a></span></span>
+        <span>MINI1 GENESIS <a href="https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-K2-Horizon-375B-A23B/tree/7d97e3437184f6e71c9f55524c87340bea469e3b">teutonic-II-5B-genesis-tok-K2-Horizon-375B-A23B</a> <span class="model-revision">@ 7d97e343</span></span>
+        <span>MINI2 GENESIS <a href="https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-gemma-4-31B-it/tree/78f105effbf3e23f52ac75e64210d98221800c9f">teutonic-II-5B-genesis-tok-gemma-4-31B-it</a> <span class="model-revision">@ 78f105ef</span></span>
+        <span>MINI3 GENESIS <a href="https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-Kimi-K3.1-Pro/tree/46ec1f0f33df83e025be9278404ef6c63058d856">teutonic-II-5B-genesis-tok-Kimi-K3.1-Pro</a> <span class="model-revision">@ 46ec1f0f</span></span>
+        <span>MINI4 GENESIS <a href="https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis/tree/f1d407fe9c2685b53253cd89936135e5705e3679">teutonic-II-5B-genesis</a> <span class="model-revision">@ f1d407fe</span></span>
         <span>VALIDATOR: <a href="https://github.com/unarbos/teutonic">GitHub</a></span>
         <span>PAPER: <a href="https://teutonic.ai/paper.html">Teutonic-I 10B Technical Report</a></span>
         <span id="king-reign">REIGN --</span>
@@ -49,7 +53,7 @@
             <h2 id="competition-dataset-heading">COMPETITION DATASET MIX</h2>
             <span class="dataset-help" id="competition-dataset-help">
               <button type="button" aria-label="About the competition dataset mix" aria-describedby="competition-dataset-tooltip">(?)</button>
-              <span id="competition-dataset-tooltip" class="dataset-help-tooltip" role="tooltip" hidden>Each competition uses an explicit category list. Weights are sampling targets for whole documents. The rollout budget is 60M original MiMo tokens. Reward is the byte-weighted reduction in max(model loss − Horizon loss, 0); losses and thresholds are in bits/byte. Acceptance requires the bootstrap LCB to exceed the threshold. A kingless MIX challenges its pinned starting king; MIX07 starts from the MIX05 king pinned at activation.</span>
+              <span id="competition-dataset-tooltip" class="dataset-help-tooltip" role="tooltip" hidden>Category weights set token budgets for whole documents. MAIN4 compares the king and challenger on raw bits per UTF-8 byte across all sampled documents. The challenger wins when the bootstrap lower bound on improvement exceeds the threshold.</span>
             </span>
           </div>
           <p class="dataset-overview">Sampling weights and acceptance thresholds</p>
@@ -88,7 +92,7 @@
       </div>
       <div id="horizon-history-panel" role="tabpanel" aria-labelledby="horizon-history-tab" hidden>
         <div class="trend-toolbar">
-          <p id="horizon-guidance">A smaller gap above Horizon is better.</p>
+          <p id="horizon-guidance">Historical duels with Horizon scores only. A smaller gap above Horizon is better.</p>
           <div class="trend-legend">
             <span><i class="trend-key king" aria-hidden="true"></i>CROWNED KING</span>
             <span><i class="trend-key horizon" aria-hidden="true"></i>HORIZON · <a href="https://huggingface.co/IFM/K2-Horizon-375B-A23B/tree/mid_4_6000" target="_blank" rel="noopener">K2-Horizon-375B-A23B</a></span>
@@ -219,9 +223,9 @@
 
     <footer><span>TEUTONIC / DASHBOARD V1</span><span id="last-refresh">LAST REFRESH --</span></footer>
   </main>
-  <script src="dashboard-v1.js?v=main4-v1"></script>
+  <script src="dashboard-v1.js?v=main4-bpb-v1"></script>
   <script src="horizon-history-data.js?v=main4-v1"></script>
   <script src="horizon-history.js?v=main-cutovers-v2"></script>
-  <script src="app.js?v=receipt-progress-v1"></script>
+  <script src="app.js?v=main4-bpb-v1"></script>
 </body>
 </html>

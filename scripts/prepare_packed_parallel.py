@@ -14,7 +14,7 @@ if __package__ in (None, ''):
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 from scripts.prepare_packed_evaluation import prepare
-from teutonic.competitions import ACTIVE_COMPETITIONS
+from teutonic.competitions import ACTIVE_PACKED_COMPETITIONS
 from teutonic.evaluation.packed_catalog import build_resumable_catalog, merge_catalogs
 from teutonic.evaluation.packed_text import DatasetReader, PackedDataset, canonical, read_client
 
@@ -54,7 +54,7 @@ def main():
             return json.loads(raw)
     dataset=PackedDataset(LocalReader(),pin)
     config=tomllib.loads(args.definitions.read_text())
-    definitions={key:config['competitions'][key] for key in ACTIVE_COMPETITIONS}
+    definitions={key:config['competitions'][key] for key in ACTIVE_PACKED_COMPETITIONS}
     if any(d['long_document_tokens']!=60000000 for d in definitions.values()):
         raise ValueError('expected the approved 60M rollout definitions')
     context=multiprocessing.get_context('fork')

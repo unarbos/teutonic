@@ -30,6 +30,15 @@ def test_actual_target_logprobs_exclude_first_and_include_embedded_and_final_eos
         scorer.score_batch(llm, None, [{"id": "doc", "tokens": [9, 8]}], "king")
 
 
+@pytest.mark.parametrize("eos", [1, 163585, 151645])
+def test_mini_scores_the_target_tokenizers_eos(eos):
+    tokens = [9, eos]
+    output = SimpleNamespace(prompt_token_ids=tokens, prompt_logprobs=[None, {eos: SimpleNamespace(logprob=-0.2)}])
+    llm = SimpleNamespace(generate=lambda *args, **kwargs: [output])
+    row = scorer.score_batch(llm, None, [{"id": "test", "tokens": tokens}], "king", eos=eos)[0]
+    assert row["scored_tokens"] == 1 and row["nll"] == 0.2
+
+
 def test_worker_environment_pins_determinism_and_excludes_credentials(monkeypatch):
     for key in ("TEUTONIC_EVALUATOR_R2_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HF_TOKEN"):
         monkeypatch.setenv(key, "do-not-forward")

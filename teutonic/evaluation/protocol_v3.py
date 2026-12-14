@@ -12,7 +12,7 @@ from queue import Queue
 from typing import Any
 
 from .early_stopping import EarlyStoppingPolicy
-from .packed_text import validate_mix
+from .mini_channels import MINI_BPB_THRESHOLD, POLICIES, SHARED_FORMAT, validate_document_mix
 
 PROTOCOL_VERSION = "teutonic-evaluator-v3"
 # Validated for single-GPU BF16 MiMo replicas on B300 with 2048 tokens and FA4.
@@ -150,6 +150,7 @@ class EvaluationRequestV3:
             data,
             {
                 "protocol_version",
+                "channel_id",
                 "evaluation_id",
                 "attempt_number",
                 "king",
@@ -260,15 +261,21 @@ class EvaluationRequestV3:
             normalized_early_stopping = early_stopping.request_dict()
 
         if early_stopping.enabled:
-            raise ProtocolValidationError("early stopping is disabled for reference-deficit evaluation")
+            raise ProtocolValidationError("early stopping is disabled for whole-document evaluation")
         if not math.isfinite(normalized_limits["delta_threshold"]) or normalized_limits["delta_threshold"] < 0:
             raise ProtocolValidationError("delta_threshold must be finite and non-negative bits/byte")
         if normalized_limits["batch_token_budget"] > 1_000_000:
             raise ProtocolValidationError("batch_token_budget exceeds bound")
         try:
-            normalized_dataset = deepcopy(validate_mix(dict(_required_mapping(data.get("dataset"), "dataset"))))
+            normalized_dataset = deepcopy(validate_document_mix(dict(_required_mapping(data.get("dataset"), "dataset"))))
         except (ValueError, TypeError, KeyError) as exc:
             raise ProtocolValidationError(str(exc)) from exc
+
+        if normalized_dataset.get("format") == SHARED_FORMAT and (
+            normalized_versions["evaluation_policy"] not in POLICIES.values()
+            or normalized_limits["delta_threshold"] != MINI_BPB_THRESHOLD
+        ):
+            raise ProtocolValidationError("shared MINI dataset requires a MINI policy and its released threshold")
 
         normalized_payload = {
             "protocol_version": PROTOCOL_VERSION,
@@ -284,6 +291,12 @@ class EvaluationRequestV3:
             "limits": normalized_limits,
             "dataset": normalized_dataset,
         }
+        if "channel_id" in data:
+            channel_id = data["channel_id"]
+            if (type(channel_id) is not int or channel_id not in POLICIES
+                    or POLICIES[channel_id] != normalized_versions["evaluation_policy"]):
+                raise ProtocolValidationError("MINI channel_id and evaluation policy differ")
+            normalized_payload["channel_id"] = channel_id
         if raw_early_stopping is not None:
             normalized_payload["early_stopping"] = normalized_early_stopping
         return cls(
@@ -423,7 +436,7 @@ def result_provenance(
 
 def validate_result_v3(result: Mapping[str, Any], request: EvaluationRequestV3) -> None:
     """Fail closed when a terminal evaluator result lacks required audit provenance."""
-    from .reference_policy import POLICY_VERSION
+    channel_id = next((i for i, policy in POLICIES.items() if policy == request.versions["evaluation_policy"]), None)
     required = {
         "protocol_version",
         "evaluation_id",
@@ -441,42 +454,22 @@ def validate_result_v3(result: Mapping[str, Any], request: EvaluationRequestV3) 
         "hardware",
         "accepted",
         "verdict",
-        "mu_hat",
-        "lcb",
-        "delta_threshold",
         "avg_king_loss",
         "avg_challenger_loss",
         "wall_time_s",
         "result_artifact_sha256",
     }
+    if channel_id is None:
+        required.update(("mu_hat", "lcb", "delta_threshold"))
     if "early_stopping" in request.request_payload:
         required.add("configured_early_stopping")
     missing = sorted(required - set(result))
     if missing:
         raise ProtocolValidationError(f"protocol v3 result is missing fields: {missing}")
-    for name in ("mu_hat", "lcb", "delta_threshold", "avg_king_loss", "avg_challenger_loss", "avg_reference_loss"):
-        value = result.get(name)
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ProtocolValidationError(f"result {name} must be finite")
-    if (result.get("scoring_policy") != POLICY_VERSION or result.get("loss_unit") != "bits/byte"
-            or result.get("aggregation") != "byte-weighted" or result.get("retention_gates") is not False):
-        raise ProtocolValidationError("result does not use the reference-deficit objective")
-    if result.get("sample_filter") != "exclude-both-zero-deficits":
-        raise ProtocolValidationError("result must exclude both-zero deficits")
-    for key in ("n_sequences", "n_scoring_sequences", "n_skipped_sequences", "scoring_bytes", "skipped_bytes"):
-        if type(result.get(key)) is not int or result[key] < 0:
-            raise ProtocolValidationError(f"result {key} must be a non-negative integer")
-    if (result["n_scoring_sequences"] + result["n_skipped_sequences"] != result["n_sequences"]
-            or (result["n_scoring_sequences"] == 0) != (result["scoring_bytes"] == 0)
-            or (result["n_skipped_sequences"] == 0) != (result["skipped_bytes"] == 0)):
-        raise ProtocolValidationError("result scoring population counts are inconsistent")
-    if result["n_scoring_sequences"] == 0 and (result["mu_hat"] != 0 or result["lcb"] != 0):
-        raise ProtocolValidationError("empty scoring population must have zero reward and LCB")
-    if result["delta_threshold"] != request.limits["delta_threshold"]:
-        raise ProtocolValidationError("result threshold differs from request")
-    accepted = result["lcb"] > result["delta_threshold"]
-    if result["accepted"] is not accepted or result["verdict"] != ("challenger" if accepted else "king"):
-        raise ProtocolValidationError("result decision differs from its confidence bound")
+    if channel_id is None:
+        _validate_main4_outcome(result, request)
+    else:
+        _validate_mini_outcome(result, request, channel_id)
     if result["dataset_identity"] != dict(request.dataset) or result["configured_limits"] != dict(request.limits):
         raise ProtocolValidationError("result dataset or limits differ from request")
     sampling = result["sampling"]
@@ -520,3 +513,109 @@ def validate_result_v3(result: Mapping[str, Any], request: EvaluationRequestV3) 
     artifact_digest = result.get("result_artifact_sha256")
     if not isinstance(artifact_digest, str) or not _DIGEST_RE.fullmatch(artifact_digest):
         raise ProtocolValidationError("result_artifact_sha256 must be a lowercase SHA-256 digest")
+
+
+# Float reductions may differ slightly between evaluator and validator CPUs.
+def _matches_score(actual, value):
+    if isinstance(value, dict):
+        return isinstance(actual, Mapping) and actual.keys() == value.keys() and all(
+            _matches_score(actual[k], v) for k, v in value.items()
+        )
+    if type(value) is float:
+        return type(actual) in (float, int) and math.isclose(actual, value, rel_tol=1e-12, abs_tol=1e-14)
+    return type(actual) is type(value) and actual == value
+
+
+def _validate_main4_outcome(result, request):
+    from .reference_policy import ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION, raw_bpb_verdict
+
+    policy = request.versions["evaluation_policy"]
+    if policy == ACTIVE_POLICY_VERSION:
+        return _validate_historical_reference_outcome(result, request)
+    if policy != RAW_BPB_POLICY_VERSION:
+        raise ProtocolValidationError("unknown MAIN4 policy")
+    try:
+        samples = _required_mapping(result["sample_results"], "sample_results")
+        documents = samples["documents"]
+        n = len(documents)
+        if (result["miner"] != request.miner or result["dataset"]["n_documents"] != n
+                or result["sample_receipt"]["metadata"]["documents"] != n):
+            raise ValueError("MAIN4 sample identity or document counts differ")
+        if (samples["format"] != "packed-document-losses" or samples["scoring_policy"] != policy
+                or samples["sample_filter"] != "none" or len(samples["scoring_included"]) != n
+                or any(flag is not True for flag in samples["scoring_included"])
+                or "avg_reference_loss" in result or any(key.startswith("reference_") for key in samples)):
+            raise ValueError("MAIN4 requires unfiltered raw BPB scores")
+        if len(samples["scored_tokens"]) != n or any(
+            type(count) is not int or count < 1 for count in samples["scored_tokens"]
+        ):
+            raise ValueError("invalid MAIN4 scored-token counts")
+        expected = raw_bpb_verdict(
+            samples["king_nll"], samples["challenger_nll"], [d["byte_length"] for d in documents],
+            bootstrap_seed=request.sampling["bootstrap_seed"], n_bootstrap=request.limits["n_bootstrap"],
+            alpha=request.limits["alpha"], delta_threshold=request.limits["delta_threshold"],
+        )
+        expected.pop("timestamp")
+        if any(not _matches_score(result.get(key), value) for key, value in expected.items()):
+            raise ValueError("MAIN4 verdict differs from its document scores")
+    except (TypeError, KeyError, ValueError, IndexError) as exc:
+        raise ProtocolValidationError(str(exc)) from exc
+
+
+def _validate_historical_reference_outcome(result, request):
+    from .reference_policy import ACTIVE_POLICY_VERSION
+    for name in ("mu_hat", "lcb", "delta_threshold", "avg_king_loss", "avg_challenger_loss", "avg_reference_loss"):
+        value = result.get(name)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ProtocolValidationError(f"result {name} must be finite")
+    if (result.get("scoring_policy") != ACTIVE_POLICY_VERSION or result.get("loss_unit") != "bits/byte"
+            or result.get("aggregation") != "byte-weighted" or result.get("retention_gates") is not False):
+        raise ProtocolValidationError("result does not use the reference-deficit objective")
+    if result.get("sample_filter") != "exclude-both-zero-deficits":
+        raise ProtocolValidationError("result must exclude both-zero deficits")
+    for key in ("n_sequences", "n_scoring_sequences", "n_skipped_sequences", "scoring_bytes", "skipped_bytes"):
+        if type(result.get(key)) is not int or result[key] < 0:
+            raise ProtocolValidationError(f"result {key} must be a non-negative integer")
+    if (result["n_scoring_sequences"] + result["n_skipped_sequences"] != result["n_sequences"]
+            or (result["n_scoring_sequences"] == 0) != (result["scoring_bytes"] == 0)
+            or (result["n_skipped_sequences"] == 0) != (result["skipped_bytes"] == 0)):
+        raise ProtocolValidationError("result scoring population counts are inconsistent")
+    if result["n_scoring_sequences"] == 0 and (result["mu_hat"] != 0 or result["lcb"] != 0):
+        raise ProtocolValidationError("empty scoring population must have zero reward and LCB")
+    if result["delta_threshold"] != request.limits["delta_threshold"]:
+        raise ProtocolValidationError("result threshold differs from request")
+    accepted = result["lcb"] > result["delta_threshold"]
+    if result["accepted"] is not accepted or result["verdict"] != ("challenger" if accepted else "king"):
+        raise ProtocolValidationError("result decision differs from its confidence bound")
+
+
+def _validate_mini_outcome(result, request, channel_id):
+    from teutonic.evaluator.mini_policy import HORIZON_REPO, HORIZON_REVISION, mini_verdict
+
+    try:
+        samples = result["sample_results"]
+        meta = result["dataset"]
+        documents = samples["documents"]
+        n = len(documents)
+        if (result["miner"] != request.miner or meta["n_documents"] != n
+                or result["sample_receipt"]["metadata"]["documents"] != n):
+            raise ValueError("MINI sample identity or document counts differ")
+        counts = {"king": samples["scored_tokens"], "challenger": samples["scored_tokens"]}
+        if channel_id in (1, 4):
+            counts["horizon"] = samples["reference_scored_tokens"]
+            if samples["reference_model"] != {"repository": HORIZON_REPO, "revision": HORIZON_REVISION}:
+                raise ValueError("incorrect MINI reference model")
+        for role, values in counts.items():
+            if (len(values) != n or any(type(v) is not int or v < 1 for v in values)
+                    or sum(values) != meta["scored_targets"][role]):
+                raise ValueError("MINI scored-token counts differ")
+        expected = mini_verdict(
+            channel_id, samples["king_nll"], samples["challenger_nll"],
+            [d["byte_length"] for d in documents], reference_nll=samples.get("reference_nll"),
+            bootstrap_seed=request.sampling["bootstrap_seed"],
+            n_bootstrap=request.limits["n_bootstrap"], alpha=request.limits["alpha"],
+        )
+        if any(not _matches_score(result.get(key), value) for key, value in expected.items()):
+            raise ValueError("MINI verdict differs from its document scores")
+    except (TypeError, KeyError, ValueError, IndexError) as exc:
+        raise ProtocolValidationError(str(exc)) from exc

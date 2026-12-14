@@ -1886,6 +1886,97 @@ class ValidatorSchedulerIntegrationTests(unittest.TestCase):
             "SELECT policy_weights FROM control_plane.weight_publications WHERE source_reign_id=%s", (reign,),
         ).fetchone()[0], list(weights))
 
+    def test_mini_cutover_routes_all_channels_and_waits_for_public_crowns(self):
+        import json
+        from psycopg.rows import dict_row
+        from psycopg.types.json import Jsonb
+        from scripts.activate_channel_rewards import cutover
+        from scripts.prepare_mini_shared import BUNDLE, stage_db
+        from teutonic.bootstrap import GenesisIdentity, SeedArtifact
+        from teutonic.evaluation.mini_channels import CHANNELS, POLICIES, SEEDS
+        from teutonic.evaluation.protocol_v3 import ProtocolValidationError, validate_result_v3
+        from teutonic.evaluator.mini_policy import HORIZON_REPO, HORIZON_REVISION, mini_verdict
+
+        mix = json.loads((BUNDLE / "manifest.json").read_bytes())
+        pin = json.loads((BUNDLE / "pin.json").read_bytes())
+        previous = {"version": "main4-v8", "kings": {"main4": "main-earner", "mix08": "eight", "mix10": "ten"},
+                    "previous": {"version": "stack-edu-main3-v7", "kings": {"main3": "old", "mix07": "seven"},
+                                 "legacy": [{"id": k, "hotkey": k, "reign_id": k, "crowned_block": i}
+                                            for i, k in enumerate(("mix01", "mix06"), 1)], "evictions": []}}
+        self.repository.release_lock()
+        self.connection.execute("UPDATE control_plane.uploads SET state='rejected'")
+        self.connection.execute("UPDATE control_plane.competitions SET active=false,reward_transition=%s",
+                                (Jsonb(previous),))
+        with psycopg.connect(DATABASE_URL, row_factory=dict_row) as db:
+            scope = (306, "test")
+            for key in ("main4", "mix08", "mix10"):
+                db.execute("""INSERT INTO control_plane.competitions
+                    (name,competition_key,netuid,chain_generation,main_competition_id)
+                    VALUES (%s,%s,306,'test',%s)""", (key, key, self.competition_id))
+            cfg = db.execute("""INSERT INTO control_plane.evaluation_configs
+                (competition_id,config_version,dataset_label,eval_n,delta_threshold,shards_per_dataset,active)
+                SELECT competition_id,%s,'main4',1,.0005,1,true FROM control_plane.competitions
+                WHERE competition_key='main4' RETURNING evaluation_config_id""", ("c"*64,)).fetchone()
+            parent = mix["parent_mix"]
+            db.execute("""INSERT INTO control_plane.dataset_manifests
+                (evaluation_config_id,position,name,manifest_url,manifest_sha256,manifest_json,sample_proportion)
+                VALUES (%s,0,'main4',%s,%s,%s,1)""", (cfg["evaluation_config_id"],
+                "s3://dataset/" + parent["key"], parent["sha256"],
+                Jsonb({k: mix[k] for k in ("dataset", "sampling")})))
+            stage_db(db, mix, pin, *scope)
+            artifacts = {k: SeedArtifact(s["repo"], s["revision"], str(i)*64, (), b"{}")
+                         for i, (k, s) in enumerate(SEEDS.items(), 1)}
+            seeds = ("public-models", GenesisIdentity("genesis-hotkey", 0, 100), artifacts)
+            preview = cutover(db, scope)
+            self.assertEqual(preview["cutover_rewards"], {"main-earner": .5, "eight": .2, "ten": .3})
+            self.assertEqual(preview, cutover(db, scope, seeds=seeds))
+            self.assertTrue(cutover(db, scope, seeds=seeds)["already_active"])
+        self.repository.acquire_lock()
+        self.uploads.append(self._seed_upload(uid=4, block=103, extrinsic=1, event=1))
+        for upload, key in zip(self.uploads, SEEDS, strict=True):
+            self.connection.execute("UPDATE control_plane.uploads SET competition_key=%s,state='ready_for_evaluation' WHERE upload_id=%s",
+                                    (key, upload))
+        winners = set()
+        for _ in SEEDS:
+            claim = self.repository.claim_next(now=NOW, policy=policy())
+            request = EvaluationRequestV3.from_mapping(claim.request)
+            channel_id = next(i for i, version in POLICIES.items() if version == request.versions["evaluation_policy"])
+            self.assertEqual(request.request_payload["channel_id"], channel_id)
+            self.assertEqual(request.king.expected_digest, str(channel_id)*64)
+            self.assertEqual(request.dataset, mix)
+            self.assertEqual(request.limits["delta_threshold"], .01)
+            result = result_provenance(request, started_at=NOW.isoformat(), completed_at=NOW.isoformat(),
+                                       requested_sequences=2, completed_sequences=2, early_stopped=False, hardware={})
+            samples = {"documents": [{"byte_length": 100}, {"byte_length": 100}], "king_nll": [20, 20],
+                       "challenger_nll": [10, 10], "scored_tokens": [10, 10]}
+            totals = {"king": 20, "challenger": 20}
+            if channel_id in (1, 4):
+                samples.update(reference_nll=[1, 1], reference_scored_tokens=[10, 10],
+                               reference_model={"repository": HORIZON_REPO, "revision": HORIZON_REVISION})
+                totals["horizon"] = 20
+            result.update(mini_verdict(channel_id, samples["king_nll"], samples["challenger_nll"], [100, 100],
+                          reference_nll=samples.get("reference_nll"), bootstrap_seed=request.sampling["bootstrap_seed"],
+                          n_bootstrap=request.limits["n_bootstrap"], alpha=request.limits["alpha"]))
+            result.update(dataset={"n_documents": 2, "scored_targets": totals}, sample_results=samples,
+                          sample_receipt={"metadata": {"documents": 2}}, wall_time_s=1, result_artifact_sha256="f"*64)
+            with self.assertRaises(ProtocolValidationError):
+                validate_result_v3({**result, "accepted": False}, request)
+            validate_result_v3(result, request)
+            self.repository.complete_verdict(claim.evaluation_id, result=result, now=NOW, publish_non_winning=False)
+            self.assertIsNone(self.repository.claim_next(now=NOW, policy=policy()))
+            promotion = self.connection.execute("""UPDATE control_plane.model_promotions SET state='promoted',
+                public_verified_at=%s, private_deleted_at=%s, promoted_at=%s WHERE evaluation_id=%s
+                RETURNING promotion_id""", (NOW, NOW, NOW, claim.evaluation_id)).fetchone()[0]
+            hotkeys, shares = self.repository.promotion_weight_policy(str(promotion))
+            self.assertAlmostEqual(dict(zip(hotkeys, shares))[request.miner["hotkey"]], .125)
+            crown = self.repository.crown_promoted_winner(
+                str(promotion), now=NOW, crowned_finalized_block=111, policy_hotkeys=hotkeys,
+                policy_weights=shares, target_hotkeys=hotkeys, target_uids=list(range(len(hotkeys))),
+                normalized_weights=shares)
+            self.assertIsNotNone(crown)
+            winners.add(channel_id)
+        self.assertEqual(winners, set(CHANNELS.values()))
+
     def test_refinecode_competitions_claim_and_crown_with_retired_main_parent(self):
         from psycopg.types.json import Jsonb
         from teutonic.weights.policy import REFINECODE_POLICY

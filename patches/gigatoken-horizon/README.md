@@ -44,7 +44,10 @@ Verify both **local, pinned** tokenizers before GPU testing:
 Comparisons happen in this verification command and the tests. Production encodes
 each document once. `TEUTONIC_TOKENIZER_BACKEND=reference` and
 `TEUTONIC_REFERENCE_TOKENIZER_BACKEND=reference` are explicit diagnostic alternatives;
-there is no automatic per-document fallback or every-batch correctness comparison.
+MiMo and Horizon have no automatic per-document fallback. MINI3 uses the
+Kimi pretokenizer and sends documents with known Unicode classification
+differences to the pinned Kimi encoder using `tiktoken==0.14.0`. See the
+[MINI3 deployment check](../../deployment/mini-shared/README.md#mini3-tokenizer-check).
 
 Local verification matched every token ID on 2,047 MiMo stress documents and
 2,647 Horizon stress documents, plus the 25 recovered source documents.

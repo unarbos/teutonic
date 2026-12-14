@@ -9,7 +9,7 @@ from typing import Any
 from teutonic.evaluation.configuration import EvaluationSettings
 from teutonic.evaluation.early_stopping import EarlyStoppingPolicy
 from teutonic.evaluation.protocol_v2 import DEFAULT_EVAL_BATCH_SIZE
-from teutonic.evaluation.reference_policy import POLICY_VERSION as MASKED_POLICY_VERSION
+from teutonic.evaluation.reference_policy import RAW_BPB_POLICY_VERSION
 from teutonic.weights.policy import mapped_weight_plan
 
 from .contracts import EvaluationPolicyConfig
@@ -48,8 +48,8 @@ def evaluation_policy_from_env(
     if len(settings.manifests) != 1 or settings.manifests[0].manifest.get("format") != MIX_FORMAT:
         raise RuntimeError("activate migrated packed-text configuration before starting this validator")
     policy_version = _required(env, "TEUTONIC_EVALUATION_POLICY_VERSION")
-    if policy_version != MASKED_POLICY_VERSION:
-        raise RuntimeError(f"this validator requires evaluation policy {MASKED_POLICY_VERSION!r}")
+    if policy_version != RAW_BPB_POLICY_VERSION:
+        raise RuntimeError(f"this validator requires evaluation policy {RAW_BPB_POLICY_VERSION!r}")
     return EvaluationPolicyConfig(
         policy_version=policy_version,
         code_version=_required(env, "TEUTONIC_EVALUATOR_CODE_VERSION"),

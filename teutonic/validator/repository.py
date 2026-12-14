@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from teutonic.evaluation.mini_channels import CHANNELS, POLICIES
+
 import hashlib
 import json
 import math
@@ -177,7 +179,7 @@ class ValidatorRepository:
                 SELECT c.competition_id, c.name AS competition_name, c.competition_key,
                        (SELECT ec.config_version FROM control_plane.evaluation_configs ec
                          WHERE ec.competition_id=c.competition_id AND ec.active) AS config_version,
-                       COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END) AS current_reign_id,
+                       COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mini[1-4]|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END) AS current_reign_id,
                        k.model_digest AS king_digest, k.public_bucket AS king_bucket,
                        k.public_prefix AS king_prefix,
                        u.upload_id, u.registration_id, u.model_digest, u.model_name,
@@ -200,7 +202,7 @@ class ValidatorRepository:
                   JOIN control_plane.competitions main
                     ON main.competition_id = COALESCE(c.main_competition_id, c.competition_id)
                   JOIN control_plane.king_reigns k
-                    ON k.reign_id = COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END)
+                    ON k.reign_id = COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mini[1-4]|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END)
                   JOIN LATERAL (
                       SELECT candidate.*
                         FROM control_plane.uploads candidate
@@ -257,7 +259,7 @@ class ValidatorRepository:
                        ORDER BY s.finalized_block DESC
                        LIMIT 1
                   ) assignment ON true
-                 WHERE c.netuid = %s AND c.chain_generation = %s AND main.name = %s AND c.active AND (main.active OR main.reward_transition->>'version' IN ('refinecode-competitions-v5','refinecode-replacement-v6','stack-edu-main3-v7','main4-v8'))
+                 WHERE c.netuid = %s AND c.chain_generation = %s AND main.name = %s AND c.active AND (main.active OR main.reward_transition->>'version' IN ('refinecode-competitions-v5','refinecode-replacement-v6','stack-edu-main3-v7','main4-v8','mini-channels-v9'))
                  ORDER BY u.ready_finalized_block, u.ready_extrinsic_index, u.ready_event_index, u.upload_id
                  LIMIT 1
                  FOR UPDATE OF c, main
@@ -366,6 +368,7 @@ class ValidatorRepository:
                 request = EvaluationRequestV3.from_mapping(
                     {
                         "protocol_version": PROTOCOL_VERSION,
+                        **({"channel_id": CHANNELS[row["competition_key"]]} if row["competition_key"] in CHANNELS else {}),
                         "evaluation_id": evaluation_id,
                         "attempt_number": attempt_number,
                         "king": {
@@ -388,7 +391,7 @@ class ValidatorRepository:
                             "challenge_id": str(row["upload_id"]),
                         },
                         "versions": {
-                            "evaluation_policy": policy.policy_version,
+                            "evaluation_policy": POLICIES.get(CHANNELS.get(row["competition_key"]), policy.policy_version),
                             "dataset": policy.dataset_version,
                             "code": policy.code_version,
                             "evaluator": policy.evaluator_version,
@@ -485,7 +488,7 @@ class ValidatorRepository:
     def _split_baseline_changed(self, cursor, row) -> bool:
         current = cursor.execute(
             """SELECT c.competition_key,
-                      COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END) AS reign_id
+                      COALESCE(c.current_reign_id, CASE WHEN c.competition_key ~ '^(main2|main3|main4|mini[1-4]|mix[0-9]{2})$' THEN c.starting_reign_id ELSE main.current_reign_id END) AS reign_id
                  FROM control_plane.competitions c
                  JOIN control_plane.competitions main
                    ON main.competition_id = COALESCE(c.main_competition_id, c.competition_id)
@@ -1276,7 +1279,7 @@ class ValidatorRepository:
                 )
                 return None
             baseline = row["current_reign_id"] or (
-                row["starting_reign_id"] if (row["competition_key"] in {"main2", "main3", "main4"} or row["competition_key"].startswith("mix"))
+                row["starting_reign_id"] if (row["competition_key"] in {"main2", "main3", "main4"} or row["competition_key"].startswith(("mix", "mini")))
                 else row["main_reign_id"]
             )
             if baseline != row["claimed_king_reign_id"]:

@@ -27,7 +27,7 @@ def test_admission_uses_document_runner_and_releases_failed_launch(duplicate, fa
         thread.start.side_effect = RuntimeError("thread failed")
     runner = Mock()
     namespace = {
-        "EvaluationRequestV3": SimpleNamespace(from_mapping=lambda _: request),
+        "parse_evaluator_request": lambda _: request,
         "validate_protocol_versions": Mock(), "ProtocolValidationError": ValueError,
         "AttemptBusyError": type("Busy", (Exception,), {}),
         "AttemptConflictError": type("Conflict", (Exception,), {}),
@@ -54,26 +54,25 @@ def test_production_app_has_no_window_or_index_prefetch_hook():
     app = (root / "teutonic/evaluator/app.py").read_text()
     assert "IndexPrefetcher" not in engine
     assert "run_eval_with_prefetch" not in engine
-    assert "HorizonDownload.from_env" in engine
+    assert "HorizonDownload" not in engine
     assert "load_indexed_sequences_from_npy_shard" not in engine
     assert "from teutonic.evaluator import sources" not in app
 
 
-def test_startup_preloads_and_shutdown_stops_idle_horizon_first(tmp_path, monkeypatch):
+def test_startup_and_shutdown_skip_horizon(tmp_path, monkeypatch):
     from teutonic.evaluator import horizon_pipeline_runtime, idle_horizon, vllm_runtime
 
     calls = Mock()
-    downloader, resident = calls.downloader, calls.resident
-    monkeypatch.setattr(horizon_pipeline_runtime, "runtime_identity", lambda: {"reference": 1})
+    monkeypatch.setattr(horizon_pipeline_runtime, "runtime_identity", Mock(side_effect=AssertionError("unexpected Horizon preflight")))
     monkeypatch.setattr(vllm_runtime, "runtime_identity", dict)
     monkeypatch.setattr(vllm_runtime, "close_all_workers", calls.close_all)
-    factory = Mock(return_value=resident)
+    factory = Mock()
     monkeypatch.setattr(idle_horizon, "IdleHorizon", factory)
     namespace = {
         "FastAPI": object, "setup_logging": Mock(), "log": Mock(), "gpu_profile": lambda: "b300",
         "parse_gpu_ids": lambda: list(range(8)), "_model_worker_pool": None,
         "chain_config": SimpleNamespace(ARCH_MODULE="fixture"),
-        "HorizonDownload": SimpleNamespace(from_env=Mock(return_value=downloader)),
+        "HorizonDownload": SimpleNamespace(from_env=calls.download),
         "COMPLETED_SAFETENSORS_SHA_FILE": tmp_path / "completed",
         **{key: tmp_path for key in ("MODEL_CACHE_DIR", "EVAL_RECORD_DIR", "SHARD_CACHE_DIR", "KERNEL_CACHE_DIR")},
     }
@@ -82,18 +81,16 @@ def test_startup_preloads_and_shutdown_stops_idle_horizon_first(tmp_path, monkey
     async def run():
         generator = lifespan(None)
         await anext(generator)
-        resident.preload.assert_called_once()
-        factory.assert_called_once_with(downloader, list(range(8)), {"reference": 1})
+        calls.download.assert_not_called()
+        factory.assert_not_called()
         await generator.aclose()
 
     asyncio.run(run())
-    names = [call[0] for call in calls.mock_calls]
-    assert names.index("downloader.stop") < names.index("resident.close") < names.index("close_all")
-    assert namespace["_idle_horizon"] is None
+    calls.close_all.assert_called_once()
 
 
 @pytest.mark.parametrize("cleanup_failure", [False, True])
-def test_failed_evaluation_rewarms_and_releases_admission(cleanup_failure):
+def test_failed_evaluation_releases_admission_without_preload(cleanup_failure):
     import subprocess
     import threading
     from contextlib import ExitStack, nullcontext
@@ -103,7 +100,7 @@ def test_failed_evaluation_rewarms_and_releases_admission(cleanup_failure):
     record.progress = {}
     cleanup = Mock(side_effect=RuntimeError("cleanup failed") if cleanup_failure else None)
     namespace = {
-        "EvaluationRequestV3": SimpleNamespace, "_attempts": SimpleNamespace(get=lambda _: record),
+        "EvaluationRequestV3": SimpleNamespace, "request_channel_id": lambda _: 0, "_attempts": SimpleNamespace(get=lambda _: record),
         "_eval_lock": lock, "_idle_horizon": resident, "time": time, "datetime": datetime, "UTC": UTC,
         "threading": SimpleNamespace(Event=threading.Event, RLock=threading.RLock, Thread=Mock()), "ExitStack": ExitStack,
         "cache_lock": lambda _: nullcontext(), "MODEL_CACHE_DIR": Path("/tmp"), "SHARD_CACHE_DIR": Path("/tmp"),
@@ -119,7 +116,7 @@ def test_failed_evaluation_rewarms_and_releases_admission(cleanup_failure):
     else:
         run("fixture", SimpleNamespace())
     assert record.state == "failed"
-    resident.preload.assert_called_once()
+    resident.preload.assert_not_called()
     lock.release.assert_called_once()
 
 

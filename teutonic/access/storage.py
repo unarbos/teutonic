@@ -175,12 +175,12 @@ class R2UploadController:
             )
         return usage
 
-    def _validate_genesis_contract(self, manifest: Manifest) -> None:
+    def _validate_genesis_contract(self, manifest: Manifest, contract) -> None:
         submitted = {item.path: item.sha256 for item in manifest.files}
-        missing = sorted(set(self.genesis_contract_files) - set(submitted))
+        missing = sorted(set(contract) - set(submitted))
         changed = sorted(
             path
-            for path, expected in self.genesis_contract_files.items()
+            for path, expected in contract.items()
             if submitted.get(path) is not None and submitted[path] != expected
         )
         if missing or changed:
@@ -278,6 +278,7 @@ class R2UploadController:
         registration_id: str,
         hotkey: str,
         expected_manifest_sha256: str,
+        competition: str = "main4",
     ) -> VerifiedManifest:
         if model_prefix != f"models/registrations/{registration_id}/":
             raise ArtifactIntegrityError("registration model prefix is not canonical")
@@ -313,7 +314,12 @@ class R2UploadController:
             verify_hotkey_signature(hotkey, manifest.signing_payload(), manifest.signature)
         except ValueError as exc:
             raise ArtifactIntegrityError(str(exc)) from exc
-        self._validate_genesis_contract(manifest)
+        from teutonic.evaluation.mini_channels import SEEDS
+
+        contract = SEEDS[competition]["files"] if competition in SEEDS else self.genesis_contract_files
+        if competition in SEEDS and any(f.path.endswith(".py") and f.path not in contract for f in manifest.files):
+            raise GenesisContractMismatch("unexpected executable code in MINI submission")
+        self._validate_genesis_contract(manifest, contract)
 
         expected_keys = {manifest_key} | {
             f"{model_prefix}{item.path}" for item in manifest.files
@@ -328,7 +334,7 @@ class R2UploadController:
         etags: dict[str, str | None] = {}
         for item in manifest.files:
             key = f"{model_prefix}{item.path}"
-            if item.path in self.genesis_contract_files:
+            if item.path in contract:
                 _, size, digest, etag, metadata_digest = self._read_and_hash(
                     self.private_model_bucket, key
                 )

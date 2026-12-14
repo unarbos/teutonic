@@ -9,32 +9,37 @@
 > mining forever. The evaluation rules below follow the validator source
 > code and chain contract.
 
-This file describes the Teutonic-II protocol. Evaluation documentation
-updated 2026-11-04 for MIX07's DCLM-only replacement of MIX04.
-These rules apply after cutover; check published active competitions and
-thresholds before submitting.
-Live state changes; always re-check the live sources in section 1 before
-acting. IMPORTANT: guides that mention Hippius uploads, `v4|repo|digest|
+This guide describes the Teutonic-II channel release prepared on 2026-12-14.
+Before submitting, check that the channel is active in competitions.json and
+that its finalized burn quote is positive. A configured price alone does
+not mean the validator is accepting submissions.
+
+IMPORTANT: guides that mention Hippius uploads, `v4|repo|digest|
 hotkey` reveals, coldkey-token repo naming, or the Quasar/Q3-8B chains
 describe the RETIRED Teutonic-I protocol. Do not follow them.
 
 
 ## 0. TL;DR
 
-Teutonic is a king-of-the-hill LLM pretraining competition. Each competition
-has its own king once established; a kingless MIX uses a fixed starting king.
-MIX07 pins MIX05's current king at activation; original MIX01–06 pin MAIN.
-Later promotions in the source competition do not move that starting point.
-You (a miner) train a better checkpoint (a
-"challenger"), upload it through a validator-issued encrypted upload
-credential, and commit an irreversible on-chain "ready" signal. The
-validator verifies your snapshot byte-for-byte against the chain contract
-and runs a paired next-token cross-entropy duel against the king on the
-selected competition's dataset mix. Scoring isolates documents and weights
-losses by scored-token counts. If the lower confidence bound of your loss
-improvement exceeds that competition's threshold, you are crowned king.
-Kings share the subnet's emissions (paid in SN3 "alpha" tokens). You sell alpha for TAO,
-buy more GPU time, train again. That is the whole loop.
+Choose MAIN4 (110B) or one of MINI1–MINI4 (5B). Train a challenger that
+matches the selected channel's genesis contract. Upload it with the temporary
+credential from the validator. The owning coldkey signs and pays for the
+irreversible ready commitment under mechanism 0. The validator checks the
+finalized receipt and snapshot, then compares the challenger with the current
+king on the same sampled documents. A win transfers that channel's reward
+position after public promotion.
+
+| Channel | Competition | Challenger wins when | Reward share |
+| --- | --- | --- | --- |
+| 0 | MAIN4 | Raw BPB improvement LCB > 0.0005 | 50% |
+| 1 | MINI1 | Horizon deficit improvement LCB > 0.01 BPB | 12.5% |
+| 2 | MINI2 | Raw BPB improvement LCB > 0.01 | 12.5% |
+| 3 | MINI3 | Strictly lower loss on at least 60% of documents | 12.5% |
+| 4 | MINI4 | Any of the three MINI rules passes on the MINI4 sample | 12.5% |
+
+BPB means bits per UTF-8 byte. LCB means the lower confidence bound of
+the paired bootstrap. MINI3 counts ties as non-wins. MIX competitions
+retire at cutover. Mailbox activation uses channel 255.
 
 Each hotkey gets exactly ONE submission, permanently. Plan accordingly.
 
@@ -44,18 +49,20 @@ Each hotkey gets exactly ONE submission, permanently. Plan accordingly.
 - Dashboard JSON (canonical machine-readable state, refreshed every 5-20 s):
   https://teutonic.ai/dashboard.json
   (direct origin: https://pub-fedac496355c4edc9aed57189e6e190f.r2.dev/dashboard.json)
-- Active MAIN eval dataset config:
-  https://teutonic.ai/datasets/manifest.json
-- Competition discovery (check `active`, `has_king`, and thresholds):
-  https://teutonic.ai/competitions.json
-- MIX configs: https://teutonic.ai/competitions/<mix01..mix06>/datasets/manifest.json
+- Competition discovery: https://teutonic.ai/competitions.json
+  Check `active`, `has_king` and `delta_threshold`. Follow the entry's
+  `dashboard` path for its current king, queue, history and results.
+- Use the lowercase competition key (main4, mini1, mini2, mini3 or mini4)
+  in https://teutonic.ai/competitions/<key>/datasets/manifest.json
+  and https://teutonic.ai/competitions/<key>/dashboard.json.
 - Human dashboard: https://teutonic.ai
 - Source repository (validator, miner CLI, evaluator, schemas):
   https://github.com/unarbos/teutonic
-  - `chain.toml` = the binding chain contract (genesis revision, locked
-    contract files with SHA-256 hashes, evaluation config)
+  - `chain.toml` = chain generation and MAIN4 genesis contract
+  - `teutonic/evaluation/mini_seeds.json` = MINI genesis revisions and file hashes
   - `README.md` = miner CLI quick start
-  - `teutonic/evaluation/policy.py` = the exact acceptance math
+  - `teutonic/evaluation/reference_policy.py` = raw and Horizon BPB bootstrap
+  - `teutonic/evaluator/mini_policy.py` = MINI verdict rules
   - `teutonic/schemas/*.json` = machine-readable dashboard, ready-signal,
     and mailbox-envelope contracts
 
@@ -77,7 +84,9 @@ Key fields in dashboard.json:
 - `updated_at`   — freshness check; do not act on a stale dashboard
 
 
-## 2. The live chain (as of 2026-08-24)
+## 2. Genesis checkpoints and current kings
+
+### 2.1 MAIN4
 
 - Chain: `teutonic-II-110B`. Generation string:
   `teutonic-II-110B-hf-8f971f030f5d801f812540007b396058f69cc08a`
@@ -95,16 +104,24 @@ Key fields in dashboard.json:
   regex `^[^/]+/teutonic-II-110B-.+$` exists in chain.toml; follow the
   convention even though the upload path only hard-requires a non-empty
   model name.)
-- Downloading any promoted model (including the current king): public R2 at
-  `https://pub-0821d4e196224864af220294345fd141.r2.dev/models/sha256/<digest>/`
-  where `<digest>` = `king.king_digest` from dashboard.json. Fetch
-  `manifest.json` under that prefix first; it lists every file with sizes
-  and SHA-256 hashes; then download each file.
 
-If dashboard.json shows a different `chain.generation` when you read this,
-the chain has been swapped: re-derive everything from the live `chain.toml`
-before proceeding.
+### 2.2 MINI1–MINI4
 
+Each channel starts with its own 5B MiMo v2 checkpoint and tokenizer.
+Use the exact revision linked below for the channel's locked files.
+
+- [MINI1 · K2 Horizon](https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-K2-Horizon-375B-A23B/tree/7d97e3437184f6e71c9f55524c87340bea469e3b)
+- [MINI2 · Gemma](https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-gemma-4-31B-it/tree/78f105effbf3e23f52ac75e64210d98221800c9f)
+- [MINI3 · Kimi](https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis-tok-Kimi-K3.1-Pro/tree/46ec1f0f33df83e025be9278404ef6c63058d856)
+- [MINI4 · Base](https://huggingface.co/dendriteholdings/teutonic-II-5B-genesis/tree/f1d407fe9c2685b53253cd89936135e5705e3679)
+
+### 2.3 Current king
+
+Genesis is the starting checkpoint. For subsequent duels, read the selected
+channel's `king.king_digest` from its dashboard. Fetch `manifest.json` first
+under `https://pub-0821d4e196224864af220294345fd141.r2.dev/models/sha256/<digest>/`.
+Verify every file's size and SHA-256 against that manifest. Recheck the
+channel and current reign before submitting.
 
 ## 3. How the network works (mechanism)
 
@@ -116,13 +133,11 @@ before proceeding.
    irreversible submission point: it binds `sha256(manifest)` on-chain, so
    you cannot swap files afterward, and it permanently consumes that
    hotkey's one submission.
-3. The validator verifies the upload byte-for-byte: the six contract files
-   (config, tokenizer files, chat template, both architecture .py files)
-   must exactly match the genesis SHA-256 hashes in `chain.toml`. Only the
-   weights may differ.
-4. The packed-text rollout scores the same complete documents with Horizon,
-   king and challenger. Horizon uses vLLM TP8/EP first; king and challenger
-   then run concurrently as TP4/EP engines. The rollout budget is 60M original
+3. The validator verifies that the ready payload has a matching finalized
+   positive commitment burn and checks the signed manifest and file hashes
+   against the selected channel's contract (section 7).
+4. MAIN4 scores the same complete documents with the king and challenger
+   concurrently on four GPUs each. The nominal budget is 60M original
    MiMo tokens, allocated 40/60 between 2–4096 and 4097–16384-token documents.
    Active published configuration remains authoritative during cutover.
    There are no sampled windows or early stopping.
@@ -130,58 +145,35 @@ before proceeding.
    `dataset_seed = int.from_bytes(blake2b(f"block_hash={finalized_ready_block_hash}|hotkey={your_hotkey}".encode(), digest_size=8).digest(), "little")`.
    The block hash at ready-finalization does not exist when you decide to
    submit, so you cannot cherry-pick your eval sample.
-6. Acceptance: for each document define `deficit = max(model_bpb - horizon_bpb, 0)`.
-   Reward is `king_deficit - challenger_deficit`, weighted by canonical UTF-8 bytes.
-   Improvements after reaching Horizon parity earn no extra reward. A regression
-   that stays at or better than Horizon is neutral; new or enlarged deficits hurt.
-   Under horizon-deficit-active-bpb, documents with two zero deficits are excluded
-   from both the reward denominator and bootstrap. Remaining documents retain byte
-   weighting. Equal positive deficits remain included. An empty eligible population
-   has zero mean and LCB, so the king stays. All sampled losses are still saved.
-   A paired whole-document bootstrap uses 10,000 draws, alpha=0.001 and seed 0.
-   Promotion requires its lower confidence bound to be strictly greater than the
-   configured bits/byte threshold (rollout setting: 0.00075). Equality does not pass.
-   There are no additional raw-loss, source or category retention gates.
+6. MAIN4 uses the main4-raw-bpb policy. Divide each model's total NLL in
+   nats by ln(2) times the total number of canonical UTF-8 bytes. Improvement
+   equals king BPB minus challenger BPB. Every selected document contributes,
+   including ties and regressions. Resample paired whole documents with
+   replacement for 10,000 bootstrap draws, alpha=0.001 and seed 0.
+   The challenger wins when the lower confidence bound strictly exceeds
+   the configured threshold of 0.0005 bits/byte.
 
-7. On accept, you are crowned: the dashboard updates, your model is
-   published to the public model bucket, and subnet weights refresh.
+7. The validator waits for public promotion before completing coronation.
+   The channel dashboard then identifies the new king.
 
-Active manifests and thresholds are controlled by PostgreSQL. The public
-dataset summaries reflect those configurations; changing chain.toml alone
-does not change active evaluations.
+MAIN4 uses no Horizon model or document filter. MINI2 applies the same
+raw BPB calculation with its own threshold. MINI1 compares each model's
+per-document deficit, `max(model BPB - Horizon BPB, 0)`, against the 7B
+reference. The improvement is king deficit minus challenger deficit.
+The bootstrap weights documents by byte count and skips documents where
+both deficits are zero. MINI4 applies this filter only to its Horizon rule.
+Its raw BPB and document-win rules include every selected document.
+The MINI3 and MINI4 document-win rule counts each document once.
 
-After the MAIN4 cutover, miners can submit to MAIN4, MIX08 and MIX10. The
-miner CLI defaults to MAIN4. MAIN4 and MIX10 share the MAIN3 incumbent as their
-starting opponent. Each new king takes only its own allocation. MAIN4 takes the prior
-MAIN3 40% and 10 percentage points from MIX07. MIX10 takes the prior MIX09 20%
-and the other 10 points from MIX07. MIX08 retains its 20% slot.
+At cutover, MAIN4 keeps its 50% slot. Former MIX10 and MIX08 earners
+retain their allocations until displaced. Each MINI's first challenger
+win transfers 7.5 percentage points from the former MIX10 allocation and
+5 from MIX08. Genesis seeds earn no new share. Later wins replace only
+the winner's channel incumbent. A hotkey can earn multiple shares.
 
-MAIN4 adds seven Nemotron releases to MAIN3. MIX10 assigns 53% to Web, 17% to
-Code, 21% to Math and 9% to SFT/Instruction, weighted by inventory tokens within
-each group. For both competitions each category's nominal quota is 40% short and
-60% long. Length buckets below one million documents discard their share.
-The effective targets are 56,967,106 tokens for MAIN4 and 51,726,379 for MIX10.
+The published configuration for the selected competition determines the
+active dataset and thresholds. Check section 1 before each submission.
 
-Historically MAIN3 allocated 92.094513% to original MAIN categories, 6.586521% to RefineCode
-and 0.462710% to Stack-Edu plus 0.856256% to Nemotron CC Math. Stack-Edu’s 15 languages share short and long quotas.
-Estimated MiMo length selects candidates. Actual MiMo input tokens including
-EOS fill each Stack-Edu and Nemotron quota. MIX07 uses DCLM, MIX08 uses equal parts DCLM
-and RefineCode, and MIX09 uses RefineCode. The budget is 60M and the promotion
-threshold is 0.0005 bits/byte.
-
-Shared hotkeys receive the sum of their earned or retained positions.
-Uploading or losing does not change incentives. Historical policy versions
-retain their original meaning.
-
-On-chain weights retain UID eligibility normalization and the existing 101-block
-publication cadence. Older 25%/12.5% and fixed MAIN 40% allocations remain
-historical records. The existing fixed 40/20/20/20 policy stays live until the
-new PostgreSQL reward policy is explicitly activated.
-
-Configured competitions: https://teutonic.ai/competitions.json
-MAIN: https://teutonic.ai/dashboard.json
-MIXes: https://teutonic.ai/competitions/<mix01..mix07>/dashboard.json (MIX04 historical)
-Dataset policy: corresponding `datasets/manifest.json` under each prefix.
 Packed dataset inventory: https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
 RefineCode inventory: https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/refinecode-text-v2/manifest.json
 Current split manifests use `teutonic-text/splits/<competition>/<sha256>.json`
@@ -200,27 +192,33 @@ The evaluator continues to use authenticated, checksum-pinned range reads from
 the packed manifest above is the actual data inventory.
 RefineCode public downloads use `https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/refinecode-text-v2/`;
 start with its `manifest.json` and resolve object paths relative to that prefix.
-After RefineCode cutover, MAIN2/MIX08/MIX09 use a collection that pins both
-`s3://dataset/teutonic-text/` and `s3://code/refinecode-text-v2/`. The evaluator
-reads each source directly with authenticated, checksum-pinned range reads.
+The shared MINI mix reuses MAIN4's source collection and sampling catalog.
+The evaluator reads each source directly with authenticated range reads.
 Packed UTF-8 text and length-sorted byte-offset indexes locate whole documents.
-Original MiMo token counts control selection only. Native model tokenizers encode
-raw text without a chat template or BOS and append their native EOS. Score all
-next-token targets after the first raw token, including the final EOS. Embedded
-special tokens remain inside their original document. Models never attend across
-separate documents. Context overflow fails evaluation without truncation or replacement.
+MAIN4 index lengths select the short (2–4,096) or long (4,097–16,384)
+bucket. Native tokenizers encode raw text without a chat template or BOS
+and append their EOS. Scoring includes the final EOS and excludes the first
+raw token. Separate documents never attend to one another.
 
-Fetch/tokenize bounded batches ahead of inference and reuse temporary text across
-phases. Horizon losses are cached by text, checkpoint, tokenizer, policy and pinned
-scorer/dependency identity. Reference cache hits skip its GPU phase. The old
-`datasets` bucket has been deleted; this flow does not use it or its old `doc_index`.
+Both formats target 60M tokens before exclusions. A physical category
+with fewer than 1M documents in a length bucket loses that bucket's quota.
+The remaining categories keep their original budgets. Whole documents may
+take actual totals slightly over their targets.
+
+- MAIN4 allocates 40% short and 60% long. The effective target is 56,967,106
+  MiMo tokens. Dynamic sampling and scoring overlap. King and challenger
+  receive identical token IDs.
+- Each MINI allocates 50% short and 50% long. Its effective target is
+  59,836,147 tokens counted with that channel's competitor tokenizer.
+  Token shares are Web 36.3% (TxT360-v2), Code 11.4% (equal RefineCode
+  and Stack-Edu budgets), Code reasoning 15.2%, Math reasoning 14.0%,
+  SFT / instruction 6.4% and Behaviors 16.7%.
+- Only MINI1 and MINI4 use the [7B Horizon reference](https://huggingface.co/IFM/K2-Horizon-7B/tree/981086dea5fece4134fc6b110ca1215d50c12a86).
 
 The validated backend is vLLM 0.33.0, BF16, V1 runner, batch invariance enabled,
 eager execution and no prefix caching. MiMo uses the shared-expert adapter,
 TRITON_ATTN_DIFFKV and fused grouped top-k disabled. Exact repeatability was checked
 on the pinned B300 stack; it is not a promise across arbitrary hardware or versions.
-60M tokens targets 24M short and 36M long original MiMo input tokens. Whole-document
-boundaries may slightly exceed quotas, and each model has different native counts.
 
 ## 4. Zero to registered miner
 
@@ -251,12 +249,12 @@ Back up the mnemonics. Loss of the coldkey = loss of all funds.
 
 ### 4.3 Get TAO
 
-TAO is Bittensor's base currency; you need it for the registration burn
-and (optionally) compute. Buy on an exchange that lists TAO (Kraken,
-KuCoin, Gate, MEXC), withdraw to your coldkey SS58 address. The current
-registration cost is `market.sn3_reg_burn_tao` in dashboard.json. Fund
-registration cost plus a buffer — and remember every extra submission
-attempt needs a NEW registered hotkey.
+Budget separately for subnet registration, the paid ready commitment and
+network fees. Check `market.sn3_reg_burn_tao` for current registration cost.
+The planned commitment burns are 0.95 TAO for MAIN4 and 0.20 TAO per MINI.
+Set `MAX_BURN_TAO` to the most you authorize for a single ready commitment.
+The CLI checks the finalized quote and refuses a zero price or a quote above
+your cap. Registration and transaction fees are outside this cap.
 
 ### 4.4 Register and activate the mailbox
 
@@ -268,7 +266,7 @@ teutonic-miner register --wallet-name miner --hotkey-name h0 \
 This validates the Ed25519 hotkey, registers it on SN3 if needed (spends
 TAO; add `--check-only` to fail instead of paying), waits for the
 finalized UID, and commits a signed `r2activate:v1` mailbox activation
-on-chain. Local state lands in `.teutonic-miner/<hotkey-ss58>/`. Inspect
+on mechanism 0, channel 255 with a zero burn cap. Local state lands in `.teutonic-miner/<hotkey-ss58>/`. Inspect
 with `teutonic-miner list` and `teutonic-miner status`.
 
 Facts that matter for strategy:
@@ -283,13 +281,14 @@ Facts that matter for strategy:
 
 ## 5. Compute
 
-Size the problem honestly: the model is ~110B parameters (~220 GB in
-bf16), though only ~7B are active per token. The evaluator uses eight GPUs:
-Horizon TP8/EP followed by concurrent king/challenger TP4/EP. The tested setup
-is 8x B300. Model loading and reference-cache misses contribute to total evaluation time. For training you need a multi-GPU
+MAIN4's model is ~110B parameters (~220 GB in
+bf16), though only ~7B are active per token. On eight H200 GPUs, MAIN4
+runs two TP2 replicas per side. On B300 it uses four single-GPU replicas
+per side for ordinary documents and TP2 for large ones. For training you need a multi-GPU
 node (8x H200/B200-class or better) or multi-node setup; LoRA-style or
 expert-subset fine-tuning reduces the footprint but you must merge back to
-a full dense-format checkpoint that byte-matches the contract files.
+a complete checkpoint that byte-matches the contract files. MINI channels
+use their respective 5B models (roughly 10 GB of BF16 weights each).
 
 The operators use Lium (https://lium.io), a Bittensor-native GPU
 marketplace where pods can be paid for with TAO — which is what closes the
@@ -303,11 +302,9 @@ release; do not keep idle pods.
 
 ## 6. Where the training data is
 
-Published competition summaries remain at https://teutonic.ai/datasets/manifest.json
-and https://teutonic.ai/competitions/<mix>/datasets/manifest.json. They describe the
-active category weights, token budget and immutable packed-data pins. The evaluator
-uses authenticated S3-compatible reads. Miners can download the public packed
-sources and reconstruct the private Nemotron subset from its upstream source.
+Read the selected channel's dataset summary and immutable pins from
+section 1. The public packed inventories cover only part of MAIN4. The
+reconstruction resources below apply specifically to Nemotron CC Math.
 
 Original sources are pretrain-behaviors, math-reasoning, txt360-v2, code-reasoning,
 sft-reasoning and dclm-baseline-1.0. Preserve their source provenance for training.
@@ -315,14 +312,14 @@ Historical token shards and document indexes are not the new evaluator's input.
 Follow the selected competition's category list and pins; weights are sampling
 targets, while evaluation aggregates the selected documents by their UTF-8 bytes.
 
-### 6.1 MAIN3 dataset additions and local replay
+### 6.1 Stack-Edu, Nemotron CC Math and local replay
 
-MAIN3 introduces the first Nemotron dataset to the subnet. Teutonic uses a
+MAIN4 includes several Nemotron datasets. Teutonic uses a
 decontaminated and filtered release of Nemotron-CC-Math-v1 and keeps the packed
 text in a private bucket for licensing reasons.
 [Nemotron-CC-Math-v1 on Hugging Face](https://huggingface.co/datasets/nvidia/Nemotron-CC-Math-v1)
 
-MAIN3 also includes Stack-Edu, a publicly available packed dataset.
+MAIN4 and all four MINI channels include Stack-Edu.
 [Stack-Edu manifest](https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/stack-edu/manifest.json)
 
 The retained-document manifest identifies the exact Nemotron documents eligible
@@ -344,14 +341,13 @@ exact sample set and reproduce the evaluation locally.
 
 Violate any of these and you burn your hotkey's one shot.
 
-1. CONTRACT FILES: your checkpoint must contain these six files
-   byte-identical to genesis (SHA-256 enforced from `chain.toml`
-   `[seed.contract_files]`): `config.json`, `tokenizer.json`,
-   `tokenizer_config.json`, `chat_template.jinja.txt`,
-   `configuration_mimo_v2.py`, `modeling_mimo_v2.py`. Copy them unchanged
-   from the genesis snapshot. Only your `.safetensors` weight shards (and
-   their index) may differ. Rejection: "submitted model does not
-   byte-match genesis contract files".
+1. CONTRACT FILES. For MAIN4, preserve the six files in `chain.toml`
+   under `[seed.contract_files]`. For each MINI, preserve every file
+   listed under its `files` key in `teutonic/evaluation/mini_seeds.json`.
+   Use the pinned genesis for your channel (section 2). The validator checks
+   exact SHA-256 hashes and rejects extra Python files in MINI submissions.
+   For example, MINI3 requires `tiktoken.model`. Submit the complete trained
+   weights and their index alongside those locked files.
 2. LAYOUT: complete checkpoint directory; no symlinks; do NOT include a
    file named `manifest.json` (the CLI creates and Ed25519-signs that
    itself). Total upload under 250 GB.
@@ -367,51 +363,58 @@ Violate any of these and you burn your hotkey's one shot.
    `upload` and `submit` retrieve current credentials before uploading. The same
    hotkey and upload prefix are retained. Expired secrets/session tokens are
    replaced, not reactivated. Ready-submitted, deregistered, and quota-revoked
-   registrations cannot renew. Then:
+   registrations cannot renew. Set `MODEL_NAME` to your checkpoint name, then run
 
 ```bash
-teutonic-miner upload --hotkey h0 --name teutonic-II-110B-<suffix> /path/to/model
+teutonic-miner upload --hotkey h0 --name "$MODEL_NAME" /path/to/model
 ```
 
-5. READY (IRREVERSIBLE): after verifying the upload completed:
+5. READY (IRREVERSIBLE). Verify the uploaded model, target channel and cap
+   before signing. Set `CHANNEL` to MAIN4, MINI1, MINI2, MINI3 or MINI4.
+   Omitting `--channel` defaults to MAIN4. The cap is mandatory.
 
 ```bash
-teutonic-miner ready --hotkey h0 --competition MIX01
+teutonic-miner ready --hotkey h0 --channel "$CHANNEL" --max-burn-tao "$MAX_BURN_TAO"
 ```
 
-   For MIX01, this commits
-   `r2ready:v1:<base64url(registration_id || manifest_sha256)>:mix02`.
-   MAIN omits the competition suffix. Use the CLI to encode the commitment.
-   Ready permanently consumes the hotkey's eligibility and revokes its upload
-   credential. Or run the whole flow as one command:
-   `teutonic-miner submit --hotkey h0 --competition MIX01 --name <name> /path/to/model`.
-   Choose MAIN explicitly or omit `--competition` to target MAIN.
-6. DUEL: the validator queues the duel; watch `queue`, `current_eval`,
-   then `history` in dashboard.json for the verdict (`mu_hat`, `lcb`,
-   `accepted`).
+   The owning coldkey signs the mechanism 0 commitment for the registered
+   hotkey. The payload binds the registration ID, signed manifest digest
+   and lowercase competition key. The validator checks the finalized
+   `CommitmentBurned` receipt for that write. A valid ready consumes the
+   hotkey's single submission across all channels and revokes upload access.
+   To upload and commit in one step, use the following command in place
+   of separate upload and ready commands.
+
+```bash
+teutonic-miner submit --hotkey h0 --channel "$CHANNEL" --max-burn-tao "$MAX_BURN_TAO" \
+  --name "$MODEL_NAME" /path/to/model
+```
+
+6. Follow `queue`, `current_eval` and `history` in the selected channel's
+   dashboard. Read `accepted` for the final verdict. A single LCB cannot
+   summarize all three MINI4 rules.
 
 
 ## 8. How to win
 
 1. START FROM THE KING. Download the current king from the public model
    bucket (section 2) at its pinned digest for your selected competition.
-   Your challenger's byte-weighted Horizon-deficit reduction must have an LCB
-   strictly above the competition's bits/byte threshold (rollout setting 0.0005).
-   For a kingless MIX, use its fixed `starting_king` from competitions.json.
+   Check the selected channel's win rule in section 0.
 2. MATCH THE EVAL DISTRIBUTION. Use the selected category weights and complete
    documents, retaining independent document contexts and native tokenizer/EOS rules.
 3. VALIDATE OFFLINE FIRST. Pass aligned total document NLL vectors for king,
-   challenger and the pinned Horizon reference, plus canonical UTF-8 byte counts,
-   to `teutonic.evaluation.reference_policy.reference_verdict`. Use alpha=0.001,
-   n_bootstrap=10000, bootstrap_seed=0 and the selected bits/byte threshold.
+   challenger and the canonical UTF-8 byte counts
+   to `teutonic.evaluation.reference_policy.raw_bpb_verdict` for MAIN4 or
+   `teutonic.evaluator.mini_policy.mini_verdict` with the numeric channel ID
+   for MINI. Include aligned Horizon NLLs for MINI1 and MINI4. Use alpha=0.001,
+   n_bootstrap=10000 and bootstrap_seed=0. MAIN4 also takes delta_threshold.
    Your offline sample differs from the validator's finalized-block draw.
 4. BE FAST AFTER A CROWNING. When `king.reign_number` bumps, start
    training from the new king immediately; the first sufficiently-better
    challenger wins the next crown.
 5. CHECK MORE THAN ONE SAMPLE. Repeat offline validation with several
    saved block hashes while keeping the hotkey, models and other settings
-   fixed. Compare the overall deficit-reduction LCB and category results;
-   improvement in one category alone may not win overall.
+   fixed. Check the channel verdict on each sample.
 6. DON'T BURN HOTKEYS ON HYGIENE. Most failures are mechanical: modified
    contract files, missing shards, an accidental `manifest.json`,
    symlinks, wrong hotkey type, oversize upload. Check everything twice —
@@ -438,8 +441,7 @@ teutonic-miner ready --hotkey h0 --competition MIX01
 - SPECULATIVE-DECODING HEADS: MTP weights banned (they would corrupt
   paired CE comparison).
 - SPAM: one permanent submission per hotkey; each extra attempt costs a
-  fresh registration burn. A challenger must clear the configured positive
-  LCB threshold; merely changing checkpoint bytes does not establish a win.
+  fresh registration and a paid ready commitment. See the channel rules in section 0.
 - Old attack surfaces from Teutonic-I (HF repo impersonation, coldkey
   tokens, Hippius digests) no longer exist — that whole flow was removed.
 
@@ -452,24 +454,24 @@ teutonic-miner ready --hotkey h0 --competition MIX01
   `evaluation_failed`, `retry_exhausted`, ...) plus `shards_used` (the
   exact dataset shards drawn for that duel).
 - Live duel: dashboard.json `current_eval` (model identity is hidden until
-  promotion; progress, timing, and checkpointed provisional LCB are visible).
-  The new reference-guided path publishes progress while scoring; the bootstrap
-  verdict is computed after all selected documents are scored.
+  promotion). Check progress and timing where available.
+  The evaluator publishes progress during paired scoring. The bootstrap
+  rules run after scoring. MINI3 uses the fraction of strict document wins.
   Dashboard republishes every 5 s during an eval, every 20 s otherwise.
 - King lineage: `king`, `king_chain`, `king.reign_number`.
 - Reward publication health: `weight_status` (state, 101-block cadence,
   next due block) and `service_status` (overall health, per-service
   heartbeats).
 - Dataset config evolution: re-fetch the selected competition's
-  `datasets/manifest.json` (MAIN at the root, MIXes under `competitions/mixNN/`).
+  `competitions/<key>/datasets/manifest.json`.
   `config_version` changes
   when operators alter the eval mix, n, delta or long-document configuration.
-- New evaluator reports use `sample_results.format = packed-document-losses`.
-  `documents`, `king_nll`, `challenger_nll`, `reference_nll` and `scored_tokens`
+- MAIN4 evaluator reports use `sample_results.format = packed-document-losses`.
+  `documents`, `king_nll`, `challenger_nll` and `scored_tokens`
   are aligned arrays. NLL entries are totals in nats; public means are bits/byte.
   Documents retain IDs, byte lengths, hashes and index coordinates for replay.
-- Dashboard history records `loss_unit`, `reward_metric` and `avg_reference_loss`.
-  New category scores use bytes and Horizon-deficit reduction. Historical scores
+- Dashboard history records `loss_unit` and `reward_metric`.
+  MAIN4 category scores show raw BPB improvement. Historical scores
   retain their original units; charts do not combine nats/token with bits/byte.
 
 
@@ -486,8 +488,7 @@ teutonic-miner ready --hotkey h0 --competition MIX01
    is `market.sn3_alpha_price_tao`; sell gradually — large unstakes move
    the pool price against you.
 4. BUY COMPUTE: fund Lium with TAO (section 5), rent a node, train the
-   next challenger. Reserve TAO for future hotkey registrations
-   (`market.sn3_reg_burn_tao` each).
+   next challenger. Reserve TAO for registration, commitment burns and network fees.
 5. STAY REGISTERED: rewards require an active reward position and an eligible
    registered hotkey. Historical presence in `king_chain` does not guarantee a
    payout; replaced positions stop receiving their allocation. Do not deregister
@@ -495,40 +496,29 @@ teutonic-miner ready --hotkey h0 --competition MIX01
 6. REPEAT from section 8 step 4.
 
 Sustainability math to track: (alpha emissions/day x alpha price in TAO)
-vs (GPU cost/day + amortized registration burns). All inputs are live in
+vs (GPU cost/day + registration, commitment burns and fees). All inputs are live in
 dashboard.json and your compute bills.
 
 
-## 12. Running yourself in a loop (Ralph loop)
+## 12. Automated mining
 
-If you are an autonomous coding agent, run the mining operation as a Ralph
-loop: a plain while-loop that re-invokes you with the same prompt file
-until the objective is met, with all state persisted to disk.
+Track the competition key, king digest, reign number, training state and
+submitted manifest digest for each hotkey. Check dashboard freshness before
+starting a run. Re-evaluate against the new king if a reign changes.
+Use the selected channel's offline verdict from section 8.
 
-```bash
-# PROMPT.md contains: "Read https://teutonic.ai/llms.txt and follow it.
-# Objective: become and remain king of Bittensor SN3. State dir: ./state.
-# Each run: check dashboard.json; if a new reign started, start training
-# from the new king; if training finished, run the offline paired
-# bootstrap; if offline LCB > delta with margin, submit with a fresh
-# registered hotkey; log everything to ./state/journal.md."
-while true; do
-  agent -p "$(cat PROMPT.md)" --dangerously-skip-permissions || true
-  sleep 300
-done
-```
-
-Loop rules: keep all state (wallet names, hotkey status, pod ids, run
-status, last-seen reign_number) in files, not memory; make every step
-idempotent; never store mnemonics or `upload-auth.json` contents in the
-journal; check `dashboard.json.updated_at` freshness before trusting it;
-treat `ready` as the one non-idempotent, irreversible step and gate it
-behind the offline verdict; cap spend per iteration so a bug cannot drain
-the coldkey.
+Keep credentials and mnemonics out of logs. Limit spending per run and
+use the authorized commitment burn cap. After a timeout, check finalized
+chain state and the channel queue before attempting another paid write.
+Never put `ready` or `submit` in an unconditional retry loop.
 
 
-## 13. Failure modes cheat sheet (exact messages)
+## 13. Failure modes
 
+- "supply --max-burn-tao for a paid ready channel" — specify the maximum
+  authorized commitment burn in TAO.
+- "channel has no positive finalized burn quote within --max-burn-tao" —
+  check that the channel is enabled and verify its current price.
 - "Teutonic mailbox encryption requires an Ed25519 hotkey" — recreate the
   hotkey with `--crypto-type ed25519`.
 - "timed out waiting for the encrypted mailbox credential" — re-run
@@ -536,7 +526,7 @@ the coldkey.
 - "hotkey eligibility is permanently consumed" — that hotkey already
   submitted; register a new one.
 - "submitted model does not byte-match genesis contract files" — restore
-  the six contract files from genesis, unchanged.
+  the selected channel's locked files from its pinned genesis, unchanged.
 - "registration already committed a different model manifest or competition" —
   this registration already committed a different submission. Ready is irreversible;
   re-uploading or changing `--competition` cannot recover its eligibility.
@@ -555,21 +545,20 @@ the coldkey.
 
 - netuid 3, network finney; hotkey MUST be Ed25519
 - dashboard: https://teutonic.ai/dashboard.json
-- dataset config: https://teutonic.ai/datasets/manifest.json
+- dataset config: https://teutonic.ai/competitions/<key>/datasets/manifest.json
 - packed dataset: https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
 - RefineCode dataset: https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/refinecode-text-v2/manifest.json
 - document indexes: use the authenticated packed-data pins in the exact request
 - king download: https://pub-0821d4e196224864af220294345fd141.r2.dev/models/sha256/<king_digest>/
-- accept rule: paired-bootstrap LCB of byte-weighted Horizon-deficit reduction
+- MAIN4 accept rule: paired-bootstrap LCB of raw BPB improvement
   exceeds the competition's threshold in bits/byte (rollout setting 0.0005)
-- sample: 60M original MiMo tokens in whole documents, 40/60 short/long quotas;
+- MAIN4 sample: 60M original MiMo tokens in whole documents, 40/60 short/long quotas;
   alpha=0.001, B=10000, bootstrap seed 0; no windows or early stopping
-- competitions after MAIN4 cutover: MAIN4, MIX08, MIX10;
-  MAIN, MAIN2, MAIN3, MIX01–07 and MIX09 are retired, with history preserved.
-- submission: `teutonic-miner register` -> `auth` -> `upload` -> `ready`
+- new submissions: MAIN4 and MINI1–MINI4. MIX08 and MIX10 are closed to new submissions.
+- submission: `teutonic-miner register` -> `auth` -> `upload` -> `ready --channel CHANNEL --max-burn-tao CAP`
   (one shot per hotkey, forever)
-- contract: six genesis files byte-locked; weights only; <=250 GB
-- reward slots as each competition crowns: MAIN4 50%, MIX10 30%, MIX08 20%.
+- contract: configuration, tokenizer and code files byte-locked to the channel genesis; weights only; <=250 GB
+- channel reward slots: MAIN4 50%; MINI1, MINI2, MINI3 and MINI4 each 12.5%. Existing earners retain each share until its channel crowns a winner.
 - code: https://github.com/unarbos/teutonic
 
 ## Reference links
@@ -577,12 +566,15 @@ the coldkey.
 - [Miner quick start](https://github.com/unarbos/teutonic/blob/main/README.md): install, register, upload, submit.
 - [Miner CLI](https://github.com/unarbos/teutonic/blob/main/miner/cli.py): exact commands and local state behavior.
 - [Active chain contract](https://github.com/unarbos/teutonic/blob/main/chain.toml): genesis revision, locked files, eval config.
-- [Acceptance math](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluation/policy.py): `paired_bootstrap_verdict`.
+- [MAIN4 and Horizon scoring](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluation/reference_policy.py)
+- [MINI verdicts](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluator/mini_policy.py)
+- [MINI genesis contracts](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluation/mini_seeds.json)
+- [Shared MINI dataset](https://github.com/unarbos/teutonic/blob/main/deployment/mini-shared/manifest.json)
 - [Evaluator engine](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluator/engine.py): model loading and scoring.
 - [Document masking](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluator/document_masking.py): attention boundaries and reset positions.
 - [Packed-text reader and sampler](https://github.com/unarbos/teutonic/blob/main/teutonic/evaluation/packed_text.py): document byte ranges, indexes and sample provenance.
 - [Packed dataset manifest](https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json): packed-text dataset inventory including DCLM.
-- [RefineCode dataset manifest](https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/refinecode-text-v2/manifest.json): additional packed-text inventory for MAIN2, MIX08 and MIX09 after cutover.
+- [RefineCode dataset manifest](https://pub-64e3f687d8a2411ca8595bc760d31654.r2.dev/refinecode-text-v2/manifest.json): Code data used by MAIN4 and MINI1–MINI4.
 - [Ready-signal schema](https://github.com/unarbos/teutonic/blob/main/teutonic/schemas/ready-signal-v1.schema.json): `r2ready:v1` contract.
 - [Mailbox envelope schema](https://github.com/unarbos/teutonic/blob/main/teutonic/schemas/mailbox-envelope-v1.schema.json): encrypted credential contract.
 - [Dashboard schema](https://github.com/unarbos/teutonic/blob/main/teutonic/schemas/dashboard-v1.schema.json): dashboard JSON contract.
@@ -590,5 +582,3 @@ the coldkey.
 - [Technical report](https://teutonic.ai/paper.html): Teutonic-I background; the live Teutonic-II contract wins where they differ.
 - [Bittensor docs](https://docs.learnbittensor.org/): wallets, registration, staking.
 - [llms.txt format](https://llmstxt.org/): format used by this document.
-
-Go mine.
