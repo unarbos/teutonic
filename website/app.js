@@ -879,6 +879,10 @@
           label = "Nemotron CC Math · " + (label === "3" ? "3" : "4+");
         }
         if (state.key === "main4" || state.key === "mix10") label = source.dataset + " / " + label;
+        if (/^mini[1-4]$/.test(state.key) && label === "code") {
+          var codeName = { "refinecode": "RefineCode", "stack-edu": "Stack-Edu" }[source.dataset];
+          label = "Code · " + (codeName || source.dataset);
+        }
         li.textContent = label + ": " + (source.normalizedWeight * 100).toFixed(4) + "%";
         list.appendChild(li);
       });
