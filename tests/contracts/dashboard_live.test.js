@@ -40,14 +40,27 @@ assert.throws(() => api.validateLive(doubleActive));
 const app = require("node:fs").readFileSync(require.resolve("../../website/app.js"), "utf8");
 const render = app.slice(app.indexOf("  function renderEvaluation()"), app.indexOf("  function renderSharedEvaluation()"));
 const nodes = {};
-const el = id => (nodes[id] ||= {dataset: {}, style: {}, appendChild() {}});
-const ev = {stage: "building_receipt", progress: 256, total: 1024, percent: 100};
-require("node:vm").runInNewContext(render + "\nrenderEvaluation();", {
-    evaluationSources: () => [{key: "main4", dashboard: {current_eval: ev}}],
-    el, text: (id, value) => { el(id).textContent = value; }, finite: Number, number: String,
-    metric: String, short: String, hotkeyText() {}, coldkeyLink() {}, TeutonicDashboardV1: api
-});
+const el = id => (nodes[id] ||= {dataset: {}, style: {}, parentElement: {}, appendChild() {}});
+function renderCard(overrides) {
+    const ev = {key: "mini3", stage: "mini_scoring", progress: 2816, total: 0, percent: 0, ...overrides};
+    require("node:vm").runInNewContext(render + "\nrenderEvaluation();", {
+        evaluationSources: () => [{key: ev.key, dashboard: {current_eval: ev}}],
+        el, text: (id, value) => { el(id).textContent = value; }, finite: Number, number: String,
+        metric: String, short: String, hotkeyText() {}, coldkeyLink() {}, TeutonicDashboardV1: api
+    });
+}
+renderCard({key: "main4", stage: "building_receipt", progress: 256, total: 1024, percent: 100});
 assert.equal(el("eval-stage").textContent, "BUILDING RECEIPT");
 assert.equal(el("eval-percent").textContent, "25% · 256/1024 RECEIPT ROWS");
 assert.equal(el("eval-progress").style.width, "25%");
+renderCard();
+assert.equal(el("eval-percent").textContent, "2816 DOCUMENTS SCORED");
+assert.equal(el("eval-progress").parentElement.hidden, true);
+assert.equal(el("eval-provisional").hidden, true);
+renderCard({stage: "model_loading", percent: 15.26});
+assert.equal(el("eval-percent").textContent, "15.3% OF TOKEN TARGET · 2816 DOCUMENTS SCORED");
+assert.equal(el("eval-progress").parentElement.hidden, false);
+assert.equal(el("eval-progress").style.width, "15.26%");
+renderCard({key: "mini4", percent: 100});
+assert.equal(el("eval-percent").textContent, "100% OF TOKEN TARGET · 2816 DOCUMENTS SCORED");
 console.log("dashboard live contract tests passed");

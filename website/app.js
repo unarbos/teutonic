@@ -462,6 +462,9 @@
     });
     var selected = active[0], d = selected ? selected.dashboard : (sources.find(function (source) { return source.key === "main"; }) || {}).dashboard || {}, ev = d.current_eval;
     var service = d.service_status || {}, card = el("eval-card"), provisionalNode = el("eval-provisional"), coldkeyNode = el("eval-coldkey");
+    var mini = selected && /^mini[1-4]$/.test(selected.key);
+    var tokenProgress = mini && finite(ev.percent) > 0;
+    el("eval-progress").parentElement.hidden = !!mini && !tokenProgress;
     coldkeyNode.hidden = !ev;
     text("validator-phase", "VALIDATOR " + String(service.validator_phase || "--").toUpperCase());
     if (!ev) {
@@ -477,7 +480,7 @@
     if (pct == null && finite(ev.total) > 0) pct = finite(ev.progress) / finite(ev.total) * 100;
     pct = Math.max(0, Math.min(100, pct || 0));
     var provisional = TeutonicDashboardV1.currentEvaluationPresentation(ev);
-    provisionalNode.hidden = false; text("eval-mu-hat", metric(provisional.muHat)); text("eval-lcb", metric(provisional.lcb)); text("eval-delta", metric(provisional.threshold));
+    provisionalNode.hidden = mini && !provisional.available; text("eval-mu-hat", metric(provisional.muHat)); text("eval-lcb", metric(provisional.lcb)); text("eval-delta", metric(provisional.threshold));
     text("eval-lcb-meta", provisional.available ? number(provisional.sequences) + " PAIRED · " + number(provisional.bootstraps) + " BOOTSTRAPS · UPDATES AT 10% OF PAIRED SCORING" : "WAITING FOR FIRST 10% OF PAIRED SCORING");
     card.dataset.active = "true";
     hotkeyText("eval-title", selected.key.toUpperCase() + " · HOTKEY ", ev.hotkey, 16, 8); el("eval-title").title = ev.hotkey || "";
@@ -490,7 +493,17 @@
       building_receipt: ["BUILDING RECEIPT", " RECEIPT ROWS"]
     };
     var phase = Object.hasOwn(labels, ev.stage) ? labels[ev.stage] : [String(ev.stage || "PROCESSING").replaceAll("_", " "), ""];
-    el("eval-meta").title = ev.model_digest || ""; text("eval-stage", phase[0]);
+    el("eval-meta").title = ev.model_digest || "";
+    if (mini) {
+      // The sampler stops on scored tokens, so the document total is unknown.
+      var docs = number(ev.progress) + (ev.progress === 1 ? " DOCUMENT" : " DOCUMENTS") + " SCORED";
+      var tokenLabel = pct === 100 ? "100%" : pct < 0.1 ? "<0.1%" : Math.min(pct, 99.9).toFixed(1) + "%";
+      text("eval-stage", ev.stage === "mini_scoring" ? "SCORING" : phase[0]);
+      text("eval-percent", tokenProgress ? tokenLabel + " OF TOKEN TARGET · " + docs : docs);
+      el("eval-progress").style.width = pct + "%";
+      return;
+    }
+    text("eval-stage", phase[0]);
     text("eval-percent", pct.toFixed(0) + "% · " + number(ev.progress) + "/" + number(ev.total) + phase[1]); el("eval-progress").style.width = pct + "%";
   }
   function renderSharedEvaluation() { renderQueue(); renderEvaluation(); }
