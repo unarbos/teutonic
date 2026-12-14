@@ -692,7 +692,14 @@ CREATE VIEW control_plane.dashboard_current_evaluation WITH (security_barrier='t
     (e.progress_summary ->> 'provisional_lcb'::text) AS provisional_lcb,
     (e.progress_summary ->> 'provisional_n_sequences'::text) AS provisional_n_sequences,
     (e.progress_summary ->> 'provisional_n_bootstrap'::text) AS provisional_n_bootstrap,
-    (e.request_payload #>> '{limits,delta_threshold}'::text[]) AS delta_threshold
+    (e.request_payload #>> '{limits,delta_threshold}'::text[]) AS delta_threshold,
+    (SELECT jsonb_object_agg(metric.key, metric.value)
+       FROM jsonb_each(CASE WHEN jsonb_typeof(e.progress_summary -> 'mini_progress') = 'object'
+                           THEN e.progress_summary -> 'mini_progress' ELSE '{}'::jsonb END) metric
+      WHERE jsonb_typeof(metric.value) = 'number'
+        AND metric.key IN ('paired_tokens', 'target_tokens', 'wins', 'ties', 'checkpoint_documents',
+                           'horizon_documents', 'bootstraps', 'threshold', 'horizon_mu_hat',
+                           'horizon_lcb', 'raw_mu_hat', 'raw_lcb')) AS mini_progress
    FROM ((((control_plane.evaluations e
      JOIN control_plane.uploads u ON ((u.upload_id = e.upload_id)))
      JOIN control_plane.registrations r ON ((r.registration_id = u.registration_id)))

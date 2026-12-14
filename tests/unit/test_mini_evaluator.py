@@ -101,6 +101,7 @@ def test_mini_competitors_follow_each_request(monkeypatch, tmp_path, channel_id)
 def test_mini_duel_samples_scores_and_returns_receipt(tmp_path, monkeypatch, channel_id):
     monkeypatch.setattr("teutonic.evaluator.text_sampling.MIN_BUCKET_DOCUMENTS", 1)
     client, _, catalog, mix = fixture()
+    mix["token_budget"] = 100_000
     pin = client.add("sampling/test.json", canonical(catalog))
     mix["sampling"]["sha256"] = pin["sha256"]
     monkeypatch.setattr(mini_duel, "read_client", lambda **kw: client)
@@ -111,6 +112,17 @@ def test_mini_duel_samples_scores_and_returns_receipt(tmp_path, monkeypatch, cha
         (tmp_path / "config.json").write_text('{"max_position_embeddings": 524288}')
         roles["horizon"] = tmp_path
     monkeypatch.setattr(mini_duel, "mini_snapshots", lambda *args: roles)
+    # Finish the background preview before the next batch without sleeps.
+    from concurrent.futures import ThreadPoolExecutor
+
+    class FixtureExecutor(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            if fn.__name__ == "compare":
+                future.result()
+            return future
+
+    monkeypatch.setattr(mini_duel, "ThreadPoolExecutor", FixtureExecutor)
 
     def tokenizer(snapshot, **kwargs):
         length = 40000 if snapshot == "k" else 60000
@@ -121,6 +133,7 @@ def test_mini_duel_samples_scores_and_returns_receipt(tmp_path, monkeypatch, cha
     sample_batches = mini_duel.sample_document_batches
 
     def measured_batches(*args, **kwargs):
+        kwargs["batch_documents"] = 1
         for group in sample_batches(*args, **kwargs):
             assert kwargs["measure_tokens"](group[0]) == 39999
             yield group
@@ -128,17 +141,22 @@ def test_mini_duel_samples_scores_and_returns_receipt(tmp_path, monkeypatch, cha
     monkeypatch.setattr(mini_duel, "sample_document_batches", measured_batches)
 
     @contextmanager
-    def pool(snapshots, *args):
+    def pool(snapshots, gpu_ids, directory, runtime, on_phase, limits, channel):
         reports = {role: [{"scored_tokens": 0}] for role in snapshots}
 
         def score(docs, tokens):
+            on_phase({"phase": "model_loading"})
+            on_phase({"phase": "scoring", "scored_tokens": 999999})
             assert tokens.keys() == snapshots.keys()
             assert all(len(row) == 40000 for row in tokens["king"])
             if "horizon" in snapshots:
                 assert all(len(row) == 60000 for row in tokens["horizon"])
             for role, rows in tokens.items():
                 reports[role][0]["scored_tokens"] += sum(len(row) - 1 for row in rows)
-            return {role: [2.0] * len(docs) for role in snapshots}
+            result = {role: [2.0] * len(docs) for role in snapshots}
+            if reports["king"][0]["scored_tokens"] == 39999:
+                result["challenger"] = [1.0]
+            return result
 
         yield score, reports
 
@@ -157,10 +175,51 @@ def test_mini_duel_samples_scores_and_returns_receipt(tmp_path, monkeypatch, cha
         dataset_seed=lambda _: 123,
         SHARD_CACHE_DIR=tmp_path,
     )
+    progress = []
     verdict, meta, _ = mini_duel.run_mini_duel(
-        base, req, channel_id, "k", "c", lambda _: None, lambda: None
+        base, req, channel_id, "k", "c", progress.append, lambda: None
     )
-    assert verdict["verdict"] == "king"
+    paired = [event for event in progress if event["phase"] == "mini_scoring"]
+    assert paired[0]["percent"] == pytest.approx(39.999)
+    assert paired[-1]["percent"] == 99.9
+    assert all(event["mini_progress"]["target_tokens"] == 100_000 for event in progress)
+    for event in progress:
+        p = event["mini_progress"]
+        n = event["completed_sequences"]
+        assert p["paired_tokens"] == 39999 * n
+        if channel_id in (3, 4) and n:
+            assert (p["wins"], p["ties"]) == (1, n - 1)
+        else:
+            assert "wins" not in p and "ties" not in p
+        if channel_id == 3:
+            assert "bootstraps" not in p
+        assert "accepted" not in p and "verdict" not in p
+    preview = paired[1]["mini_progress"]
+    if channel_id != 3:
+        assert preview["checkpoint_documents"] == 1
+        assert preview["bootstraps"] == 20
+        assert preview["threshold"] == 0.01
+        assert ("horizon_lcb" in preview) == (channel_id in (1, 4))
+        assert ("raw_lcb" in preview) == (channel_id in (2, 4))
+        if channel_id in (1, 4):
+            assert preview["horizon_documents"] == 0
+        if channel_id in (2, 4):
+            assert preview["raw_lcb"] == preview["raw_mu_hat"] > 0
+        assert progress[-1]["mini_progress"]["checkpoint_documents"] == len(paired)
+    percentages = [event["percent"] for event in progress]
+    assert percentages == sorted(percentages)
+    assert progress[-1]["phase"] == "mini_finalizing"
+    assert percentages[-1] == 100.0
+    assert progress[-1]["mini_progress"]["paired_tokens"] == meta["scored_targets"]["king"]
+    samples = verdict["sample_results"]
+    expected = mini_verdict(
+        channel_id, samples["king_nll"], samples["challenger_nll"],
+        [d["byte_length"] for d in samples["documents"]],
+        reference_nll=samples.get("reference_nll"), bootstrap_seed=req.bootstrap_seed,
+        n_bootstrap=req.n_bootstrap, alpha=req.alpha,
+    )
+    assert verdict["rules"] == expected["rules"]
+    assert verdict["verdict"] == expected["verdict"]
     assert meta["n_documents"] == verdict["n_sequences"] > 0
     assert (
         meta["scored_targets"]["king"]

@@ -2229,6 +2229,8 @@ def run_eval(eval_id: str, protocol_request: EvaluationRequestV3) -> None:
         with progress_lock:
             previous = record.progress or {}
             normalized = dict(info)
+            if "mini_progress" in previous and info.get("phase") == "king_promoted":
+                normalized.update(mini_progress=previous["mini_progress"], percent=previous["percent"])
             completed = normalized.pop(
                 "done",
                 normalized.get("completed_sequences", previous.get("completed_sequences", 0)),

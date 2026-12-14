@@ -13,7 +13,8 @@ from teutonic.evaluation.mini_channels import (
     SHARED_SHA256,
     validate_document_mix,
 )
-from teutonic.evaluation.packed_text import MIX_FORMAT
+from teutonic.evaluation.packed_text import MIX_FORMAT, effective_target_tokens
+from teutonic.evaluator.mini_sampling import shared_targets
 
 
 def test_only_code_shares_changed_and_both_pins_remain_readable():
@@ -55,6 +56,12 @@ def test_code_uses_inventory_weights_in_each_length_bucket():
         ],
     )
     rows = review(mix, parent)
+    exclusions = {"sft-reasoning": "small_buckets", "stack-edu": "empty_buckets"}
+    for row in parent["categories"]:
+        if row["dataset"] in exclusions:
+            row[exclusions[row["dataset"]]] = ["2-4096"]
+    allocations = shared_targets(mix, parent, mix["token_budget"])
+    assert effective_target_tokens(allocations) == 60_000_000 - 1_920_000 - 224_352
     for bucket in ("2-4096", "4097-16384"):
         assert {
             r["dataset"]: r["effective"]

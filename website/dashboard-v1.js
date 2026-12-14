@@ -196,7 +196,13 @@
         return Math.max(minRadius, Math.min(maxRadius, width / (count - 1) * 0.28));
     }
 
+    function miniChannel(record) {
+        var match = /^teutonic-mini-channel([1-4])-v1$/.exec(record && record.policy_version);
+        return match ? Number(match[1]) : 0;
+    }
+
     function lossUnit(record) {
+        if (miniChannel(record)) return "bits/byte";
         return record && (record.loss_unit === "bits/byte" || record.policy_version === "main4-raw-bpb" || record.policy_version === "horizon-deficit-bpb" || record.policy_version === "horizon-deficit-active-bpb") ? "bits/byte" : "nats/token";
     }
 
@@ -399,6 +405,8 @@
                 kingLoss: kingLoss,
                 challengerLoss: challengerLoss,
                 muHat: muHat,
+                ...(raw.document_wins == null ? {} : { documentWins: raw.document_wins }),
+                ...(raw.raw_bpb_delta == null ? {} : { rawDelta: raw.raw_bpb_delta }),
                 ...(raw.avg_reference_loss == null ? {} : { referenceLoss: finiteNumber(raw.avg_reference_loss, null) })
             };
         }).filter(Boolean).sort(function(a, b) { return a.source.localeCompare(b.source); });
@@ -452,14 +460,51 @@
         };
     }
 
+    function miniDecision(record, won) {
+        var channel = miniChannel(record), rules = record.mini_rules || {}, scores = [], passed = [];
+        function evidence(name, rule, value) {
+            if (rule.accepted) passed.push(name);
+            scores.push(name + " " + value);
+        }
+        function bpb(name, rule) {
+            if (!rule) return;
+            var value = "LCB " + rule.lcb.toFixed(6) + (rule.accepted ? " > " : " ≤ ")
+                + rule.delta_threshold.toFixed(6) + " BPB";
+            if (rule.n_scoring_sequences != null) value += " · " + rule.n_scoring_sequences.toLocaleString() + " ELIGIBLE DOCS";
+            evidence(name, rule, value);
+        }
+        if (channel === 1 || channel === 4) bpb("HORIZON DEFICIT", rules.horizon_deficit);
+        if (channel === 2 || channel === 4) bpb("RAW BPB", rules.raw_bpb);
+        var doc = rules.document_wins;
+        if ((channel === 3 || channel === 4) && doc && doc.documents > 0) {
+            evidence("DOCUMENT WINS", doc, doc.wins.toLocaleString() + " / " + doc.documents.toLocaleString()
+                + " · " + (100 * doc.wins / doc.documents).toFixed(3) + "% "
+                + (doc.accepted ? "≥ " : "< ") + (100 * doc.required_fraction).toFixed(0) + "% · "
+                + doc.ties.toLocaleString() + " TIED");
+        }
+        var detail = {
+            1: "The bootstrap measures the reduction in loss above Horizon. Documents where both models match or beat Horizon are excluded.",
+            2: "The bootstrap measures the byte-weighted improvement in raw bits per byte across all documents.",
+            3: "A document win requires lower challenger loss. Ties count toward the total and earn no wins."
+        }[channel];
+        var summary = scores.join(" · ");
+        if (channel === 4) {
+            detail = summary;
+            summary = passed.length ? "ONE RULE REQUIRED · PASSED " + passed.join(" + ") : "NONE OF THE THREE RULES PASSED";
+        }
+        if (scores.length !== (channel === 4 ? 3 : 1)) {
+            summary = "MINI" + channel + " · RULE DETAILS UNAVAILABLE";
+            detail = "";
+        }
+        return {kind: won ? "win" : "loss", label: won ? "WIN REASON" : "LOSS REASON", summary: summary, detail: detail};
+    }
+
     function decisionPresentation(record) {
         record = record || {};
         var verdict = String(record.verdict || "").toLowerCase();
-        var lcb = finiteNumber(record.lcb, null);
-        var threshold = finiteNumber(
-            record.delta_threshold == null ? record.delta : record.delta_threshold,
-            null
-        );
+        var lcb = record.lcb == null ? null : finiteNumber(record.lcb, null);
+        var delta = record.delta_threshold == null ? record.delta : record.delta_threshold;
+        var threshold = delta == null ? null : finiteNumber(delta, null);
         var won = record.accepted === true || verdict === "accepted" || verdict === "challenger";
         var lost = record.accepted === false || verdict === "rejected" || verdict === "king";
         var rawBpb = record.policy_version === "main4-raw-bpb";
@@ -474,6 +519,7 @@
                 detail: "No win or loss was recorded."
             };
         }
+        if (miniChannel(record) && (won || lost)) return miniDecision(record, won);
         if (won) {
             return {
                 kind: "win",
@@ -808,6 +854,7 @@
         taoMarketCapColdkeyUrl: taoMarketCapColdkeyUrl,
         shardPresentation: shardPresentation,
         uploadFailurePresentation: uploadFailurePresentation,
+        miniChannel: miniChannel,
         decisionPresentation: decisionPresentation,
         datasetPresentation: datasetPresentation,
         mainDatasetPresentation: mainDatasetPresentation,

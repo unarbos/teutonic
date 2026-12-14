@@ -298,6 +298,20 @@ class DashboardViewIntegrationTests(unittest.TestCase):
             self.assertEqual(entry["current_eval"]["progress"], 3)
             self.assertGreater(second["source_watermark"], first["source_watermark"])
             canonical_live_json(second)
+            metrics = {"paired_tokens": 100, "target_tokens": 500, "wins": 2, "ties": 0,
+                       "raw_mu_hat": 0.02, "raw_lcb": -0.01, "checkpoint_documents": 3,
+                       "horizon_documents": 2, "horizon_mu_hat": 0, "horizon_lcb": 0,
+                       "threshold": 0.01, "bootstraps": 1000}
+            self.owner.execute(
+                "UPDATE control_plane.evaluations SET progress_summary=progress_summary || %s::jsonb "
+                "WHERE evaluation_id=%s",
+                (json.dumps({"mini_progress": {**metrics, "private": 123, "url": "DO-NOT-LEAK"}}),
+                 self.ids["evaluation"]),
+            )
+            preview = live.project(now=NOW + timedelta(seconds=6))
+            self.assertEqual(preview["competitions"][0]["current_eval"]["mini_progress"], metrics)
+            self.assertNotIn(b"DO-NOT-LEAK", canonical_live_json(preview))
+            self.assertEqual(self.repository.project(now=NOW)["current_eval"]["mini_progress"], metrics)
             self.owner.execute("UPDATE control_plane.evaluations SET state='terminal_failure', "
                                "lease_expires_at=NULL WHERE evaluation_id=%s", (self.ids["evaluation"],))
             final = live.project(now=NOW + timedelta(seconds=10))
@@ -395,6 +409,45 @@ class DashboardViewIntegrationTests(unittest.TestCase):
         finally:
             privileged.release_lock()
             self.assertTrue(self.repository.acquire_lock())
+
+    def test_mini_history_uses_saved_rules_and_whole_document_category_losses(self):
+        from teutonic.evaluation.mini_channels import POLICIES
+
+        samples = {
+            "documents": [{"dataset": "test", "category": "web", "byte_length": n} for n in (10, 20)],
+            "king_nll": [2, 4], "challenger_nll": [1, 4],
+        }
+        bpb = {"mu_hat": 0.048, "lcb": 0.0, "delta_threshold": 0.01, "accepted": False}
+        for channel, policy in POLICIES.items():
+            rules = {}
+            if channel in (1, 4):
+                rules["horizon_deficit"] = {**bpb, "n_scoring_sequences": 1, "n_skipped_sequences": 1}
+            if channel in (2, 4):
+                rules["raw_bpb"] = bpb
+            if channel in (3, 4):
+                rules["document_wins"] = {"wins": 1, "documents": 2, "ties": 1,
+                                          "required_fraction": 0.6, "accepted": False}
+            saved = {"rules": {**rules, "private": "DO-NOT-LEAK"}, "sample_results": dict(samples)}
+            if channel in (1, 4):
+                saved["sample_results"]["reference_nll"] = [1, 5]
+            self.owner.execute(
+                "UPDATE control_plane.evaluations SET verdict_summary = verdict_summary || %s::jsonb, "
+                "policy_version=%s, updated_at=clock_timestamp() WHERE evaluation_id=%s",
+                (json.dumps(saved), policy, self.ids["evaluation"]),
+            )
+            payload = self._project_as_owner()
+            self.assertNotIn(b"DO-NOT-LEAK", canonical_dashboard_json(payload))
+            entry = payload["history"][0]
+            self.assertEqual(entry["mini_rules"], rules)
+            self.assertEqual(entry["loss_unit"], "bits/byte")
+            self.assertEqual(entry["lcb"], 0 if channel in (1, 2) else None)
+            score, = entry["category_scores"]
+            self.assertEqual(score["n_sequences"], 2)
+            self.assertEqual(score["n_bytes"], 30)
+            self.assertEqual(score.get("document_wins"), 1 if channel in (3, 4) else None)
+            self.assertAlmostEqual(score["mu_hat"], 0.14427 if channel in (1, 4) else 0.04809, places=5)
+            if channel == 4:
+                self.assertAlmostEqual(score["raw_bpb_delta"], 0.04809, places=5)
 
     def test_saved_samples_backfill_sanitized_category_losses(self):
         saved = {

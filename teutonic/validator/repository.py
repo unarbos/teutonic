@@ -1453,6 +1453,22 @@ def _bounded_progress(progress: Mapping[str, Any]) -> dict[str, Any]:
         "early_stopped",
     }
     result = {key: normalized[key] for key in allowed if key in normalized}
+    mini = normalized.get("mini_progress")
+    if isinstance(mini, Mapping):
+        public = {}
+        for key in ("paired_tokens", "target_tokens", "wins", "ties", "checkpoint_documents",
+                    "horizon_documents", "bootstraps"):
+            if key in mini:
+                if type(mini[key]) is not int or mini[key] < 0:
+                    raise SchedulerInvariantError(f"mini progress {key} must be a nonnegative integer")
+                public[key] = mini[key]
+        for key in ("horizon_mu_hat", "horizon_lcb", "raw_mu_hat", "raw_lcb", "threshold"):
+            if key in mini:
+                if type(mini[key]) not in (int, float) or not math.isfinite(mini[key]):
+                    raise SchedulerInvariantError(f"mini progress {key} must be finite")
+                public[key] = mini[key]
+        if public:
+            result["mini_progress"] = public
     for key in ("provisional_mu_hat", "provisional_lcb"):
         if key not in normalized:
             continue

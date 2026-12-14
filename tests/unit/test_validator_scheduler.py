@@ -12,6 +12,15 @@ from teutonic.validator.repository import SchedulerInvariantError, _bounded_prog
 
 
 class ValidatorSchedulerPolicyTests(unittest.TestCase):
+    def test_mini_progress_only_persists_numeric_public_aggregates(self):
+        public = {"wins": 0, "ties": 8, "raw_lcb": -0.02, "horizon_mu_hat": 0.0,
+                  "paired_tokens": 400, "target_tokens": 1000}
+        progress = _bounded_progress({"mini_progress": {**public, "king_nll": [1], "url": "private"}})
+        self.assertEqual(progress, {"mini_progress": public})
+        for invalid in ({"wins": -1}, {"wins": True}, {"raw_lcb": float("nan")}, {"ties": []}):
+            with self.assertRaises(SchedulerInvariantError):
+                _bounded_progress({"mini_progress": invalid})
+
     def test_provisional_progress_metrics_are_bounded_and_private_fields_are_dropped(self):
         progress = _bounded_progress(
             {

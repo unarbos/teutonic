@@ -13,7 +13,7 @@ from psycopg.errors import QueryCanceled
 from psycopg.rows import dict_row
 
 from teutonic.evaluation.category_scores import category_scores_from_samples
-from teutonic.evaluation.mini_channels import DOCUMENT_FORMATS, SEEDS, SHARED_FORMAT, validate_document_mix
+from teutonic.evaluation.mini_channels import DOCUMENT_FORMATS, POLICIES, SEEDS, SHARED_FORMAT, validate_document_mix
 from teutonic.evaluation.packed_text import MIX_FORMAT, effective_token_budget
 from teutonic.evaluation.reference_policy import LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION
 
@@ -123,6 +123,25 @@ def _shards_used(value: Any) -> list[dict[str, Any]]:
     return groups
 
 
+def _mini_rules(value):
+    """Expose only the numeric evidence and recorded outcome for each MINI rule."""
+    if not isinstance(value, Mapping):
+        return {}
+    public = {}
+    for key in ("horizon_deficit", "raw_bpb", "document_wins"):
+        rule = value.get(key)
+        if not isinstance(rule, Mapping) or type(rule.get("accepted")) is not bool:
+            continue
+        fields = ("wins", "ties", "documents", "required_fraction") if key == "document_wins" else (
+            "mu_hat", "lcb", "delta_threshold",
+        )
+        if key == "horizon_deficit":
+            fields += ("n_scoring_sequences", "n_skipped_sequences")
+        if all(type(rule.get(k)) in (int, float) and math.isfinite(rule[k]) for k in fields):
+            public[key] = {k: rule[k] for k in ("accepted", *fields)}
+    return public
+
+
 def _source_scores(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, Mapping):
         return []
@@ -150,7 +169,10 @@ def _source_scores(value: Any) -> list[dict[str, Any]]:
         if raw_score.get("loss_unit") == "bits/byte":
             scores[-1].update(loss_unit="bits/byte", n_bytes=_int(raw_score.get("n_bytes")),
                               avg_reference_loss=_float(raw_score.get("avg_reference_loss")))
-            for key in ("n_scoring_sequences", "n_skipped_sequences", "scoring_bytes", "skipped_bytes"):
+            if "raw_bpb_delta" in raw_score:
+                scores[-1]["raw_bpb_delta"] = _float(raw_score["raw_bpb_delta"])
+            for key in ("n_scoring_sequences", "n_skipped_sequences", "scoring_bytes", "skipped_bytes",
+                        "document_wins"):
                 if key in raw_score:
                     scores[-1][key] = _int(raw_score[key])
     return scores
@@ -164,7 +186,7 @@ def _read_category_audits(cursor, evaluation_ids, timeout_ms):
         cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(timeout_ms),))
         audits = cursor.execute(
             """
-            SELECT evaluation_id,
+            SELECT evaluation_id, policy_version,
                    verdict_summary -> 'sample_results' AS samples,
                    verdict_summary -> 'dataset_identity' AS dataset_identity,
                    COALESCE(verdict_summary -> 'shards_used',
@@ -220,7 +242,8 @@ def _category_score_rows(
         for row, identity, key in batch:
             audit = audits.get(row["evaluation_id"], {})
             scores = _source_scores(category_scores_from_samples(
-                audit.get("samples"), audit.get("dataset_identity"), audit.get("shards_used")
+                audit.get("samples"), audit.get("dataset_identity"), audit.get("shards_used"),
+                policy_version=audit.get("policy_version"),
             ))
             result[identity] = scores
             ready += bool(scores)
@@ -531,6 +554,8 @@ class DashboardProjectionRepository:
                            ) AS challenge_id,
                            e.verdict_summary #> '{sample_receipt,metadata}' AS sample_receipt,
                            e.verdict_summary -> 'source_scores' AS source_scores,
+                           CASE WHEN e.policy_version LIKE 'teutonic-mini-channel%%'
+                                THEN e.verdict_summary -> 'rules' END AS mini_rules,
                            e.verdict_summary ->> 'avg_reference_loss' AS avg_reference_loss,
                            e.verdict_summary ->> 'avg_king_token_loss' AS avg_king_token_loss,
                            e.verdict_summary ->> 'avg_challenger_token_loss' AS avg_challenger_token_loss,
@@ -578,8 +603,9 @@ class DashboardProjectionRepository:
         }
         loss_diagnostics = {
             (row["challenge_id"], row["completed_at"]): {
-                key: _float(row.get(key)) for key in
-                ("avg_reference_loss", "avg_king_token_loss", "avg_challenger_token_loss")
+                **{key: _float(row.get(key)) for key in
+                   ("avg_reference_loss", "avg_king_token_loss", "avg_challenger_token_loss")},
+                "mini_rules": _mini_rules(row.get("mini_rules")),
             } for row in source_score_rows
         }
         receipts = {
@@ -753,6 +779,7 @@ class DashboardProjectionRepository:
             "provisional_n_sequences": _int(row["provisional_n_sequences"]),
             "provisional_n_bootstrap": _int(row["provisional_n_bootstrap"]),
             "delta_threshold": _float(row["delta_threshold"]),
+            **({"mini_progress": row["mini_progress"]} if row.get("mini_progress") else {}),
         }
 
     def receipt_payload(self, evaluation_id):
@@ -771,6 +798,20 @@ class DashboardProjectionRepository:
         public = row["public_model_digest"] is not None
         failed = row["verdict"] == "failed"
         error_code = row["public_error_code"] if failed else None
+        policy = row["policy_version"]
+        mini = policy in POLICIES.values()
+        rules = row.get("mini_rules") or {}
+        # A combined or document-only competition has no single bootstrap LCB.
+        single = rules.get("horizon_deficit" if policy == POLICIES[1] else "raw_bpb", {}) if (
+            policy in (POLICIES[1], POLICIES[2])
+        ) else {}
+        reward = {
+            LEGACY_POLICY_VERSION: "horizon-deficit-reduction",
+            ACTIVE_POLICY_VERSION: "horizon-deficit-reduction",
+            POLICIES[1]: "horizon-deficit-reduction",
+            POLICIES[3]: "document-wins",
+            POLICIES[4]: "any-mini-rule",
+        }.get(policy, "raw-loss-reduction")
         return {
             **self._identity(row),
             "challenge_id": row["challenge_id"],
@@ -779,9 +820,10 @@ class DashboardProjectionRepository:
             "baseline_uid": int(row["baseline_uid"]),
             "verdict": "error" if failed else row["verdict"],
             "accepted": row["verdict"] == "accepted",
-            "mu_hat": _float(row["mu_hat"]),
-            "lcb": _float(row["lcb"]),
-            "delta": _float(row["delta"]),
+            "mu_hat": single.get("mu_hat") if mini else _float(row["mu_hat"]),
+            "lcb": single.get("lcb") if mini else _float(row["lcb"]),
+            "delta": single.get("delta_threshold") if mini else _float(row["delta"]),
+            **({"mini_rules": rules} if mini and rules else {}),
             "avg_king_loss": _float(row["avg_king_loss"]),
             "avg_challenger_loss": _float(row["avg_challenger_loss"]),
             "wall_time_s": _float(row["wall_time_s"]),
@@ -796,8 +838,8 @@ class DashboardProjectionRepository:
             "error_code": error_code,
             "error_message": PUBLIC_ERROR_MESSAGES.get(error_code) if error_code else None,
             "policy_version": row["policy_version"],
-            "loss_unit": "bits/byte" if row["policy_version"] in {LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION} else "nats/token",
-            "reward_metric": "horizon-deficit-reduction" if row["policy_version"] in {LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION} else "raw-loss-reduction",
+            "loss_unit": "bits/byte" if mini or policy in {LEGACY_POLICY_VERSION, ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION} else "nats/token",
+            "reward_metric": reward,
             "avg_reference_loss": _float(row.get("avg_reference_loss")),
             "avg_king_token_loss": _float(row.get("avg_king_token_loss")),
             "avg_challenger_token_loss": _float(row.get("avg_challenger_token_loss")),

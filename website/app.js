@@ -64,13 +64,41 @@
     var view = byCategory ? TeutonicDashboardV1.categoryScoresPresentation(item) : TeutonicDashboardV1.sourceScoresPresentation(item);
     if (!byCategory && !view.count) return null;
     var section = document.createElement("section"), heading = document.createElement("h3"), wrap = document.createElement("div"), table = document.createElement("table"), head = document.createElement("thead"), headRow = document.createElement("tr"), body = document.createElement("tbody");
-    var unit = TeutonicDashboardV1.lossUnit(item), hasReference = unit === "bits/byte" && item.policy_version !== "main4-raw-bpb";
+    var unit = TeutonicDashboardV1.lossUnit(item), channel = TeutonicDashboardV1.miniChannel(item);
+    var hasReference = channel ? channel === 1 || channel === 4 : unit === "bits/byte" && item.policy_version !== "main4-raw-bpb";
+    var showWins = byCategory && (channel === 3 || channel === 4);
     section.className = "history-source-scores"; section.dataset.breakdown = byCategory ? "category" : "dataset"; heading.textContent = (byCategory ? "LOSS BY CATEGORY · " : "LOSS BY DATASET · ") + view.count + " · " + unit; section.appendChild(heading);
     if (!view.count) { var empty = document.createElement("p"); empty.className = "history-shards-empty"; empty.textContent = item.category_scores_pending ? "CATEGORY LOSS IS BEING PREPARED" : "CATEGORY LOSS UNAVAILABLE FOR THIS EVALUATION"; section.appendChild(empty); return section; }
     wrap.className = "history-source-score-wrap"; table.className = "history-source-score-table";
-    [byCategory ? "CATEGORY" : "DATASET", "KING LOSS", "CHALL LOSS"].concat(hasReference ? ["HORIZON LOSS", "DEFICIT REDUCTION"] : ["Δ"]).concat([byCategory ? "DOCUMENTS" : "N"]).forEach(function(label) { var th = document.createElement("th"); th.textContent = label; if (label === "Δ") th.title = "King loss minus challenger loss"; if (label === "DEFICIT REDUCTION") th.title = "Byte-weighted reduction in max(model loss − Horizon loss, 0); positive favors the challenger"; headRow.appendChild(th); });
+    var headers = [byCategory ? "CATEGORY" : "DATASET", "KING LOSS", "CHALL LOSS"];
+    if (hasReference) headers.push("HORIZON LOSS", "DEFICIT REDUCTION");
+    if (!hasReference || channel === 4) headers.push(channel ? "RAW Δ" : "Δ");
+    if (showWins) headers.push("CHALL WINS", "WIN RATE");
+    headers.push(byCategory ? "DOCUMENTS" : "N");
+    headers.forEach(function (label) {
+      var th = document.createElement("th"); th.textContent = label;
+      if (label.endsWith("Δ")) th.title = "King loss minus challenger loss";
+      if (label === "DEFICIT REDUCTION") th.title = "Byte-weighted reduction in loss above Horizon";
+      headRow.appendChild(th);
+    });
     head.appendChild(headRow); table.appendChild(head);
-    view.rows.forEach(function(score) { var row = document.createElement("tr"), delta = finite(score.muHat); cell(row, score.source, "history-source-name", score.source); cell(row, metric(score.kingLoss, 5), "mono"); cell(row, metric(score.challengerLoss, 5), "mono"); if (hasReference) cell(row, metric(score.referenceLoss, 5), "mono"); cell(row, delta == null ? "--" : (delta > 0 ? "+" : "") + delta.toFixed(5), "mono history-source-delta " + (delta > 0 ? "positive" : delta < 0 ? "negative" : "neutral")); cell(row, number(score.nSequences), "mono"); body.appendChild(row); });
+    view.rows.forEach(function (score) {
+      var row = document.createElement("tr");
+      function deltaCell(delta) {
+        cell(row, delta == null ? "--" : (delta > 0 ? "+" : "") + delta.toFixed(5), "mono history-source-delta " + (delta > 0 ? "positive" : delta < 0 ? "negative" : "neutral"));
+      }
+      cell(row, score.source, "history-source-name");
+      cell(row, metric(score.kingLoss, 5), "mono");
+      cell(row, metric(score.challengerLoss, 5), "mono");
+      if (hasReference) cell(row, metric(score.referenceLoss, 5), "mono");
+      deltaCell(score.muHat);
+      if (channel === 4) deltaCell(score.rawDelta);
+      if (showWins) {
+        cell(row, number(score.documentWins), "mono");
+        cell(row, score.nSequences && score.documentWins != null ? percent(score.documentWins / score.nSequences) : "--", "mono");
+      }
+      cell(row, number(score.nSequences), "mono"); body.appendChild(row);
+    });
     table.appendChild(body); wrap.appendChild(table); section.appendChild(wrap); return section;
   }
   function historyShardRow(item, index, detailKey) {
@@ -86,7 +114,9 @@
     [["SAMPLES", run.samples, run.samplesTitle], ["EARLY STOP", run.earlyStopLabel, "Whether evaluation stopped before all planned samples"]].forEach(function(entry) { var group = document.createElement("div"), label = document.createElement("dt"), value = document.createElement("dd"); label.textContent = entry[0]; value.textContent = entry[1]; value.title = entry[2]; group.appendChild(label); group.appendChild(value); evaluationMetadata.appendChild(group); });
     var units = document.createElement("p");
     var lossUnit = TeutonicDashboardV1.lossUnit(item);
-    if (item.policy_version === "main4-raw-bpb") {
+    if (TeutonicDashboardV1.miniChannel(item)) {
+      units.textContent = "Losses are in bits per byte. Positive reductions favor the challenger.";
+    } else if (item.policy_version === "main4-raw-bpb") {
       units.textContent = "Improvement = king loss − challenger loss in bits/byte, weighted by document bytes.";
     } else {
       units.textContent = "Loss and reward units: " + lossUnit + (lossUnit === "bits/byte" ? " · Horizon loss: " + metric(item.avg_reference_loss, 5) + " · Reward: byte-weighted Horizon-deficit reduction" : " · Historical raw-loss reduction");
@@ -463,6 +493,7 @@
     var selected = active[0], d = selected ? selected.dashboard : (sources.find(function (source) { return source.key === "main"; }) || {}).dashboard || {}, ev = d.current_eval;
     var service = d.service_status || {}, card = el("eval-card"), provisionalNode = el("eval-provisional"), coldkeyNode = el("eval-coldkey");
     var mini = selected && /^mini[1-4]$/.test(selected.key);
+    if (el("eval-mini")) el("eval-mini").hidden = true;
     var tokenProgress = mini && finite(ev.percent) > 0;
     el("eval-progress").parentElement.hidden = !!mini && !tokenProgress;
     coldkeyNode.hidden = !ev;
@@ -480,7 +511,7 @@
     if (pct == null && finite(ev.total) > 0) pct = finite(ev.progress) / finite(ev.total) * 100;
     pct = Math.max(0, Math.min(100, pct || 0));
     var provisional = TeutonicDashboardV1.currentEvaluationPresentation(ev);
-    provisionalNode.hidden = mini && !provisional.available; text("eval-mu-hat", metric(provisional.muHat)); text("eval-lcb", metric(provisional.lcb)); text("eval-delta", metric(provisional.threshold));
+    provisionalNode.hidden = !!mini; text("eval-mu-hat", metric(provisional.muHat)); text("eval-lcb", metric(provisional.lcb)); text("eval-delta", metric(provisional.threshold));
     text("eval-lcb-meta", provisional.available ? number(provisional.sequences) + " PAIRED · " + number(provisional.bootstraps) + " BOOTSTRAPS · UPDATES AT 10% OF PAIRED SCORING" : "WAITING FOR FIRST 10% OF PAIRED SCORING");
     card.dataset.active = "true";
     hotkeyText("eval-title", selected.key.toUpperCase() + " · HOTKEY ", ev.hotkey, 16, 8); el("eval-title").title = ev.hotkey || "";
@@ -495,6 +526,7 @@
     var phase = Object.hasOwn(labels, ev.stage) ? labels[ev.stage] : [String(ev.stage || "PROCESSING").replaceAll("_", " "), ""];
     el("eval-meta").title = ev.model_digest || "";
     if (mini) {
+      if (ev.mini_progress && ev.progress > 0 && el("eval-mini")) renderMiniProgress(selected.key, ev);
       // The sampler stops on scored tokens, so the document total is unknown.
       var docs = number(ev.progress) + (ev.progress === 1 ? " DOCUMENT" : " DOCUMENTS") + " SCORED";
       var tokenLabel = pct === 100 ? "100%" : pct < 0.1 ? "<0.1%" : Math.min(pct, 99.9).toFixed(1) + "%";
@@ -505,6 +537,36 @@
     }
     text("eval-stage", phase[0]);
     text("eval-percent", pct.toFixed(0) + "% · " + number(ev.progress) + "/" + number(ev.total) + phase[1]); el("eval-progress").style.width = pct + "%";
+  }
+  function renderMiniProgress(key, ev) {
+    var p = ev.mini_progress, docs = ev.progress, combined = key === "mini4";
+    var info = ["PROVISIONAL", number(p.paired_tokens) + " / " + number(p.target_tokens) + " PAIRED TOKENS"];
+    if (combined) info.push("ONE OF THREE RULES REQUIRED");
+    if (key !== "mini3") {
+      info.push(p.checkpoint_documents ? number(p.bootstraps) + " BOOTSTRAPS · BPB UPDATES EVERY 10%" : "FIRST BPB ESTIMATE AT 10%");
+    }
+    el("eval-mini").hidden = false;
+    text("eval-mini-info", info.join(" · "));
+    var showWins = (combined || key === "mini3") && Number.isInteger(p.wins) && Number.isInteger(p.ties);
+    el("eval-wins").hidden = !showWins;
+    if (showWins) {
+      var rate = (100 * p.wins / docs).toFixed(2);
+      text("eval-win-count", number(p.wins));
+      text("eval-win-rate", (rate === "60.00" && 5 * p.wins < 3 * docs ? "<60" : rate) + "%");
+      text("eval-win-meta", number(docs) + " SCORED · " + number(p.ties) + " TIED · TIES COUNT AS NON-WINS");
+    }
+    ["horizon", "raw"].forEach(function (rule) {
+      var id = "eval-" + rule, mean = p[rule + "_mu_hat"], lcb = p[rule + "_lcb"];
+      var visible = (combined || key === (rule === "horizon" ? "mini1" : "mini2"))
+        && p.checkpoint_documents > 0 && Number.isFinite(mean) && Number.isFinite(lcb) && Number.isFinite(p.threshold);
+      el(id).hidden = !visible;
+      if (!visible) return;
+      text(id + "-mean", metric(mean));
+      text(id + "-lcb", metric(lcb));
+      text(id + "-required", "> " + metric(p.threshold, 2));
+      var eligible = rule === "horizon" ? number(p.horizon_documents) + " ELIGIBLE · " : "";
+      text(id + "-meta", eligible + number(p.checkpoint_documents) + " DOCS AT CHECKPOINT");
+    });
   }
   function renderSharedEvaluation() { renderQueue(); renderEvaluation(); }
   function scheduleSharedRender() {
@@ -547,6 +609,22 @@
     if (stale.length) notes.push("SHOWING LAST PUBLICATION: " + stale.join(", "));
     text(id, notes.join(" · ")); el(id).hidden = !notes.length;
   }
+  function historyScoreCells(tr, item) {
+    var channel = TeutonicDashboardV1.miniChannel(item), rules = item.mini_rules || {};
+    if (channel === 3 || channel === 4) {
+      var doc = rules.document_wins;
+      var score = doc ? (100 * doc.wins / doc.documents).toFixed(3) + "% DOC WINS" : "--";
+      if (channel === 4 && Object.keys(rules).length === 3) {
+        score = Object.values(rules).filter(function (rule) { return rule.accepted; }).length + "/3 RULES PASSED";
+      }
+      cell(tr, score);
+      cell(tr, channel === 4 && rules.raw_bpb && rules.horizon_deficit
+        ? "H " + metric(rules.horizon_deficit.lcb) + " · RAW " + metric(rules.raw_bpb.lcb) : "--");
+      return;
+    }
+    cell(tr, metric(item.mu_hat) + " " + TeutonicDashboardV1.lossUnit(item));
+    cell(tr, metric(item.lcb));
+  }
   function renderHistory() {
     if (historyRenderTimer != null) clearTimeout(historyRenderTimer);
     historyRenderTimer = null;
@@ -570,7 +648,7 @@
     var toggle = el("history-errors-toggle"); toggle.textContent = historyShowErrors ? "HIDE ERRORS" : "SHOW ERRORS"; toggle.setAttribute("aria-pressed", historyShowErrors ? "true" : "false");
     if (!rows.length) return emptyRow(body, 11, view.errorCount && !historyShowErrors ? "NO NON-ERROR EVALUATIONS — ERRORS HIDDEN" : "NO EVALUATIONS YET"); clear(body);
     var fragment = document.createDocumentFragment();
-    rows.forEach(function (item, index) { var detailKey = item.competition + "-" + historyDetailKey(item, index), tr = document.createElement("tr"); cell(tr, item.competition.toUpperCase()); cell(tr, item.uid); cell(tr, identity(item), "", item.challenger_repo || item.challenge_id); hotkeyCell(tr, item.hotkey); coldkeyCell(tr, item.coldkey); cell(tr, TeutonicDashboardV1.verdictLabel(item.verdict), "verdict " + (item.verdict || ""), item.error_message); cell(tr, metric(item.mu_hat) + " " + TeutonicDashboardV1.lossUnit(item)); cell(tr, metric(item.lcb)); cell(tr, metric(item.avg_king_loss, 4)); cell(tr, metric(item.avg_challenger_loss, 4)); var when = age(item.timestamp) + (finite(item.wall_time_s) == null ? "" : " (" + metric(item.wall_time_s, 0) + "S)"); cell(tr, when, "", date(item.timestamp)); fragment.appendChild(tr); makeHistoryRowExpandable(tr, item, index, detailKey); });
+    rows.forEach(function (item, index) { var detailKey = item.competition + "-" + historyDetailKey(item, index), tr = document.createElement("tr"); cell(tr, item.competition.toUpperCase()); cell(tr, item.uid); cell(tr, identity(item), "", item.challenger_repo || item.challenge_id); hotkeyCell(tr, item.hotkey); coldkeyCell(tr, item.coldkey); cell(tr, TeutonicDashboardV1.verdictLabel(item.verdict), "verdict " + (item.verdict || ""), item.error_message); historyScoreCells(tr, item); cell(tr, metric(item.avg_king_loss, 4)); cell(tr, metric(item.avg_challenger_loss, 4)); var when = age(item.timestamp) + (finite(item.wall_time_s) == null ? "" : " (" + metric(item.wall_time_s, 0) + "S)"); cell(tr, when, "", date(item.timestamp)); fragment.appendChild(tr); makeHistoryRowExpandable(tr, item, index, detailKey); });
     body.appendChild(fragment);
   }
   function renderReigns() {
@@ -907,7 +985,10 @@
     }
     cell(row, budget);
     cell(row, state.hasKing ? "OWN KING" : ["main4", "mix10"].includes(state.key) ? "PINNED MAIN3 KING" : ["mix08", "mix09"].includes(state.key) ? "PINNED 5EEZ-V9" : state.key === "mix07" ? "PINNED MIX05 KING" : /^mini[1-4]$/.test(state.key) ? "CHANNEL SEED" : "PINNED MAIN KING");
-    cell(row, manifest ? "> " + metric(manifest.delta_threshold, 5) + " " + (manifest.loss_unit || "nats/token") : "--");
+    var requirement = manifest ? "LCB > " + metric(manifest.delta_threshold, 5) + " " + (manifest.loss_unit || "nats/token") : "--";
+    if (state.key === "mini3") requirement = "≥ 60% DOC WINS";
+    if (state.key === "mini4") requirement = "HORIZON OR RAW " + requirement + " OR ≥ 60% DOC WINS";
+    cell(row, requirement);
     datasetCell(row, "MANIFEST", "", state.prefix + "datasets/manifest.json");
   }
   async function loadSpecialistDataset(state) {

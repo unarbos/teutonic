@@ -235,6 +235,23 @@ assert.deepStrictEqual(
     }
 );
 assert.strictEqual(dashboard.decisionPresentation({ verdict: "error" }).kind, "error");
+const miniRules = {
+    horizon_deficit: {accepted: false, lcb: 0.01, delta_threshold: 0.01, n_scoring_sequences: 0},
+    raw_bpb: {accepted: true, lcb: 0.012, delta_threshold: 0.01},
+    document_wins: {accepted: true, wins: 3, documents: 5, required_fraction: 0.6, ties: 1}
+};
+function miniReason(channel, accepted, rules = miniRules) {
+    return dashboard.decisionPresentation({policy_version: "teutonic-mini-channel" + channel + "-v1",
+        accepted, mini_rules: rules, lcb: null, delta: null});
+}
+assert.match(miniReason(1, false).summary, /HORIZON DEFICIT LCB 0.010000 ≤ 0.010000 BPB/);
+assert.match(miniReason(2, true).summary, /RAW BPB LCB 0.012000 > 0.010000 BPB/);
+assert.match(miniReason(3, true).summary, /3 \/ 5 · 60.000% ≥ 60% · 1 TIED/);
+assert.doesNotMatch(miniReason(3, true).summary, /LCB/);
+assert.match(miniReason(3, false, {}).summary, /UNAVAILABLE/);
+assert.match(miniReason(4, true).summary, /PASSED RAW BPB \+ DOCUMENT WINS/);
+assert.match(miniReason(4, true).detail, /HORIZON DEFICIT.*RAW BPB.*DOCUMENT WINS/);
+assert.doesNotMatch(dashboard.decisionPresentation({accepted:true, lcb:null, delta:null}).summary, /LCB/);
 
 const invalid = base();
 invalid.schema_version = 2;

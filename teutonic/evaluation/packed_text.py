@@ -220,7 +220,12 @@ def category_targets(mix):
 
 
 def effective_token_budget(mix):
-    return sum(target for category, targets in category_targets(mix)
+    return effective_target_tokens(category_targets(mix))
+
+
+def effective_target_tokens(allocations):
+    """Count only the length buckets that the sampler will actually use."""
+    return sum(target for category, targets in allocations
                for bucket, target in zip(BUCKETS, targets, strict=True)
                if bucket[0] not in category.get("empty_buckets", [])
                and bucket[0] not in category.get("small_buckets", []))

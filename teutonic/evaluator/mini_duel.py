@@ -1,6 +1,7 @@
 """MAIN4 document sampling and independent TP1 replicas for mini channels."""
 
 import json
+import logging
 import math
 import os
 import re
@@ -14,6 +15,8 @@ from threading import Lock
 from teutonic.evaluation.packed_text import (
     DatasetReader,
     PackedDataset,
+    effective_target_tokens,
+    effective_token_budget,
     read_client,
     resolve_catalog,
 )
@@ -180,6 +183,25 @@ def mini_snapshots(channel_id, king, challenger):
     return snapshots
 
 
+def _bpb_progress(verdict, n_bootstrap):
+    """Public metrics for one frozen prefix of the paired document stream."""
+    rules = verdict["rules"]
+    metrics = {}
+    for key, prefix in (("horizon_deficit", "horizon"), ("raw_bpb", "raw")):
+        if key in rules:
+            rule = rules[key]
+            metrics.update(
+                checkpoint_documents=verdict["n_sequences"],
+                bootstraps=n_bootstrap,
+                threshold=rule["delta_threshold"],
+            )
+            metrics[f"{prefix}_mu_hat"] = rule["mu_hat"]
+            metrics[f"{prefix}_lcb"] = rule["lcb"]
+            if prefix == "horizon":
+                metrics["horizon_documents"] = rule["n_scoring_sequences"]
+    return metrics
+
+
 def run_mini_duel(base, req, channel_id, king, challenger, on_phase, check):
     snapshots = mini_snapshots(channel_id, king, challenger)
     backend = os.environ.get("TEUTONIC_TOKENIZER_BACKEND", "gigatoken")
@@ -198,9 +220,44 @@ def run_mini_duel(base, req, channel_id, king, challenger, on_phase, check):
         parent = reader.json(mix["parent_mix"])
         targets = shared_targets(mix, parent, mix["token_budget"])
         mix = parent
+    target_tokens = (
+        effective_target_tokens(targets) if targets is not None else effective_token_budget(mix)
+    )
     summaries, documents = [], []
+    paired_tokens = 0
+    metrics = {}
+    checkpoint = None
+    next_decile = 1
+
+    def report_progress(info, *, finished=False):
+        # A worker's counters cover a single replica. Keep the last paired batch
+        # progress during scoring and context reloads. Whole documents can overshoot.
+        percent = min(99.9, 100 * paired_tokens / target_tokens) if target_tokens else 0.0
+        on_phase(
+            {
+                **info,
+                "channel_id": channel_id,
+                "completed_sequences": len(documents),
+                "mini_progress": {
+                    **metrics, "paired_tokens": paired_tokens, "target_tokens": target_tokens,
+                },
+                "percent": 100.0 if finished else percent,
+            }
+        )
+
     losses = {role: [] for role in snapshots}
     counts = {role: [] for role in snapshots}
+    sizes = []
+
+    def compare(n):
+        # Lists only grow. Take the same immutable prefix for every role, even
+        # when the next batch has already finished on the GPUs.
+        return mini_verdict(
+            channel_id, losses["king"][:n], losses["challenger"][:n], sizes[:n],
+            reference_nll=losses["horizon"][:n] if horizon else None,
+            bootstrap_seed=req.bootstrap_seed, alpha=req.alpha, n_bootstrap=req.n_bootstrap,
+        )
+
     wait_for_gpu_release(base._gpu_ids)
     runtime = runtime_identity()
     with tempfile.TemporaryDirectory(dir=base.SHARD_CACHE_DIR) as directory, ExitStack() as stack:
@@ -232,8 +289,9 @@ def run_mini_duel(base, req, channel_id, king, challenger, on_phase, check):
         )
         groups = stack.enter_context(prefetched_text_batches(dataset, batches))
         reads = stack.enter_context(ThreadPoolExecutor(16))
+        previews = stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="mini-preview"))
         score, reports = stack.enter_context(
-            mini_pool(snapshots, base._gpu_ids, directory, runtime, on_phase, limits, channel_id)
+            mini_pool(snapshots, base._gpu_ids, directory, runtime, report_progress, limits, channel_id)
         )
         for group in groups:
             check()
@@ -242,13 +300,33 @@ def run_mini_duel(base, req, channel_id, king, challenger, on_phase, check):
             tokens = {"king": mini, "challenger": mini}
             if horizon:
                 tokens["horizon"] = horizon.encode(texts)
-            for role, result in score(group, tokens).items():
+            batch = score(group, tokens)
+            for role, result in batch.items():
                 losses[role].extend(result)
                 counts[role].extend(len(row) - 1 for row in tokens[role])
             documents.extend(group)
-            on_phase(
-                {"phase": "mini_scoring", "completed_sequences": len(documents), "channel_id": channel_id}
-            )
+            sizes.extend(d.byte_length for d in group)
+            # Both competitors scored the same tokens. Count each target once,
+            # excluding the first token and any separate Horizon tokenization.
+            paired_tokens += sum(len(row) - 1 for row in mini)
+            if channel_id in (3, 4):
+                for k, c in zip(batch["king"], batch["challenger"], strict=True):
+                    metrics["wins"] = metrics.get("wins", 0) + int(c < k)
+                    metrics["ties"] = metrics.get("ties", 0) + int(c == k)
+            # At most one CPU bootstrap in flight. Never queue stale checkpoints
+            # or let an optional preview failure decide the duel.
+            if checkpoint is not None and checkpoint.done():
+                try:
+                    metrics.update(_bpb_progress(checkpoint.result(), req.n_bootstrap))
+                except Exception:
+                    logging.getLogger(__name__).exception("MINI preview unavailable")
+                checkpoint = None
+            if (channel_id != 3 and checkpoint is None and paired_tokens < target_tokens
+                    and paired_tokens * 10 >= next_decile * target_tokens):
+                checkpoint = previews.submit(compare, len(documents))
+                next_decile = paired_tokens * 10 // target_tokens + 1
+            report_progress({"phase": "mini_scoring"})
+        report_progress({"phase": "mini_finalizing"}, finished=True)
         metadata = sampling_metadata(documents, summaries)
         receipt = sample_receipt(dataset, documents)
     scored_targets = {
@@ -256,17 +334,10 @@ def run_mini_duel(base, req, channel_id, king, challenger, on_phase, check):
     }
     if scored_targets != {role: sum(values) for role, values in counts.items()}:
         raise ValueError("GPU scored-target counts disagree with the role tokenizers")
-    sizes = [d.byte_length for d in documents]
-    verdict = mini_verdict(
-        channel_id,
-        losses["king"],
-        losses["challenger"],
-        sizes,
-        reference_nll=losses.get("horizon"),
-        bootstrap_seed=req.bootstrap_seed,
-        alpha=req.alpha,
-        n_bootstrap=req.n_bootstrap,
-    )
+    verdict = compare(len(documents))
+    if channel_id != 3:
+        metrics.update(_bpb_progress(verdict, req.n_bootstrap))
+        report_progress({"phase": "mini_finalizing"}, finished=True)
     samples = {
         "documents": [asdict(d) for d in documents],
         "king_nll": losses["king"],

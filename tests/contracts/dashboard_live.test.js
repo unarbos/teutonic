@@ -63,4 +63,32 @@ assert.equal(el("eval-progress").parentElement.hidden, false);
 assert.equal(el("eval-progress").style.width, "15.26%");
 renderCard({key: "mini4", percent: 100});
 assert.equal(el("eval-percent").textContent, "100% OF TOKEN TARGET · 2816 DOCUMENTS SCORED");
+assert.equal(el("eval-mini").hidden, true);
+const tokens = {paired_tokens: 12000, target_tokens: 60000};
+const mini = {...tokens, wins: 3, ties: 1, checkpoint_documents: 4, bootstraps: 1000,
+    horizon_documents: 0, horizon_mu_hat: 0, horizon_lcb: 0,
+    raw_mu_hat: 0.02, raw_lcb: -0.003, threshold: 0.01};
+for (const key of ["mini4", "mini1", "mini2", "mini3"]) {
+    renderCard({key, progress: 5, percent: 20, mini_progress: mini});
+    assert.equal(el("eval-provisional").hidden, true);
+    assert.equal(el("eval-mini").hidden, false);
+    assert.equal(el("eval-wins").hidden, !["mini3", "mini4"].includes(key));
+    assert.equal(el("eval-raw").hidden, !["mini2", "mini4"].includes(key));
+    assert.equal(el("eval-horizon").hidden, !["mini1", "mini4"].includes(key));
+    assert.match(el("eval-mini-info").textContent, /PROVISIONAL.*12000 \/ 60000/);
+    assert.equal(el("eval-mini-info").textContent.includes("BOOTSTRAPS"), key !== "mini3");
+}
+assert.equal(el("eval-win-rate").textContent, "60.00%");
+assert.match(el("eval-win-meta").textContent, /5 SCORED · 1 TIED/);
+assert.match(el("eval-horizon-meta").textContent, /0 ELIGIBLE · 4 DOCS/);
+assert.equal(el("eval-raw-lcb").textContent, "-0.003");
+assert.equal(el("eval-raw-required").textContent, "> 0.01");
+renderCard({key: "mini4", percent: 5, mini_progress: {...tokens, wins: 0, ties: 0}});
+assert.equal(el("eval-raw").hidden, true);
+assert.equal(el("eval-wins").hidden, false);
+assert.equal(el("eval-win-rate").textContent, "0.00%");
+assert.match(el("eval-mini-info").textContent, /FIRST BPB ESTIMATE AT 10%/);
+renderCard({key: "main4"});
+assert.equal(el("eval-mini").hidden, true);
+assert.equal(el("eval-provisional").hidden, false);
 console.log("dashboard live contract tests passed");

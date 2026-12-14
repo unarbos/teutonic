@@ -63,3 +63,13 @@
 @media(max-width:640px){.dataset-panels{gap:10px;margin-top:10px}}
 
 #eval-coldkey{ text-transform: none; }
+
+#eval-mini-info{margin:14px 0 0;font:10px/1.5 var(--mono)}
+#eval-mini .eval-provisional{margin-top:6px;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,2fr)}
+@media(max-width:760px){
+  #eval-mini .eval-provisional{grid-template-columns:repeat(3,minmax(0,1fr))}
+  #eval-mini .eval-provisional-meta{grid-column:1/-1;border-top:1px dotted var(--faint);text-align:left}
+  #eval-mini .eval-provisional>span{padding:7px 5px}
+  #eval-mini .eval-provisional strong{font-size:clamp(10px,3vw,15px)}
+  .progress-meta{flex-wrap:wrap;gap:4px}
+}

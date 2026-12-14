@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .categories import DEFAULT_RULES_PATH, FLAT, category_of, load_rules
+from .mini_channels import POLICIES
 from .reference_policy import ACTIVE_POLICY_VERSION, RAW_BPB_POLICY_VERSION
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -37,7 +38,7 @@ def _shard_category(source: str, reference: Any) -> str | None:
 
 
 def category_scores_from_samples(
-    samples: Any, dataset_identity: Any, shards_used: Any = None
+    samples: Any, dataset_identity: Any, shards_used: Any = None, *, policy_version=None
 ) -> dict[str, dict[str, int | float]]:
     """Aggregate actual scored tokens, including early-stopped prefixes.
 
@@ -46,6 +47,10 @@ def category_scores_from_samples(
     """
     if not isinstance(samples, Mapping):
         return {}
+    # MINI stores paired NLLs without the packed-document format marker.
+    for channel, policy in POLICIES.items():
+        if policy_version == policy:
+            return _packed_category_scores(samples, channel)
     if samples.get("format") == "packed-document-losses":
         return _packed_category_scores(samples)
     columns = [
@@ -142,10 +147,12 @@ def category_scores_from_samples(
     }
 
 
-def _packed_category_scores(samples):
+def _packed_category_scores(samples, mini_channel=None):
     # Older saved samples lack the new policy marker and keep their old denominator.
-    skip_both_zero = samples.get("scoring_policy") == ACTIVE_POLICY_VERSION
-    raw = samples.get("scoring_policy") == RAW_BPB_POLICY_VERSION
+    skip_both_zero = (mini_channel in (1, 4) if mini_channel
+                      else samples.get("scoring_policy") == ACTIVE_POLICY_VERSION)
+    raw = (mini_channel in (2, 3) if mini_channel
+           else samples.get("scoring_policy") == RAW_BPB_POLICY_VERSION)
     columns = [samples.get(key) for key in ("documents", "king_nll", "challenger_nll")]
     if not raw:
         columns.append(samples.get("reference_nll"))
@@ -154,6 +161,7 @@ def _packed_category_scores(samples):
     if not columns[0] or any(len(column) != len(columns[0]) for column in columns):
         return {}
     totals = {}
+    wins = {}
     for document, king, challenger, *reference_loss in zip(*columns, strict=True):
         if not isinstance(document, Mapping):
             return {}
@@ -168,6 +176,8 @@ def _packed_category_scores(samples):
         ):
             return {}
         label = dataset if dataset == category else f"{dataset}/{category}"
+        if mini_channel in (3, 4):
+            wins[label] = wins.get(label, 0) + int(challenger < king)
         total = totals.setdefault(label, [0, 0, 0, 0, 0, 0, 0, 0])
         total[0] += 1
         total[1] += weight
@@ -185,6 +195,9 @@ def _packed_category_scores(samples):
             total[6] += 1
             total[7] += weight
     return {label: {"n_sequences": count, "n_bytes": weight, "loss_unit": "bits/byte",
+                    **({"document_wins": wins[label]} if label in wins else {}),
+                    **({"raw_bpb_delta": round((king - challenger) / weight, 6)}
+                       if mini_channel == 4 else {}),
                     **({} if raw else {"avg_reference_loss": round(reference / weight, 6)}),
                     "avg_king_loss": round(king / weight, 6),
                     "avg_challenger_loss": round(challenger / weight, 6),
