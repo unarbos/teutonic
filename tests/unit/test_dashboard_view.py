@@ -546,6 +546,37 @@ class DashboardStorageTests(unittest.TestCase):
 
 
 class DashboardServiceTests(unittest.TestCase):
+    def test_mini_genesis_never_inherits_shared_hotkey_emissions(self):
+        class PayoutMarket:
+            def fetch_payouts(self, hotkeys, *, now):
+                return {"shared": 108.0}
+
+        service = DashboardViewService(None, None, market_client=PayoutMarket())
+        unpaid = {"weight": 0.0, "alpha_per_hour": 0.0, "usd_per_hour": 0.0}
+        seed = {"hotkey": "shared", "reign_number": 0}
+        for competition in ("mini1", "mini2", "mini3", "mini4"):
+            with self.subTest(competition=competition):
+                stale = {"weight": None, "alpha_per_hour": 108.0, "usd_per_hour": 286.69}
+                candidate = {
+                    "chain": {"competition": competition},
+                    "king": seed.copy(),
+                    "king_payout": stale.copy(),
+                    "king_chain": [{**seed, **stale}],
+                }
+                service._apply_payouts(candidate, now=NOW)
+                self.assertEqual(candidate["king_payout"], unpaid)
+                self.assertEqual(candidate["king_chain"][0], {**seed, **unpaid})
+
+                winner = {"hotkey": "shared", "reign_number": 1}
+                candidate["king"] = winner
+                candidate["king_payout"] = {"weight": 0.125}
+                candidate["king_chain"].append(winner.copy())
+                service._apply_payouts(candidate, now=NOW)
+                self.assertEqual(candidate["king_chain"][0], {**seed, **unpaid})
+                self.assertEqual(candidate["king_chain"][1]["alpha_per_hour"], 108.0)
+                self.assertEqual(candidate["king_payout"]["alpha_per_hour"], 108.0)
+                self.assertEqual(candidate["king_payout"]["weight"], 0.125)
+
     def test_chain_emissions_populate_hourly_alpha_and_usd_payouts(self):
         class PayoutMarket:
             def fetch_payouts(self, hotkeys, *, now):

@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
+from teutonic.evaluation.mini_channels import SEEDS
+
 from .contracts import canonical_dashboard_json, canonical_dataset_manifest_json
 from .market import select_market
 
@@ -39,15 +41,23 @@ class DashboardViewService:
         )
 
     def _apply_payouts(self, payload, *, now: datetime) -> None:
+        targets = [(row, row) for row in payload.get("king_chain") or []]
+        if payload.get("king"):
+            targets.append((payload["king"], payload["king_payout"]))
+        # MINI genesis models share a hotkey but never own a reward slot.
+        # Exclude the reign, not the hotkey, which can later win a real duel.
+        if payload.get("chain", {}).get("competition") in SEEDS:
+            for identity, payout in targets:
+                if identity.get("reign_number") == 0:
+                    payout.update(weight=0.0, alpha_per_hour=0.0, usd_per_hour=0.0)
+            targets = [(row, payout) for row, payout in targets if row.get("reign_number") != 0]
         fetch_payouts = getattr(self.market_client, "fetch_payouts", None)
-        if not callable(fetch_payouts):
+        if not targets or not callable(fetch_payouts):
             return
-        rows = payload.get("king_chain") or []
-        king = payload.get("king") or {}
         hotkeys = list(
             dict.fromkeys(
                 row.get("hotkey")
-                for row in [*rows, king]
+                for row, _ in targets
                 if isinstance(row.get("hotkey"), str) and row["hotkey"]
             )
         )
@@ -72,12 +82,8 @@ class DashboardViewService:
             )
             return alpha, usd
 
-        for row in rows:
-            row["alpha_per_hour"], row["usd_per_hour"] = values(row.get("hotkey"))
-        if king:
-            alpha, usd = values(king.get("hotkey"))
-            payload["king_payout"]["alpha_per_hour"] = alpha
-            payload["king_payout"]["usd_per_hour"] = usd
+        for identity, payout in targets:
+            payout["alpha_per_hour"], payout["usd_per_hour"] = values(identity.get("hotkey"))
 
     def publish_once(self, *, now: datetime | None = None):
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
