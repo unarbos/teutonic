@@ -91,4 +91,19 @@ assert.match(el("eval-mini-info").textContent, /FIRST BPB ESTIMATE AT 10%/);
 renderCard({key: "main4"});
 assert.equal(el("eval-mini").hidden, true);
 assert.equal(el("eval-provisional").hidden, false);
+const historyCells = app.slice(app.indexOf("  function historyScoreCells("), app.indexOf("  function renderHistory()"));
+function mini4Lcb(raw, horizon) {
+    const cells = [];
+    require("node:vm").runInNewContext(historyCells + "\nhistoryScoreCells(null, item);", {
+        item: {policy_version: "teutonic-mini-channel4-v1", mini_rules: {
+            raw_bpb: {lcb: raw}, horizon_deficit: {lcb: horizon}
+        }},
+        TeutonicDashboardV1: api, cell: (_, value) => cells.push(value), metric: value => value.toFixed(6)
+    });
+    return cells[1];
+}
+assert.equal(mini4Lcb(3.288364, 3.288205), "3.288364");
+assert.equal(mini4Lcb(-0.2, -0.1), "-0.100000");
+assert.equal(mini4Lcb(0, 0), "0.000000");
+assert.equal(mini4Lcb(null, -0.1), "--");
 console.log("dashboard live contract tests passed");

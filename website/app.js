@@ -618,8 +618,12 @@
         score = Object.values(rules).filter(function (rule) { return rule.accepted; }).length + "/3 RULES PASSED";
       }
       cell(tr, score);
-      cell(tr, channel === 4 && rules.raw_bpb && rules.horizon_deficit
-        ? "H " + metric(rules.horizon_deficit.lcb) + " · RAW " + metric(rules.raw_bpb.lcb) : "--");
+      var raw = rules.raw_bpb?.lcb, horizon = rules.horizon_deficit?.lcb;
+      if (channel === 4 && Number.isFinite(raw) && Number.isFinite(horizon)) {
+        cell(tr, metric(Math.max(raw, horizon)), "", "Higher of the raw BPB and Horizon deficit LCBs");
+      } else {
+        cell(tr, "--");
+      }
       return;
     }
     cell(tr, metric(item.mu_hat) + " " + TeutonicDashboardV1.lossUnit(item));
