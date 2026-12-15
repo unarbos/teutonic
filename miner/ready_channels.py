@@ -7,6 +7,7 @@ from async_substrate_interface.errors import StorageFunctionNotFound
 
 from teutonic.access.channel_ready import channel_writes, paid_ready_signals
 from teutonic.access.contracts import ReadySignal
+from teutonic.access.crypto import decode_ss58_public_key
 from teutonic.competitions import (
     ACTIVATION_CHANNEL,
     READY_CHANNELS,
@@ -27,7 +28,22 @@ def burn_rao(text):
     return amount
 
 
+def _owner_address(value):
+    decode_ss58_public_key(value)
+    return value
+
+
+def add_proxy_arg(parser):
+    parser.add_argument(
+        "--proxy-for",
+        type=_owner_address,
+        metavar="OWNER_SS58",
+        help="sign channel writes with the local delegate wallet for this registered hotkey owner",
+    )
+
+
 def add_ready_args(parser):
+    add_proxy_arg(parser)
     parser.add_argument(
         "--competition",
         "--channel",
@@ -117,14 +133,20 @@ def finalized_commitment(subtensor, state, *, include_legacy_ready=True):
     return legacy if legacy.startswith("r2activate:") else ""
 
 
-def post_channel_commitment(subtensor, wallet, state, payload, channel, cap):
+def post_channel_commitment(subtensor, wallet, state, payload, channel, cap, *, proxy_for=None):
     substrate = subtensor.substrate
+    if proxy_for is not None or channel != ACTIVATION_CHANNEL:
+        head = substrate.get_chain_finalised_head()
+    if proxy_for is not None:
+        owner = substrate.query("SubtensorModule", "Owner", [state.hotkey], block_hash=head)
+        if getattr(owner, "value", owner) != proxy_for:
+            raise RuntimeError("--proxy-for does not match the finalized hotkey owner")
     if channel != ACTIVATION_CHANNEL:
         price = substrate.runtime_call(
             "SubnetRegistrationRuntimeApi",
             "get_commit_burn",
             [state.netuid, 0, channel],
-            block_hash=substrate.get_chain_finalised_head(),
+            block_hash=head,
         )
         price = getattr(price, "value", price)
         if not price or not 0 < price["burn"] <= cap:
@@ -142,6 +164,12 @@ def post_channel_commitment(subtensor, wallet, state, payload, channel, cap):
             "info": {"fields": [[{f"Raw{len(raw)}": raw}]]},
         },
     )
+    if proxy_for is not None:
+        call = substrate.compose_call(
+            call_module="Proxy",
+            call_function="proxy",
+            call_params={"real": proxy_for, "force_proxy_type": None, "call": call},
+        )
     tx = substrate.create_signed_extrinsic(call=call, keypair=wallet.coldkey)
     receipt = substrate.submit_extrinsic(tx, wait_for_inclusion=True, wait_for_finalization=True)
     if not receipt.is_success:
@@ -155,4 +183,9 @@ def post_channel_commitment(subtensor, wallet, state, payload, channel, cap):
         (ch, data, hotkey, idx) == (channel, payload, state.hotkey, receipt.extrinsic_idx)
         for ch, data, hotkey, idx, _ in writes
     ):
+        if proxy_for is not None:
+            raise RuntimeError(
+                "proxy write could not be verified. Check ProxyExecuted and CommitmentBurned "
+                f"at {receipt.block_hash} extrinsic {receipt.extrinsic_idx} before retrying"
+            )
         raise RuntimeError("finalized write has no matching channel commitment receipt")

@@ -22,7 +22,7 @@ from miner.common import (
     wallet_from_args,
     write_json,
 )
-from miner.ready_channels import add_ready_args, finalized_commitment, ready_cap
+from miner.ready_channels import add_proxy_arg, add_ready_args, finalized_commitment, ready_cap
 from teutonic.access.contracts import ReadySignal
 from teutonic.config import DEFAULT_MAILBOX_PUBLIC_BASE_URL
 
@@ -244,6 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
         "register", help="register if needed and commit mailbox activation"
     )
     add_selection_argument(registration)
+    add_proxy_arg(registration)
     registration.add_argument("--wallet-name")
     registration.add_argument("--hotkey-name")
     registration.add_argument("--network")
@@ -346,6 +347,8 @@ def run_register(
     ]
     if args.check_only:
         command.append("--check-only")
+    if args.proxy_for:
+        command.extend(["--proxy-for", args.proxy_for])
     register.main(command)
     saved = select_saved_miner(root, selector)
     update_settings(root, active_hotkey=saved.registration.hotkey, wallet_path=str(wallet_path))
@@ -473,6 +476,8 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.command in ("ready", "submit"):
         ready_cap(args.competition, args.max_burn_tao)
         selection = ["--competition", args.competition]
+        if args.proxy_for:
+            selection.extend(["--proxy-for", args.proxy_for])
         if args.max_burn_tao is not None:
             selection.extend(["--max-burn-tao", args.max_burn_tao])
     if args.command == "ready":
@@ -486,6 +491,7 @@ def dispatch(args: argparse.Namespace) -> int:
             registration_timeout=args.registration_timeout,
             registration_tolerance="0.50",
             check_only=False,
+            proxy_for=args.proxy_for,
         )
         miner = run_register(register_args, root, settings, wallet_path)
         require_available_eligibility(miner, wallet_path)

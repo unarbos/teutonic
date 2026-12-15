@@ -1,4 +1,4 @@
-"""Verify direct paid ready writes against their finalized runtime events."""
+"""Verify direct and single-proxy channel writes against finalized runtime events."""
 
 from collections.abc import Mapping
 from hashlib import blake2b
@@ -8,33 +8,63 @@ from teutonic.competitions import ACTIVATION_CHANNEL, READY_CHANNELS
 from .contracts import ReadySignal
 
 
-def channel_writes(block, events, *, netuid):
-    extrinsics = block.get("extrinsics", ())
+def _channel_receipts(events):
+    # ProxyExecuted follows the inner burn. Keep the burn's original event position.
+    burns = {}
+    proxy_success = {}
+    rejected = set()
     for position, wrapped in enumerate(events):
         record = getattr(wrapped, "value", wrapped)
         if not isinstance(record, Mapping):
             continue
         event = record.get("event", record)
-        if not isinstance(event, Mapping) or (event.get("module_id"), event.get("event_id")) != (
-            "Commitments",
-            "CommitmentBurned",
-        ):
-            continue
         idx = record.get("extrinsic_idx")
-        if type(idx) is not int or not 0 <= idx < len(extrinsics):
+        if type(idx) is not int or not isinstance(event, Mapping):
             continue
-        receipt = event.get("attributes")
+        kind = event.get("module_id"), event.get("event_id")
+        attrs = event.get("attributes")
+        if kind == ("Commitments", "CommitmentBurned"):
+            if idx in burns:
+                rejected.add(idx)
+            burns[idx] = (position, attrs)
+        elif kind == ("Proxy", "ProxyExecuted"):
+            result = attrs.get("result") if isinstance(attrs, Mapping) else None
+            if idx in proxy_success or result not in ({"Ok": ()}, {"Ok": None}, {"Ok": []}):
+                rejected.add(idx)
+            proxy_success[idx] = position
+        elif kind == ("System", "ExtrinsicFailed"):
+            rejected.add(idx)
+    for idx, (position, receipt) in burns.items():
+        if idx not in rejected:
+            yield idx, position, receipt, proxy_success.get(idx, -1) > position
+
+
+def channel_writes(block, events, *, netuid):
+    extrinsics = block.get("extrinsics", ())
+    for idx, position, receipt, proxy_ok in _channel_receipts(events):
+        if not 0 <= idx < len(extrinsics):
+            continue
         tx = getattr(extrinsics[idx], "value", extrinsics[idx])
         if not isinstance(receipt, Mapping) or not isinstance(tx, Mapping):
             continue
-        call = tx.get("call", {})
-        if (call.get("call_module"), call.get("call_function")) != (
-            "Commitments",
-            "set_commitment_to",
-        ):
-            continue
-        args = {a["name"]: a["value"] for a in call.get("call_args", ())}
         try:
+            coldkey = tx["address"]
+            if not isinstance(coldkey, str) or not coldkey:
+                continue
+            call = tx["call"]
+            if (call.get("call_module"), call.get("call_function")) == ("Proxy", "proxy"):
+                if not proxy_ok:
+                    continue
+                proxy = {a["name"]: a["value"] for a in call["call_args"]}
+                coldkey, call = proxy["real"], proxy["call"]
+                if not isinstance(coldkey, str) or not coldkey:
+                    continue
+            if (call.get("call_module"), call.get("call_function")) != (
+                "Commitments",
+                "set_commitment_to",
+            ):
+                continue
+            args = {a["name"]: a["value"] for a in call["call_args"]}
             channel = args["channel"]
             hotkey = args["hotkey"]
             if (
@@ -44,8 +74,7 @@ def channel_writes(block, events, *, netuid):
                 or receipt["mecid"] != 0
                 or receipt["channel"] != channel
                 or receipt["hotkey"] != hotkey
-                or receipt["coldkey"] != tx["address"]
-                or not tx["address"]
+                or receipt["coldkey"] != coldkey
                 or not 0 <= receipt["tao"] <= args["max_burn"]
             ):
                 continue

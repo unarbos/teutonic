@@ -21,7 +21,7 @@ from miner.common import (
     subtensor_connection,
     wallet_from_args,
 )
-from miner.ready_channels import finalized_commitment, post_channel_commitment
+from miner.ready_channels import add_proxy_arg, finalized_commitment, post_channel_commitment
 from teutonic.access.contracts import ReadySignal
 from teutonic.access.crypto import verify_hotkey_signature
 from teutonic.competitions import ACTIVATION_CHANNEL
@@ -40,6 +40,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     )
     add_wallet_arguments(parser)
+    add_proxy_arg(parser)
     parser.add_argument("--network", default=env_or_none("TEUTONIC_NETWORK"))
     parser.add_argument(
         "--netuid",
@@ -155,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
             wallet=wallet,
         )
         if state is None:
+            if args.proxy_for:
+                raise RuntimeError(
+                    "--proxy-for requires a hotkey already registered by its owner"
+                )
             if args.check_only:
                 raise RuntimeError("hotkey is not registered at the finalized head")
             print(
@@ -191,7 +196,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = activation_signal_payload(bytes(wallet.hotkey.sign(message.encode())))
             print("Submitting signed mailbox activation commitment and waiting for finalization")
-            post_channel_commitment(subtensor, wallet, state, payload, ACTIVATION_CHANNEL, 0)
+            post_channel_commitment(
+                subtensor, wallet, state, payload, ACTIVATION_CHANNEL, 0, proxy_for=args.proxy_for
+            )
 
     print(
         f"registered hotkey={state.hotkey} uid={state.uid} "

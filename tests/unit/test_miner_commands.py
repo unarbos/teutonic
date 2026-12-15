@@ -6,6 +6,7 @@ import unittest
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import chain_config
@@ -13,6 +14,7 @@ import chain_config
 from miner.cli import (
     build_parser,
     default_chain_generation,
+    dispatch,
     eligibility_from_commitment,
     load_settings,
     remove_local_upload_auth,
@@ -23,8 +25,10 @@ from miner.cli import (
 )
 from miner.common import RegistrationState, read_json, write_json
 from miner.get_upload_auth import fetch_mailbox
+from miner.register import main as register_main
 from miner.upload_model import model_paths, validate_auth
 from teutonic.access.contracts import ready_signal_payload
+from teutonic.access.crypto import encode_ss58_public_key
 from teutonic.config import DEFAULT_MAILBOX_PUBLIC_BASE_URL
 from teutonic.credentials import registration_id
 
@@ -55,6 +59,55 @@ def registration_state() -> RegistrationState:
 
 
 class MinerCommandTests(unittest.TestCase):
+    def test_submit_forwards_proxy_owner_to_both_channel_writes(self):
+        state = registration_state()
+        owner = encode_ss58_public_key(bytes(range(32)))
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("miner.cli.check_hotkey.main"),
+            patch("miner.cli.register.main") as register,
+            patch("miner.cli.require_available_eligibility"),
+            patch("miner.cli.run_auth"),
+            patch("miner.cli.upload_model.main"),
+            patch("miner.cli.commit_ready.main", return_value=0) as ready,
+        ):
+            state.save(Path(root) / state.hotkey / "registration.json")
+            args = build_parser().parse_args(
+                [
+                    "--state-root",
+                    root,
+                    "submit",
+                    "model",
+                    "--name",
+                    "example",
+                    "--max-burn-tao",
+                    "0.2",
+                    "--channel",
+                    "MINI1",
+                    "--proxy-for",
+                    owner,
+                ]
+            )
+            self.assertEqual(dispatch(args), 0)
+            for entry in (register, ready):
+                argv = entry.call_args.args[0]
+                self.assertEqual(argv[argv.index("--proxy-for") + 1], owner)
+
+    def test_proxy_mode_cannot_register_at_delegates_expense(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("miner.register.wallet_from_args", return_value=SimpleNamespace()),
+            patch("miner.register.subtensor_connection"),
+            patch("miner.register.finalized_registration", return_value=None),
+            patch("miner.register.register_on_subnet") as register,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "already registered"):
+                register_main([
+                    "--state-dir", root, "--network", "test", "--netuid", "306",
+                    "--proxy-for", HOTKEY,
+                ])
+            register.assert_not_called()
+
     def test_mailbox_url_has_public_default_and_stable_override_precedence(self) -> None:
         with patch.dict(os.environ, {"TEUTONIC_MAILBOX_PUBLIC_BASE_URL": ""}):
             self.assertEqual(resolve_mailbox_base_url(None, {}), DEFAULT_MAILBOX_PUBLIC_BASE_URL)

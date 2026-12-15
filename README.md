@@ -164,6 +164,27 @@ teutonic-miner submit --channel MAIN4 --max-burn-tao "$MAX_BURN_TAO" \
   "$MODEL_DIR"
 ```
 
+### Submit through a coldkey proxy
+
+For an already registered hotkey, use a local delegate wallet with access to
+that Ed25519 hotkey. Set `OWNER_SS58` to the owning coldkey's public address.
+The owner must have authorized an immediate proxy that permits
+`Commitments.set_commitment_to`. The available permissions can allow other
+spending, so protect the delegate key. Keep the owner's private key offline.
+
+```bash
+teutonic-miner register --wallet-name "$DELEGATE_WALLET" --hotkey-name "$HOTKEY_NAME" \
+  --network "$NETWORK" --netuid "$NETUID" --proxy-for "$OWNER_SS58"
+teutonic-miner submit --hotkey "$HOTKEY_NAME" --channel MAIN4 \
+  --proxy-for "$OWNER_SS58" --max-burn-tao "$MAX_BURN_TAO" \
+  --name "$MODEL_NAME" "$MODEL_DIR"
+```
+
+Pass `--proxy-for` on each `register`, `ready` or `submit` invocation.
+Proxy mode skips paid subnet registration and fails if the hotkey is missing.
+Only a single `Proxy.proxy` wrapper is supported. Confirm the access controller
+supports proxy receipts before paying. An older reader can miss a paid write.
+
 ### Multiple hotkeys
 
 List saved hotkeys and select the default used when `--hotkey` is omitted:
@@ -180,7 +201,8 @@ For new submissions, select MAIN4 (channel 0, the default) or MINI1–MINI4
 (channels 1–4). All five use Bittensor mechanism 0. Both `ready` and `submit`
 accept `--channel` or `--competition`. Set `MAX_BURN_TAO` to the maximum
 commitment burn you authorize, in TAO. The registered hotkey's owning coldkey
-signs the write and pays the current burn plus the network fee. Admission requires
+pays the burn whether it signs directly or uses an authorized proxy. Network
+fees are separate. Admission requires
 a finalized positive burn receipt for the exact ready payload. Mailbox activation
 uses channel 255 with a zero burn cap. One submission per registration applies
 across the channels.

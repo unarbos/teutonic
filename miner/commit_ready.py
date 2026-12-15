@@ -95,7 +95,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("registration already committed a different model manifest or competition")
 
         print("Submitting ready commitment and waiting for finalization", flush=True)
-        post_channel_commitment(subtensor, wallet, current_state, payload, READY_CHANNELS[args.competition], cap)
+        post_channel_commitment(
+            subtensor,
+            wallet,
+            current_state,
+            payload,
+            READY_CHANNELS[args.competition],
+            cap,
+            proxy_for=args.proxy_for,
+        )
 
     remove_local_auth(state_dir)
     print(f"ready_finalized registration_id={state.registration_id}")

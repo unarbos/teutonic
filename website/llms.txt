@@ -23,7 +23,7 @@ describe the RETIRED Teutonic-I protocol. Do not follow them.
 
 Choose MAIN4 (110B) or one of MINI1–MINI4 (5B). Train a challenger that
 matches the selected channel's genesis contract. Upload it with the temporary
-credential from the validator. The owning coldkey signs and pays for the
+credential from the validator. The owning coldkey pays for the
 irreversible ready commitment under mechanism 0. The validator checks the
 finalized receipt and snapshot, then compares the challenger with the current
 king on the same sampled documents. A win transfers that channel's reward
@@ -273,6 +273,14 @@ finalized UID, and commits a signed `r2activate:v1` mailbox activation
 on mechanism 0, channel 255 with a zero burn cap. Local state lands in `.teutonic-miner/<hotkey-ss58>/`. Inspect
 with `teutonic-miner list` and `teutonic-miner status`.
 
+For a pre-registered hotkey, an authorized local delegate can sign instead.
+Use the delegate wallet with the registered Ed25519 hotkey and pass
+`--proxy-for OWNER_SS58` to each `register`, `ready` and `submit` command.
+The owner address must match the finalized hotkey owner. This mode requires
+an immediate proxy authorized for `Commitments.set_commitment_to` and never
+registers a missing hotkey. Keep the owner's private key offline and protect
+the delegate key, which may have other spending permissions.
+
 Facts that matter for strategy:
 
 - ONE SUBMISSION PER HOTKEY, PERMANENTLY. A finalized `ready` consumes the
@@ -381,8 +389,8 @@ teutonic-miner upload --hotkey h0 --name "$MODEL_NAME" /path/to/model
 teutonic-miner ready --hotkey h0 --channel "$CHANNEL" --max-burn-tao "$MAX_BURN_TAO"
 ```
 
-   The owning coldkey signs the mechanism 0 commitment for the registered
-   hotkey. The payload binds the registration ID, signed manifest digest
+   The owning coldkey signs directly or delegates through a single `Proxy.proxy`
+   call with a successful `ProxyExecuted` event. The payload binds the registration ID, signed manifest digest
    and lowercase competition key. The validator checks the finalized
    `CommitmentBurned` receipt for that write. A valid ready consumes the
    hotkey's single submission across all channels and revokes upload access.
