@@ -10,7 +10,33 @@ const chart = fs.readFileSync(path.join(root, 'horizon-history.js'), 'utf8');
 const data = JSON.parse(fs.readFileSync(path.join(root, 'horizon-history.json'), 'utf8'));
 assert.ok(!html.includes('id="king-health"'));
 assert.ok(!app.includes('king-health'));
-assert.ok(!html.includes('id="loss-history-panel"'));
+assert.ok(html.includes('id="loss-history-panel" role="tabpanel" aria-labelledby="performance-heading" hidden'));
+assert.equal((html.match(/<details class="dataset-panel"[^>]*>/g) || []).length, 2);
+assert.doesNotMatch(html, /<details class="dataset-panel"[^>]*\bopen\b/);
+const panels = {'mini-loss-panel': {hidden:false}, 'loss-history-panel': {hidden:true}, 'mini-loss-actions': {hidden:false}};
+const tabs = ['mini-loss-heading', 'performance-heading'].map((id,i) => {
+  const match = html.match(new RegExp('<button[^>]*id="' + id + '"[^>]*role="tab"[^>]*>'));
+  assert.ok(match);
+  assert.ok(match[0].includes('aria-selected="' + (i===0) + '"'));
+  return {id, attrs:{'aria-controls':match[0].match(/aria-controls="([^"]+)"/)[1]}, events:{},
+    setAttribute(k,v) {this.attrs[k]=v;}, getAttribute(k) {return this.attrs[k];},
+    addEventListener(k,fn) {this.events[k]=fn;}, focus() {this.focused=true;}};
+});
+let draws = 0;
+const switching = app.slice(app.indexOf("  var chartTabs ="),app.indexOf('  el("history-errors-toggle")'));
+vm.runInNewContext(switching, {
+  document:{querySelectorAll:()=>tabs}, el:id=>panels[id], window:{}, renderMainChart:()=>draws++
+});
+tabs[1].events.click();
+assert.ok(panels['mini-loss-panel'].hidden && panels['mini-loss-actions'].hidden);
+assert.equal(panels['loss-history-panel'].hidden,false);
+assert.equal(tabs[1].attrs['aria-selected'],'true');
+assert.equal(draws,1);
+tabs[1].events.keydown({key:'ArrowLeft',preventDefault(){}});
+assert.ok(!panels['mini-loss-panel'].hidden && !panels['mini-loss-actions'].hidden);
+assert.ok(panels['loss-history-panel'].hidden && tabs[0].focused);
+assert.equal(tabs[1].tabIndex,-1);
+assert.equal(tabs[0].tabIndex,0);
 assert.ok(!html.includes('horizon-history'));
 assert.ok(!app.includes('HorizonComparison'));
 assert.ok(html.includes('id="mini-loss-chart"'));
@@ -27,7 +53,7 @@ for (const king of data.kings) {
   assert.ok(Number.isFinite(king.king) && Number.isFinite(king.horizon));
   assert.ok(Math.abs(king.king - king.horizon - king.gap) < 1e-12);
 }
-console.log('The MINI timeline replaces the history tabs. The archived 14-king snapshot remains intact.');
+console.log('MINI and MAIN charts switch by mouse and keyboard. The archived 14-king snapshot remains intact.');
 
 const historyData = require('../../website/horizon-history-data.js');
 function winner(overrides) {

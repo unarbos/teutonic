@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Teutonic Dashboard</title>
   <link rel="icon" type="image/png" href="favicon.png">
-  <link rel="stylesheet" href="style.css?v=mini-provisional-v1">
+  <link rel="stylesheet" href="style.css?v=mix-overview-v3">
   <link rel="stylesheet" href="benchmark-layout.css?v=history-controls-v2">
   <link rel="stylesheet" href="mini-loss.css?v=kings-4">
 </head>
@@ -35,57 +35,90 @@
         <span id="king-reign">REIGN --</span>
       </div>
       <div class="dataset-panels">
-        <div class="dataset-panel" id="dataset-panel">
-          <div class="dataset-panel-head">
+        <details class="dataset-panel" id="dataset-panel">
+          <summary>
             <h2>DATASET MIX</h2>
+            <span class="mix-preview" id="inventory-preview">
+              <span>Datasets <b id="inventory-count">--</b></span>
+              <span>Est. tokens <b id="inventory-tokens">--</b></span>
+              <span>Shards <b id="inventory-shards">--</b></span>
+            </span>
+          </summary>
+          <div class="dataset-panel-head">
+            <p class="dataset-overview" id="dataset-summary" aria-live="polite">LOADING DATASET MANIFEST...</p>
             <a id="dataset-manifest-link" href="/datasets/inventory.json" target="_blank" rel="noopener">MANIFEST</a>
           </div>
-          <p class="dataset-overview" id="dataset-summary" aria-live="polite">LOADING DATASET MANIFEST...</p>
           <div class="dataset-table-wrap">
             <table class="dataset-table">
               <thead><tr><th>DATASET</th><th>TOKENS</th><th>SHARDS</th><th>AVG TOKENS / SHARD</th></tr></thead>
               <tbody id="dataset-sources"><tr><td colspan="4" class="dataset-loading">LOADING...</td></tr></tbody>
             </table>
           </div>
-        </div>
-        <div class="dataset-panel" aria-labelledby="competition-dataset-heading">
-          <div class="dataset-panel-head competition-dataset-head">
+        </details>
+        <details class="dataset-panel">
+          <summary>
             <h2 id="competition-dataset-heading">COMPETITION DATASET MIX</h2>
+            <span class="mix-caption">Target tokens / duel</span>
+            <span class="mix-preview" id="competition-preview"></span>
+          </summary>
+          <div class="dataset-panel-head competition-dataset-head">
+            <p class="dataset-overview">Sampling weights and acceptance thresholds</p>
             <span class="dataset-help" id="competition-dataset-help">
               <button type="button" aria-label="About the competition dataset mix" aria-describedby="competition-dataset-tooltip">(?)</button>
               <span id="competition-dataset-tooltip" class="dataset-help-tooltip" role="tooltip" hidden>Category weights set token budgets for whole documents. MAIN4 compares the king and challenger on raw bits per UTF-8 byte across all sampled documents. The challenger wins when the bootstrap lower bound on improvement exceeds the threshold.</span>
             </span>
           </div>
-          <p class="dataset-overview">Sampling weights and acceptance thresholds</p>
           <div class="dataset-table-wrap">
             <table class="dataset-table competition-dataset-table">
               <thead><tr><th scope="col">COMPETITION</th><th scope="col">CATEGORY WEIGHTS</th><th scope="col">DOCUMENT TOKENS</th><th scope="col">STATUS</th><th scope="col">WIN REQUIREMENT</th><th scope="col">SOURCE</th></tr></thead>
               <tbody id="competition-datasets"></tbody>
             </table>
           </div>
-        </div>
+        </details>
       </div>
     </section>
 
     <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
-    <section id="mini-loss" aria-labelledby="mini-loss-heading">
-      <div class="section-heading">
-        <h2 id="mini-loss-heading">MINI KING LOSS</h2>
-        <span class="section-heading-actions">
+    <section id="mini-loss" aria-label="Loss history">
+      <div class="section-heading loss-heading">
+        <div class="history-chart-tabs" role="tablist" aria-label="Loss history">
+          <button type="button" id="mini-loss-heading" role="tab" aria-selected="true" aria-controls="mini-loss-panel">MINI KING LOSS</button>
+          <button type="button" id="performance-heading" role="tab" aria-selected="false" aria-controls="loss-history-panel" tabindex="-1">MAIN LOSS HISTORY</button>
+        </div>
+        <span class="section-heading-actions" id="mini-loss-actions">
           <span id="mini-loss-count"></span>
           <button type="button" id="mini-loss-zoom" aria-controls="mini-loss-chart" aria-pressed="false" hidden>FULL SCALE</button>
         </span>
       </div>
-      <div id="mini-loss-legend" role="group" aria-label="Highlight a MINI channel"></div>
-      <div id="mini-loss-frame">
-        <svg id="mini-loss-chart" role="group" aria-label="Crowned king loss over time in bits per byte, lower is better"></svg>
-        <p id="mini-loss-empty" class="empty-state">LOADING MINI RESULTS…</p>
-        <div id="mini-loss-tip" role="tooltip" hidden></div>
+      <div id="mini-loss-panel" role="tabpanel" aria-labelledby="mini-loss-heading">
+        <div id="mini-loss-legend" role="group" aria-label="Highlight a MINI channel"></div>
+        <div id="mini-loss-frame">
+          <svg id="mini-loss-chart" role="group" aria-label="Crowned king loss over time in bits per byte, lower is better"></svg>
+          <p id="mini-loss-empty" class="empty-state">LOADING MINI RESULTS…</p>
+          <div id="mini-loss-tip" role="tooltip" hidden></div>
+        </div>
+        <div class="mini-loss-notes">
+          <span class="loss-key"><span>Coronation · <span id="mini-loss-scale"></span></span><span class="latest-key">Latest king</span></span>
+          <span>Bits per byte across all sampled documents · Different samples per duel · Lower is better</span>
+        </div>
       </div>
-      <div class="mini-loss-notes">
-        <span class="loss-key"><span>Coronation · <span id="mini-loss-scale"></span></span><span class="latest-key">Latest king</span></span>
-        <span>Bits per byte across all sampled documents · Different samples per duel · Lower is better</span>
+      <div id="loss-history-panel" role="tabpanel" aria-labelledby="performance-heading" hidden>
+        <div class="chart-heading loss-chart-toolbar">
+          <span class="loss-unit">NATS / TOKEN</span>
+          <div class="chart-tools">
+            <span class="chart-legend"><i class="legend king-line"></i>KINGS<span id="loss-chart-challenger-legend"> <i class="legend challenger-line"></i>CHALLENGERS</span><span id="dataset-change-key" hidden> &nbsp; ▼ DATASET CHANGE</span></span>
+            <button id="loss-chart-kings-only" type="button" aria-pressed="false" aria-controls="loss-chart">KINGS ONLY</button>
+            <label for="smooth-slider">SMOOTH <input type="range" id="smooth-slider" min="0" max="1" step="0.05" value="0.35"><output id="smooth-value" for="smooth-slider">0.35</output></label>
+            <button id="smooth-mode-toggle" type="button">LOWESS</button>
+          </div>
+        </div>
+        <div class="chart-shell">
+          <svg id="loss-chart" role="img" aria-label="King and challenger average loss in nats per token over completed evaluations"></svg>
+          <p id="chart-empty" class="empty-state" hidden>NO COMPLETED LOSS DATA</p>
+          <div id="dataset-change-tooltip" class="dataset-change-tooltip" role="tooltip" hidden></div>
+        </div>
+        <div class="chart-footer"><span>OLDER</span><span><span id="chart-count">0 EVALUATIONS</span> · <span id="smooth-status">SMOOTH LOWESS 0.35</span></span><span>NEWER</span></div>
       </div>
     </section>
 
@@ -233,6 +266,6 @@
   </main>
   <script src="dashboard-v1.js?v=mini-rules-v1"></script>
   <script src="mini-loss.js?v=kings-4"></script>
-  <script src="app.js?v=mini-timeline-v1"></script>
+  <script src="app.js?v=mix-overview-v2"></script>
 </body>
 </html>
