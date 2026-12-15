@@ -21,7 +21,7 @@
   var benchmarkSources = new Map();
   var benchmarkLoading = false;
   var historyShowErrors = false;
-  var historyCompetition = "all";
+  var historyCompetition = "current";
   var historyExpandedDetails = new Set(new URLSearchParams(location.search).getAll("evaluation"));
   var numberFormats = new Map();
   var dateFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
