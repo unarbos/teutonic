@@ -42,6 +42,12 @@ def test_feed_cache_preserves_public_bytes_and_compresses_once(monkeypatch, cloc
     assert not request.has_header("Authorization")
 
 
+def test_live_dashboard_uses_public_feed():
+    path = "/dashboard-live.json"
+    assert preview.public_data_url(path) == preview.PUBLIC_DASHBOARD_ORIGIN + path
+    assert preview.feed_cache_seconds(path) == 5
+
+
 def test_expired_feed_revalidates_and_changed_data_replaces_cache(monkeypatch, clock):
     upstream = Mock(side_effect=[
         response(b'{"version":1}'),

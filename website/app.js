@@ -29,11 +29,7 @@
   var pendingJson = new Map();
   var sharedRenderFrame = null;
   var historyRenderTimer = null;
-  var smoothingCache = new Map();
   var mainPolling = false;
-  var kingsOnly = false;
-  var smoothMode = localStorage.getItem("smoothMode") || "lowess";
-  if (smoothMode !== "lowess" && smoothMode !== "normal") smoothMode = "lowess";
   function el(id) { return document.getElementById(id); }
   function text(id, value) { el(id).textContent = value == null || value === "" ? "--" : String(value); }
   function finite(value) { if (value == null || value === "") return null; var n = Number(value); return Number.isFinite(n) ? n : null; }
@@ -165,18 +161,6 @@
     function toggle(event) { if (event.type === "click" && event.target.closest("a,button")) return; if (event.type === "keydown" && event.key !== "Enter" && event.key !== " ") return; if (event.type === "keydown") event.preventDefault(); var expanded = row.getAttribute("aria-expanded") === "true"; if (expanded) historyExpandedDetails.delete(detailKey); else { historyExpandedDetails.add(detailKey); ensureDetails(); } row.setAttribute("aria-expanded", expanded ? "false" : "true"); row.setAttribute("aria-label", (expanded ? "Show" : "Hide") + " details for " + detailType + " " + labelId); row.title = expanded ? "Click to show " + detailType + " details" : "Click to hide " + detailType + " details"; if (details) details.hidden = expanded; }
     row.addEventListener("click", toggle); row.addEventListener("keydown", toggle);
   }
-  function ema(values, alpha) { if (alpha >= 1 || !values.length) return values.slice(); var output = [values[0]]; for (var i = 1; i < values.length; i++) output.push(alpha * values[i] + (1 - alpha) * output[i - 1]); return output; }
-  function lowess(values, strength) { var n = values.length; if (n < 3 || strength <= 0) return values.slice(); var span = Math.min(n, Math.max(3, Math.ceil(n * (.12 + strength * .58)))), output = []; for (var i = 0; i < n; i++) { var distances = []; for (var j = 0; j < n; j++) distances.push({ index: j, distance: Math.abs(j - i) }); distances.sort(function (a, b) { return a.distance - b.distance; }); var bandwidth = distances[span - 1].distance || 1, sw = 0, swx = 0, swy = 0, swxx = 0, swxy = 0; for (var k = 0; k < span; k++) { var index = distances[k].index, u = distances[k].distance / bandwidth, weight = Math.pow(1 - Math.pow(u, 3), 3), xValue = index, yValue = values[index]; sw += weight; swx += weight * xValue; swy += weight * yValue; swxx += weight * xValue * xValue; swxy += weight * xValue * yValue; } var denominator = sw * swxx - swx * swx; output.push(Math.abs(denominator) < 1e-12 || sw === 0 ? (sw ? swy / sw : values[i]) : (swy - ((sw * swxy - swx * swy) / denominator) * swx) / sw + ((sw * swxy - swx * swy) / denominator) * i); } return output; }
-  function smoothSeries(values, amount) {
-    if (amount <= 0) return values.slice();
-    var key = smoothMode + ":" + amount + ":" + values.length + ":" + values.join(",");
-    if (smoothingCache.has(key)) return smoothingCache.get(key);
-    var series = smoothMode === "normal" ? ema(values, 1 / (1 + amount * 20)) : lowess(values, amount);
-    if (smoothingCache.size >= 4) smoothingCache.delete(smoothingCache.keys().next().value);
-    smoothingCache.set(key, series);
-    return series;
-  }
-
   function compactNumber(value) {
     var n = finite(value); if (n == null) return "--";
     var abs = Math.abs(n), units = [{ value: 1e12, suffix: "T" }, { value: 1e9, suffix: "B" }, { value: 1e6, suffix: "M" }, { value: 1e3, suffix: "K" }];
@@ -437,7 +421,6 @@
     var kingUrl = genesisKing ? genesisUrl : (king.model_reference ? new URL(king.model_reference + "manifest.json", MODEL_STORAGE_BASE).href : "");
     setLink("king-link", d.king ? kingRepo : "Awaiting first winner", d.king ? kingUrl : "");
     setLink("king-revision", d.king ? revision(kingDigest) : "--", d.king ? kingUrl : "");
-    el("king-health").classList.toggle("is-live", !!d.king);
     text("king-reign", "REIGN " + (d.king ? "#" + number(king.reign_number) + " — " + compactTimestamp(king.crowned_at) : "--"));
     text("source-watermark", "WATERMARK " + number(d.source_watermark));
     document.title = (chain.name || "Teutonic") + " — Dashboard";
@@ -573,6 +556,7 @@
     if (sharedRenderFrame != null) return;
     sharedRenderFrame = requestAnimationFrame(function () {
       sharedRenderFrame = null; renderSharedEvaluation(); renderReigns();
+      window.MiniLossTimeline.update(competitionSources());
       if (historyRenderTimer != null) clearTimeout(historyRenderTimer);
       historyRenderTimer = setTimeout(renderHistory, 150);
     });
@@ -704,147 +688,10 @@
   function renderWeightStatus(d) {
     var weight = d.weight_status || {}; text("weight-state", String(weight.state || weight.latest_attempt_state || "NOT SCHEDULED").toUpperCase()); text("weight-block", number(weight.latest_finalized_block || weight.last_attempted_block)); text("weight-next", number(weight.next_due_block)); text("weight-finalized", date(weight.finalized_at));
   }
-  function renderChart(d) {
-    var main2 = (specialists || []).find(function (s) { return s.key === "main2"; });
-    var main3 = specialists.find(function (s) { return s.key === "main3"; });
-    var main4 = specialists.find(function (s) { return s.key === "main4"; });
-    d = Object.assign({}, d, TeutonicDashboardV1.combinedMainHistory(d, main2 && main2.dashboard, main3 && main3.dashboard, main4 && main4.dashboard));
-    var svg = el("loss-chart"), tooltip = el("dataset-change-tooltip");
-    tooltip.hidden = true;
-    var amount = finite(el("smooth-slider").value) || 0;
-    var smoothLabel = amount > 0 ? "SMOOTH " + smoothMode.toUpperCase() + " " + amount.toFixed(2) : "SMOOTH OFF";
-    text("smooth-status", smoothLabel);
-    var chart = TeutonicDashboardV1.lossChartPresentation(d.history || []), points = chart.points;
-    text("performance-heading", "MAIN LOSS HISTORY");
-    var kingPoints = [];
-    points.forEach(function (p, i) { if (p.accepted && p.publication_disposition === "winner" && p.model_identity === "public") kingPoints.push({ index: i, loss: finite(p.avg_challenger_loss) }); });
-    var evaluationCount = points.length + (points.length === 1 ? " EVALUATION" : " EVALUATIONS");
-    var kingCount = kingPoints.length + (kingPoints.length === 1 ? " KING" : " KINGS");
-    text("chart-count", kingsOnly ? kingCount : evaluationCount);
-    var empty = kingsOnly ? !kingPoints.length : !points.length;
-    el("chart-empty").hidden = !empty;
-    text("chart-empty", kingsOnly ? "NO CROWNED KING LOSS DATA" : "NO COMPLETED LOSS DATA");
-    if (empty) { svg.innerHTML = ""; return; }
-
-    var bounds = svg.getBoundingClientRect();
-    var W = Math.max(320, Math.round(bounds.width || 1000)), H = Math.max(180, Math.round(bounds.height || 280)), left = 48, right = 8, top = 16, bottom = 42, plotBottom = H - bottom;
-    var rawChallengers = kingsOnly ? [] : points.map(function (p) { return finite(p.avg_challenger_loss); });
-    var rawKings = kingPoints.map(function (p) { return p.loss; });
-    var challengers = smoothSeries(rawChallengers, amount);
-    var kings = smoothSeries(rawKings, amount);
-    var min = 0, max = chart.maximum;
-    var datasetChanges = TeutonicDashboardV1.datasetChangePresentation(points, d.dataset_versions);
-    var axisCount = kingsOnly ? kingPoints.length : points.length;
-    var axisStart = 0, axisEnd = axisCount - 1;
-    if (kingsOnly && datasetChanges.length) {
-      if (datasetChanges[0].index <= kingPoints[0].index) axisStart--;
-      if (datasetChanges[datasetChanges.length - 1].index > kingPoints[axisEnd].index) axisEnd++;
-    }
-
-    function x(i) { return axisStart === axisEnd ? (left + W - right) / 2 : left + (i - axisStart) / (axisEnd - axisStart) * (W - left - right); }
-    function kingX(i) { return x(kingsOnly ? i : kingPoints[i].index); }
-    function datasetChangeX(index) {
-      var boundary = index - .5;
-      if (!kingsOnly) return x(boundary);
-      var next = kingPoints.findIndex(function (point) { return point.index >= index; });
-      if (next === -1) next = kingPoints.length;
-      var before = next === 0 ? 0 : kingPoints[next - 1].index;
-      var after = next === kingPoints.length ? points.length - 1 : kingPoints[next].index;
-      // Preserve the change's position within the evaluation gap between crowns.
-      return x(next - 1 + (boundary - before) / (after - before));
-    }
-    function y(v) { var visible = Math.max(min, Math.min(max, v)); return top + (max - visible) / (max - min) * (H - top - bottom); }
-    function challengerLine(series) { return series.map(function (value, i) { return x(i).toFixed(1) + "," + y(value).toFixed(1); }).join(" "); }
-    function kingLine(series) { return series.map(function (value, i) { return kingX(i).toFixed(1) + "," + y(value).toFixed(1); }).join(" "); }
-    var styles = getComputedStyle(document.documentElement), ink = styles.getPropertyValue("--ink").trim(), muted = styles.getPropertyValue("--muted").trim(), paper = styles.getPropertyValue("--paper").trim(), markup = "";
-    var yDigits = max - min < .01 ? 4 : max - min < .1 ? 3 : 2;
-    for (var tick = 0; tick <= 5; tick++) { var value = min + (max - min) * tick / 5, yy = y(value); markup += '<line x1="' + left + '" y1="' + yy + '" x2="' + (W - right) + '" y2="' + yy + '" stroke="' + muted + '" opacity=".24" stroke-dasharray="3 5"/><line x1="' + (left - 4) + '" y1="' + yy + '" x2="' + left + '" y2="' + yy + '" stroke="' + ink + '"/><text x="' + (left - 9) + '" y="' + (yy + 3) + '" fill="' + muted + '" font-family="Space Mono" font-size="9" text-anchor="end">' + value.toFixed(yDigits) + '</text>'; }
-    var xTickCount = Math.min(7, axisCount), xTicks = [];
-    if (xTickCount === 1) xTicks.push(0); else for (var xTick = 0; xTick < xTickCount; xTick++) { var xIndex = Math.round(xTick * (axisCount - 1) / (xTickCount - 1)); if (xTicks.indexOf(xIndex) === -1) xTicks.push(xIndex); }
-    xTicks.forEach(function(index) { var xx = x(index); markup += '<line x1="' + xx + '" y1="' + top + '" x2="' + xx + '" y2="' + plotBottom + '" stroke="' + muted + '" opacity=".18" stroke-dasharray="2 6"/><line x1="' + xx + '" y1="' + plotBottom + '" x2="' + xx + '" y2="' + (plotBottom + 4) + '" stroke="' + ink + '"/><text x="' + xx + '" y="' + (plotBottom + 17) + '" fill="' + muted + '" font-family="Space Mono" font-size="9" text-anchor="middle">' + (index + 1) + '</text>'; });
-    if (kingsOnly) markup += '<text x="' + ((left + W - right) / 2) + '" y="' + (plotBottom + 34) + '" fill="' + muted + '" font-family="Space Mono" font-size="9" text-anchor="middle">CORONATION ORDER</text>';
-    markup += '<line x1="' + left + '" y1="' + top + '" x2="' + left + '" y2="' + plotBottom + '" stroke="' + ink + '" opacity=".8"/><line x1="' + left + '" y1="' + plotBottom + '" x2="' + (W - right) + '" y2="' + plotBottom + '" stroke="' + ink + '" opacity=".8"/>';
-    if (amount > 0 && rawChallengers.length > 1) markup += '<polyline points="' + challengerLine(rawChallengers) + '" fill="none" stroke="' + muted + '" stroke-width="1" opacity=".24" stroke-dasharray="2 5"/>';
-    if (amount > 0 && kingPoints.length > 1) markup += '<polyline points="' + kingLine(rawKings) + '" fill="none" stroke="' + ink + '" stroke-width="1" opacity=".2" stroke-dasharray="2 5"/>';
-    if (challengers.length > 1) markup += '<polyline points="' + challengerLine(challengers) + '" fill="none" stroke="' + muted + '" stroke-width="1.5" stroke-dasharray="6 5"/>';
-    if (kingPoints.length > 1) markup += '<polyline points="' + kingLine(kings) + '" fill="none" stroke="' + ink + '" stroke-width="2"/>';
-    var pointRadius = TeutonicDashboardV1.graphPointRadius(axisCount, W - left - right, 0.75, 2.5), kingPointRadius = Math.min(3, pointRadius + 0.5);
-    challengers.forEach(function (value, i) { markup += '<circle cx="' + x(i) + '" cy="' + y(value) + '" r="' + pointRadius.toFixed(2) + '" fill="' + paper + '" stroke="' + muted + '"/>'; });
-    kings.forEach(function (value, i) { markup += '<circle cx="' + kingX(i) + '" cy="' + y(value) + '" r="' + kingPointRadius.toFixed(2) + '" fill="' + ink + '"/>'; });
-    svg.setAttribute("viewBox", "0 0 " + W + " " + H); svg.innerHTML = markup;
-    var namespace = "http://www.w3.org/2000/svg";
-    function tooltipContent(change) {
-      clear(tooltip);
-      var heading = document.createElement("strong"), versions = document.createElement("span"), list = document.createElement("ul");
-      heading.textContent = "DATASET CHANGED";
-      versions.textContent = change.fromLabel + " [" + change.fromVersion.slice(0, 8) + "] → " + change.toLabel + " [" + change.toVersion.slice(0, 8) + "]";
-      change.changes.forEach(function(description) { var item = document.createElement("li"); item.textContent = description; list.appendChild(item); });
-      tooltip.appendChild(heading); tooltip.appendChild(versions); tooltip.appendChild(list);
-    }
-    function positionTooltip(clientX) {
-      var shell = svg.parentElement, bounds = shell.getBoundingClientRect(), requested = clientX - bounds.left + 10;
-      tooltip.style.top = "8px"; tooltip.style.left = "8px"; tooltip.hidden = false;
-      tooltip.style.left = Math.max(8, Math.min(requested, bounds.width - tooltip.offsetWidth - 8)) + "px";
-    }
-    function showTooltip(change, clientX) { tooltipContent(change); positionTooltip(clientX); }
-    function hideTooltip() { tooltip.hidden = true; }
-    datasetChanges.forEach(function(change) {
-      var marker = document.createElementNS(namespace, "g"), line = document.createElementNS(namespace, "line"), hit = document.createElementNS(namespace, "line"), flag = document.createElementNS(namespace, "rect"), label = document.createElementNS(namespace, "text"), xx = datasetChangeX(change.index), flagWidth = 68, flagX = Math.max(left, Math.min(xx - flagWidth / 2, W - right - flagWidth));
-      marker.setAttribute("class", "dataset-change-marker"); marker.setAttribute("tabindex", "0"); marker.setAttribute("role", "img"); marker.setAttribute("aria-label", "Dataset changed from " + change.fromLabel + " to " + change.toLabel + ". " + change.changes.join(". "));
-      [line, hit].forEach(function(node) { node.setAttribute("x1", xx); node.setAttribute("x2", xx); node.setAttribute("y1", top); node.setAttribute("y2", plotBottom); });
-      line.setAttribute("class", "dataset-change-line"); line.setAttribute("stroke", muted); line.setAttribute("stroke-width", "1.5"); line.setAttribute("stroke-dasharray", "5 4");
-      hit.setAttribute("class", "dataset-change-hit");
-      flag.setAttribute("class", "dataset-change-flag"); flag.setAttribute("x", flagX); flag.setAttribute("y", 2); flag.setAttribute("width", flagWidth); flag.setAttribute("height", 14); flag.setAttribute("fill", paper); flag.setAttribute("stroke", muted);
-      label.setAttribute("class", "dataset-change-label"); label.setAttribute("x", flagX + flagWidth / 2); label.setAttribute("y", 12); label.setAttribute("fill", muted); label.setAttribute("text-anchor", "middle"); label.textContent = "DATASET Δ";
-      marker.appendChild(line); marker.appendChild(hit); marker.appendChild(flag); marker.appendChild(label); svg.appendChild(marker);
-      marker.addEventListener("pointerenter", function(event) { showTooltip(change, event.clientX); });
-      marker.addEventListener("pointermove", function(event) { positionTooltip(event.clientX); });
-      marker.addEventListener("pointerleave", hideTooltip);
-      marker.addEventListener("focus", function() { var markerBounds = marker.getBoundingClientRect(); showTooltip(change, markerBounds.left + markerBounds.width / 2); });
-      marker.addEventListener("blur", hideTooltip);
-    });
-  }
-  function render(d) { TeutonicDashboardV1.validate(d); lastPayload = d; mainQueueFailed = false; renderHeader(d); renderChart(d); scheduleSharedRender(); renderWeightStatus(d); text("last-refresh", "LAST REFRESH " + new Date().toLocaleTimeString()); el("error-banner").hidden = true; }
+  function render(d) { TeutonicDashboardV1.validate(d); lastPayload = d; mainQueueFailed = false; renderHeader(d); scheduleSharedRender(); renderWeightStatus(d); text("last-refresh", "LAST REFRESH " + new Date().toLocaleTimeString()); el("error-banner").hidden = true; }
   async function poll() { if (mainPolling) return; mainPolling = true; try { render(await fetchJson(ENDPOINT)); } catch (error) { mainQueueFailed = true; scheduleSharedRender(); var banner = el("error-banner"); banner.textContent = "DATA REFRESH FAILED — " + error.message + (lastPayload ? " — SHOWING LAST GOOD PUBLICATION" : ""); banner.hidden = false; } finally { mainPolling = false; } }
-  function setTheme(theme) { document.documentElement.dataset.theme = theme; el("theme-toggle").textContent = theme === "dark" ? "LIGHT" : "DARK"; if (lastPayload) renderChart(lastPayload); }
+  function setTheme(theme) { document.documentElement.dataset.theme = theme; el("theme-toggle").textContent = theme === "dark" ? "LIGHT" : "DARK"; }
   var savedTheme = localStorage.getItem("dashboard-theme"); setTheme(savedTheme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")); el("theme-toggle").addEventListener("click", function () { var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; localStorage.setItem("dashboard-theme", next); setTheme(next); });
-  var smoothSlider = el("smooth-slider"), savedSmoothing = localStorage.getItem("smoothing");
-  if (savedSmoothing != null && finite(savedSmoothing) != null) smoothSlider.value = savedSmoothing;
-  function updateSmoothControls() { var value = Number(smoothSlider.value); text("smooth-value", value.toFixed(2).replace(/0$/, "").replace(/\.$/, "")); el("smooth-mode-toggle").textContent = smoothMode === "normal" ? "NORMAL" : "LOWESS"; el("smooth-mode-toggle").title = smoothMode === "normal" ? "Normal EMA smoothing; click for LOWESS" : "LOWESS smoothing; click for normal EMA"; }
-  updateSmoothControls();
-  smoothSlider.addEventListener("input", function () { localStorage.setItem("smoothing", smoothSlider.value); updateSmoothControls(); if (lastPayload) renderChart(lastPayload); });
-  el("smooth-mode-toggle").addEventListener("click", function () { smoothMode = smoothMode === "lowess" ? "normal" : "lowess"; localStorage.setItem("smoothMode", smoothMode); updateSmoothControls(); if (lastPayload) renderChart(lastPayload); });
-  el("loss-chart-kings-only").addEventListener("click", function (event) {
-    kingsOnly = !kingsOnly;
-    event.currentTarget.setAttribute("aria-pressed", String(kingsOnly));
-    el("loss-chart-challenger-legend").hidden = kingsOnly;
-    el("loss-chart").setAttribute("aria-label", kingsOnly ? "Crowned king average loss in nats per token, in coronation order" : "King and challenger average loss in nats per token over completed evaluations");
-    if (lastPayload) renderChart(lastPayload);
-  });
-  var chartTabs = Array.from(document.querySelectorAll('.history-chart-tabs [role="tab"]'));
-  function selectChartTab(tab) {
-    chartTabs.forEach(function (item) {
-      var active = item === tab;
-      item.setAttribute('aria-selected', String(active));
-      item.tabIndex = active ? 0 : -1;
-      el(item.getAttribute('aria-controls')).hidden = !active;
-    });
-    if (tab.id === 'performance-heading' && lastPayload) renderChart(lastPayload);
-    if (tab.id === 'horizon-history-tab') window.HorizonComparison.render();
-  }
-  chartTabs.forEach(function (tab, index) {
-    tab.addEventListener('click', function () { selectChartTab(tab); });
-    tab.addEventListener('keydown', function (event) {
-      var next;
-      if (event.key === 'ArrowRight') next = (index + 1) % chartTabs.length;
-      else if (event.key === 'ArrowLeft') next = (index + chartTabs.length - 1) % chartTabs.length;
-      else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = chartTabs.length - 1;
-      else return;
-      event.preventDefault(); selectChartTab(chartTabs[next]); chartTabs[next].focus();
-    });
-  });
-  if (window.location && window.location.hash === '#horizon-history-panel') selectChartTab(chartTabs[1]);
   el("history-errors-toggle").addEventListener("click", function () { historyShowErrors = !historyShowErrors; renderHistory(); });
   var historyFilterContainer = el("history-competition-filters");
   var historyCompetitionButtons = new Map();
@@ -908,11 +755,6 @@
   datasetHelpButton.addEventListener("click", showDatasetHelp);
   datasetHelpButton.addEventListener("blur", function () { if (!datasetHelp.matches(":hover")) datasetHelpTooltip.hidden = true; });
   document.addEventListener("keydown", function (event) { if (event.key === "Escape") datasetHelpTooltip.hidden = true; });
-  var chartResizeTimer = null;
-  window.addEventListener("resize", function () {
-    if (chartResizeTimer != null) clearTimeout(chartResizeTimer);
-    chartResizeTimer = setTimeout(function () { chartResizeTimer = null; if (lastPayload) renderChart(lastPayload); }, 150);
-  });
   var specialists = [];
   var mainMixState = null;
   async function loadCompetitionIndex() {
@@ -939,7 +781,6 @@
         if (key !== "main") pollSpecialist(state);
       });
       updateHistoryCompetitionButtons(currentCompetitions);
-      currentCompetitions.forEach(window.HorizonComparison.markActiveCompetition);
       scheduleSharedRender();
     } catch (error) { text("queue-status", "Competition index unavailable; showing last publication."); }
   }
@@ -949,9 +790,8 @@
     try {
       var d = await fetchJson(state.prefix + "dashboard.json");
       TeutonicDashboardV1.validate(d); state.dashboard = d; state.failed = false;
-      if (state.key === "main2" || state.key === "main3" || state.key === "main4") window.HorizonComparison.updateMain2(d, state.key);
     } catch (error) { state.failed = true; }
-    finally { state.polling = false; scheduleSharedRender(); if ((state.key === "main2" || state.key === "main3" || state.key === "main4") && lastPayload) { renderHeader(lastPayload); renderChart(lastPayload); } }
+    finally { state.polling = false; scheduleSharedRender(); if ((state.key === "main2" || state.key === "main3" || state.key === "main4") && lastPayload) { renderHeader(lastPayload); } }
   }
   function renderCompetitionDataset(state) {
     if (state.active === false) { state.datasetRow.remove(); return; }

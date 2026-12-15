@@ -8,31 +8,15 @@ const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const app = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
 const chart = fs.readFileSync(path.join(root, 'horizon-history.js'), 'utf8');
 const data = JSON.parse(fs.readFileSync(path.join(root, 'horizon-history.json'), 'utf8'));
-const panels = {'loss-history-panel': {hidden: false}, 'horizon-history-panel': {hidden: true}};
-const tabs = ['performance-heading', 'horizon-history-tab'].map((id, i) => ({
-  id, attrs: {'aria-controls': Object.keys(panels)[i]}, events: {},
-  setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
-  addEventListener(k, fn) { this.events[k] = fn; }, focus() { this.focused = true; }
-}));
-let originalDraws = 0, horizonDraws = 0;
-vm.runInNewContext(app.slice(app.indexOf('  var chartTabs ='), app.indexOf('  el("history-errors-toggle")')), {
-  document: {querySelectorAll: () => tabs}, el: id => panels[id], lastPayload: {},
-  renderChart: () => originalDraws++, window: {HorizonComparison: {render: () => horizonDraws++}}
-});
-tabs[1].events.click();
-assert.equal(panels['loss-history-panel'].hidden, true);
-assert.equal(panels['horizon-history-panel'].hidden, false);
-assert.equal(tabs[1].attrs['aria-selected'], 'true');
-assert.equal(horizonDraws, 1);
-tabs[1].events.keydown({key: 'ArrowLeft', preventDefault() {}});
-assert.equal(panels['loss-history-panel'].hidden, false);
-assert.equal(panels['horizon-history-panel'].hidden, true);
-assert.equal(tabs[0].tabIndex, 0);
-assert.equal(tabs[1].tabIndex, -1);
-assert.equal(tabs[0].focused, true);
-assert.equal(originalDraws, 1);
-for (const id of [...Object.keys(panels), ...tabs.map(t => t.id)]) assert.ok(html.includes('id="' + id + '"'));
-assert.ok(!html.includes('Average loss · bits/byte · promotion order · lower is better'));
+assert.ok(!html.includes('id="king-health"'));
+assert.ok(!app.includes('king-health'));
+assert.ok(!html.includes('id="loss-history-panel"'));
+assert.ok(!html.includes('horizon-history'));
+assert.ok(!app.includes('HorizonComparison'));
+assert.ok(html.includes('id="mini-loss-chart"'));
+assert.ok(html.includes('mini-loss.js'));
+assert.ok(!html.includes('VECTORS'));
+// Keep validating the archived snapshot independently of the current UI.
 assert.ok(!chart.includes('trend-readout'));
 assert.ok(!chart.includes('trend-coverage'));
 assert.equal(data.unit, 'bits/byte');
@@ -43,7 +27,7 @@ for (const king of data.kings) {
   assert.ok(Number.isFinite(king.king) && Number.isFinite(king.horizon));
   assert.ok(Math.abs(king.king - king.horizon - king.gap) < 1e-12);
 }
-console.log('History tabs switch with mouse and keyboard; the approved complete, unfiltered 14-king snapshot is bundled.');
+console.log('The MINI timeline replaces the history tabs. The archived 14-king snapshot remains intact.');
 
 const historyData = require('../../website/horizon-history-data.js');
 function winner(overrides) {
@@ -72,7 +56,6 @@ assert.equal(merged.length, 16);
 assert.deepEqual(historyData.merge(merged, liveKings), merged); // Refresh cannot duplicate kings.
 assert.equal(historyData.merge([{...liveKings[0], competition: 'main'}], liveKings).length, 3);
 assert.equal(historyData.main2Kings(payload, 'main3')[0].competition, 'main3');
-assert.ok(app.includes('window.HorizonComparison.updateMain2(d, state.key)'));
 assert.ok(!chart.includes("'>#'+(i+1)"));
 console.log('New MAIN2 crowned winners append automatically; rejected/incomplete/missing-reference rows are excluded; no numbered axis labels.');
 
