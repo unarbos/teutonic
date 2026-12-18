@@ -315,7 +315,7 @@
         progress.textContent = (king.status === "completed" ? "INCOMPLETE" : king.status.toUpperCase()) + " · " + king.scored + "/" + view.benchmarkCount + " SCORED";
         modelCell.appendChild(progress);
       }
-      cell(row, percent(king.average), "mono bench-average", king.average == null ? king.scored + "/" + view.benchmarkCount + " SCORED · AVERAGE REQUIRES ALL BENCHMARKS" : "MEAN OF " + view.benchmarkCount + " COMPLETED BENCHMARKS");
+      cell(row, percent(king.average), "mono bench-average", king.average == null ? king.scored + "/" + view.benchmarkCount + " CORE BENCHMARKS SCORED" : "MEAN OF " + view.benchmarkCount + " CORE BENCHMARKS · INCLUDES 2K MATH-VERIFY");
       view.series.forEach(function(series) { var benchmark = byName[series.name]; cell(row, benchmark && benchmark.score != null ? percent(benchmark.score) : "--", "mono", benchmark ? benchmark.status.toUpperCase() : "PENDING"); });
       fragment.appendChild(row);
     });
@@ -329,7 +329,7 @@
     if (!selected) { text("benchmark-model", "NO KING BENCHMARK RESULTS YET"); text("benchmark-identity", "NO PUBLIC KING RESULT HAS BEEN PUBLISHED"); clear(grid); var none = document.createElement("p"); none.className = "bench-empty"; none.textContent = "WAITING FOR THE FIRST KING RESULT"; grid.appendChild(none); return; }
     text("benchmark-model", selected.modelRepo);
     var identityNode = el("benchmark-identity"), selectionLabel = selected.average == null ? "BEST AVAILABLE · AWAITING A COMPLETE KING" : "BEST AVG " + percent(selected.average);
-    clear(identityNode); identityNode.appendChild(document.createTextNode(selectionLabel + " · " + selected.competition.toUpperCase() + " · REIGN #" + selected.reignNumber + " · UID " + selected.uid + " · ")); identityNode.appendChild(hotkeyLink(selected.hotkey, 12, 6)); identityNode.appendChild(document.createTextNode(" · " + selected.scored + "/" + view.benchmarkCount + " SCORED · UPDATED " + age(selected.updatedAt)));
+    clear(identityNode); identityNode.appendChild(document.createTextNode(selectionLabel + " · " + selected.competition.toUpperCase() + " · REIGN #" + selected.reignNumber + " · UID " + selected.uid + " · ")); identityNode.appendChild(hotkeyLink(selected.hotkey, 12, 6)); identityNode.appendChild(document.createTextNode(" · " + selected.scored + "/" + view.benchmarkCount + " CORE SCORED · UPDATED " + age(selected.updatedAt)));
     el("benchmark-results-link").href = selected.detailsKey ? BENCHMARK_STORAGE_BASE + selected.detailsKey : BENCHMARK_STORAGE_BASE + "king-benchmark-daily/all-kings/results.json";
     grid.dataset.king = selected.key;
     clear(grid);

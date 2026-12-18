@@ -11,15 +11,18 @@
         { name: "MMLU", fewshot: 5 },
         { name: "HellaSwag", fewshot: 10 },
         { name: "WinoGrande", fewshot: 5 },
-        { name: "GSM8K", fewshot: 4 },
         { name: "PIQA", fewshot: 0 },
         { name: "ARC-C", fewshot: 25 },
         { name: "ARC-E", fewshot: 0 },
         { name: "GPQA Diamond", fewshot: 5 },
-        { name: "MATH-500", fewshot: 4 },
         { name: "HumanEval-Sanitized", sourceName: "HumanEval Sampled n=3", fewshot: 0 },
-        { name: "MBPP-Sanitized", sourceName: "MBPP-Sanitized 3-shot n=3", fewshot: 3 }
+        { name: "MBPP-Sanitized", sourceName: "MBPP-Sanitized 3-shot n=3", fewshot: 3 },
+        { name: "MATH-500 · 256 tok", sourceName: "MATH-500", fewshot: 4, excludeFromAverage: true },
+        { name: "MATH-500 · 2K tok", sourceName: "MATH-500_2k", fewshot: 4, mathVerify: true },
+        { name: "GSM8K · 256 tok", sourceName: "GSM8K", fewshot: 4, excludeFromAverage: true },
+        { name: "GSM8K · 2K tok", sourceName: "gsm8k_2k", fewshot: 8, mathVerify: true }
     ];
+    var CORE_BENCHMARK_COUNT = BENCHMARK_SPECS.filter(function(spec) { return !spec.excludeFromAverage; }).length;
 
     function benchmarkKey(name) {
         return String(name || "").replace(/_v\d+$/i, "").toLowerCase();
@@ -767,6 +770,11 @@
             var benchmarks = BENCHMARK_SPECS.map(function(spec) {
                 var row = byName[benchmarkKey(spec.sourceName || spec.name)] || {};
                 var metric = row.metric || {};
+                if (spec.mathVerify) {
+                    var verified = (row.metrics || {}).math_verify;
+                    if (verified == null && metric.name === "math_verify,none") verified = metric.value;
+                    metric = { name: "Math-Verify", value: row.status === "completed" ? verified : null };
+                }
                 var score = metric.value == null ? null : finiteNumber(metric.value, null);
                 return {
                     name: spec.name,
@@ -778,7 +786,9 @@
                 };
             });
             var kingId = String(item.king_id || model.king_id || "");
-            var scored = benchmarks.filter(function(row) { return row.status === "completed" && row.score != null; });
+            var scored = benchmarks.filter(function(row, index) {
+                return !BENCHMARK_SPECS[index].excludeFromAverage && row.status === "completed" && row.score != null;
+            });
             return {
                 kingId: kingId,
                 key: competition + ":" + kingId,
@@ -795,7 +805,7 @@
                 updatedAt: item.updated_at || result.generated_at || null,
                 completed: benchmarks.filter(function(row) { return row.status === "completed"; }).length,
                 scored: scored.length,
-                average: scored.length === BENCHMARK_SPECS.length ? scored.reduce(function(sum, row) { return sum + row.score; }, 0) / scored.length : null,
+                average: scored.length === CORE_BENCHMARK_COUNT ? scored.reduce(function(sum, row) { return sum + row.score; }, 0) / scored.length : null,
                 partialAverage: scored.length ? scored.reduce(function(sum, row) { return sum + row.score; }, 0) / scored.length : null,
                 benchmarks: benchmarks
             };
@@ -831,7 +841,7 @@
             kings: kings,
             selected: selected,
             best: best,
-            benchmarkCount: BENCHMARK_SPECS.length,
+            benchmarkCount: CORE_BENCHMARK_COUNT,
             series: series
         };
     }

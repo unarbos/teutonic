@@ -3,14 +3,14 @@
 const assert = require("node:assert/strict");
 const dashboard = require("../../website/dashboard-v1.js");
 const schema = "teutonic-king-benchmark-all-results.v2";
-const names = ["bbh_cot", "MMLU_v2", "HellaSwag_v2", "WinoGrande_v2", "GSM8K", "PIQA", "ARC-C_v2", "ARC-E", "GPQA Diamond_v2", "MATH-500", "HumanEval Sampled n=3", "MBPP-Sanitized 3-shot n=3"];
+const names = ["bbh_cot", "MMLU_v2", "HellaSwag_v2", "WinoGrande_v2", "PIQA", "ARC-C_v2", "ARC-E", "GPQA Diamond_v2", "HumanEval Sampled n=3", "MBPP-Sanitized 3-shot n=3", "MATH-500_2k", "gsm8k_2k"];
 const earlier = "2026-10-25T10:00:00Z", later = "2026-10-26T10:00:00Z";
 function result(kingId, score, count = 12, overrides = {}) {
     return Object.assign({
         schema_version: "teutonic-king-benchmark-result.v1", generated_at: earlier,
         status: count === 12 ? "completed" : "running",
         model: { king_id: kingId, reign_number: 1, uid: 42, model_repo: "owner/" + kingId, crowned_at: earlier },
-        benchmarks: names.slice(0, count).map(name => ({ name, status: "completed", metric: { value: score } }))
+        benchmarks: names.slice(0, count).map(name => ({ name, status: "completed", metric: { name: name.endsWith("_2k") ? "math_verify,none" : "exact_match,none", value: score } }))
     }, overrides);
 }
 function publication(entries, generated = earlier) {
@@ -55,6 +55,27 @@ assert.equal(dashboard.benchmarkPresentation(combined, "main:same-id").selected.
 const zero = dashboard.benchmarkPresentation(publication([result("zero", 0)]));
 assert.equal(zero.best.average, 0);
 assert.equal(zero.selected.scored, 12);
+
+const extended = result("extended", .5, 10);
+extended.benchmarks.push(
+    { name: "MATH-500", status: "completed", metric: { value: .5 } },
+    { name: "GSM8K", status: "completed", metric: { value: .5 } }
+);
+const legacyView = dashboard.benchmarkPresentation(publication([extended]));
+assert.equal(legacyView.best, null);
+assert.equal(legacyView.selected.scored, 10);
+extended.benchmarks.push(
+    { name: "MATH-500_2k", status: "completed", metric: { name: "math_verify,none", value: .7 } },
+    { name: "gsm8k_2k", status: "completed", metric: { name: "exact_match,strict-match", value: .63 }, metrics: { math_verify: .81 } }
+);
+const extendedView = dashboard.benchmarkPresentation(publication([extended]));
+assert.deepEqual(extendedView.selected.benchmarks.slice(-4).map(row => row.score), [.5, .7, .5, .81]);
+assert.equal(extendedView.selected.average, (5 + .7 + .81) / 12);
+assert.equal(extendedView.series.at(-1).points[0].score, .81);
+delete extended.benchmarks.at(-1).metrics;
+const missingVerify = dashboard.benchmarkPresentation(publication([extended])).selected;
+assert.equal(missingVerify.benchmarks.at(-1).score, null);
+assert.equal(missingVerify.average, null);
 
 // Newer latest and per-king detail publications enrich the combined history.
 const original = result("running", .4, 2);

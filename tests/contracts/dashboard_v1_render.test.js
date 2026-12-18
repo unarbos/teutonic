@@ -342,31 +342,22 @@ const benchmarkResults = dashboard.benchmarkPresentation({
 });
 assert.deepStrictEqual(benchmarkResults.kings.map((king) => king.kingId), ["reign-7", "reign-6"]);
 assert.strictEqual(benchmarkResults.selected.kingId, "reign-7");
-assert.strictEqual(benchmarkResults.selected.benchmarks.length, 12);
+assert.strictEqual(benchmarkResults.selected.benchmarks.length, 14);
 assert.strictEqual(benchmarkResults.selected.benchmarks[0].name, "BBH CoT");
 assert.strictEqual(benchmarkResults.selected.benchmarks[0].score, 0.297344);
 assert.deepStrictEqual(
     benchmarkResults.selected.benchmarks.slice(1, 4).map((benchmark) => [benchmark.name, benchmark.score, benchmark.fewshot]),
     [["MMLU", 0.7395, 5], ["HellaSwag", 0.8419, 10], ["WinoGrande", 0.7695, 5]]
 );
-assert.strictEqual(benchmarkResults.selected.benchmarks[4].name, "GSM8K");
-assert.strictEqual(benchmarkResults.selected.benchmarks[4].score, 0);
 assert.deepStrictEqual(
-    [benchmarkResults.selected.benchmarks[6].name, benchmarkResults.selected.benchmarks[6].score, benchmarkResults.selected.benchmarks[6].fewshot],
-    ["ARC-C", 0.657, 25]
+    benchmarkResults.selected.benchmarks.slice(5).map(row => [row.name, row.score, row.fewshot]),
+    [
+        ["ARC-C", 0.657, 25], ["ARC-E", null, 0], ["GPQA Diamond", 0.3535, 5],
+        ["HumanEval-Sanitized", 0.4431, 0], ["MBPP-Sanitized", 0.6316, 3],
+        ["MATH-500 · 256 tok", 0.38, 4], ["MATH-500 · 2K tok", null, 4],
+        ["GSM8K · 256 tok", 0, 4], ["GSM8K · 2K tok", null, 8]
+    ]
 );
-assert.strictEqual(benchmarkResults.selected.benchmarks[8].name, "GPQA Diamond");
-assert.strictEqual(benchmarkResults.selected.benchmarks[8].score, 0.3535);
-assert.strictEqual(benchmarkResults.selected.benchmarks[8].fewshot, 5);
-assert.strictEqual(benchmarkResults.selected.benchmarks[9].name, "MATH-500");
-assert.strictEqual(benchmarkResults.selected.benchmarks[9].score, 0.38);
-assert.strictEqual(benchmarkResults.selected.benchmarks[9].fewshot, 4);
-assert.strictEqual(benchmarkResults.selected.benchmarks[10].name, "HumanEval-Sanitized");
-assert.strictEqual(benchmarkResults.selected.benchmarks[10].score, 0.4431);
-assert.strictEqual(benchmarkResults.selected.benchmarks[10].fewshot, 0);
-assert.strictEqual(benchmarkResults.selected.benchmarks[11].name, "MBPP-Sanitized");
-assert.strictEqual(benchmarkResults.selected.benchmarks[11].score, 0.6316);
-assert.strictEqual(benchmarkResults.selected.benchmarks[11].fewshot, 3);
 assert.strictEqual(benchmarkResults.kings[1].benchmarks[1].score, 0.2);
 assert.strictEqual(benchmarkResults.kings[1].benchmarks[2].status, "pending");
 assert.strictEqual(benchmarkResults.kings[1].benchmarks[2].fewshot, 10);
@@ -374,7 +365,7 @@ assert.deepStrictEqual(
     benchmarkResults.series[0].points.map((point) => [point.reignNumber, point.score]),
     [[6, 0.25], [7, 0.297344]]
 );
-assert.strictEqual(benchmarkResults.series[4].points[0].score, 0);
+assert.strictEqual(benchmarkResults.series[12].points[0].score, 0);
 assert.doesNotThrow(() => dashboard.benchmarkPresentation({
     schema_version: "teutonic-king-benchmark-all-results.v1",
     kings: []
@@ -383,7 +374,7 @@ assert.throws(
     () => dashboard.benchmarkPresentation({ schema_version: "wrong", kings: [] }),
     /unsupported benchmark results schema/
 );
-const benchmarkNames = ["BBH CoT", "MMLU", "HellaSwag", "WinoGrande", "GSM8K", "PIQA", "ARC-C", "ARC-E", "GPQA Diamond", "MATH-500", "HumanEval-Sanitized", "MBPP-Sanitized"];
+const benchmarkNames = ["BBH CoT", "MMLU", "HellaSwag", "WinoGrande", "PIQA", "ARC-C", "ARC-E", "GPQA Diamond", "HumanEval-Sanitized", "MBPP-Sanitized", "MATH-500 · 256 tok", "MATH-500 · 2K tok", "GSM8K · 256 tok", "GSM8K · 2K tok"];
 // Original BBH scores must never fill the CoT card or history.
 const legacyOnly = dashboard.benchmarkPresentation({
     schema_version: "teutonic-king-benchmark-all-results.v2",

@@ -1,6 +1,21 @@
 .bench-grid,
 .bench-history-graphs {
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.bench-method { margin-top: 8px; text-align: right; color: var(--muted); font: 9px/1.5 var(--mono); }
+.bench-history-graph-head { flex-direction: column; align-items: flex-start; gap: 3px; }
+.bench-name, .bench-history-graph-head strong { overflow-wrap: anywhere; }
+.bench-status { flex-wrap: wrap; }
+.bench-history-table th button { text-align: left; }
+
+@media (min-width: 1051px) {
+  :is(.bench-grid, .bench-history-graphs) > :nth-last-child(4) { grid-area: 1 / 6; }
+  :is(.bench-grid, .bench-history-graphs) > :nth-last-child(3) { grid-area: 1 / 7; }
+}
+
+@media (min-width: 641px) and (max-width: 1050px) {
+  .bench-grid, .bench-history-graphs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 .bench-feed-status { position:relative; margin:0 0 10px; color:var(--muted); font:10px/1.5 var(--mono); }

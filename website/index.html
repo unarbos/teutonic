@@ -7,7 +7,7 @@
   <title>Teutonic Dashboard</title>
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css?v=mix-overview-v3">
-  <link rel="stylesheet" href="benchmark-layout.css?v=history-controls-v2">
+  <link rel="stylesheet" href="benchmark-layout.css?v=math-2k-v1">
   <link rel="stylesheet" href="mini-loss.css?v=kings-4">
 </head>
 <body>
@@ -138,6 +138,7 @@
       <div id="benchmark-grid" class="bench-grid" aria-live="polite">
         <p class="bench-empty">LOADING LIVE KING BENCHMARKS</p>
       </div>
+      <p class="bench-method">256 TOK · EXACT MATCH · EXCLUDED FROM AVG &nbsp; / &nbsp; 2K TOK · MATH-VERIFY · INCLUDED IN AVG</p>
       <div id="benchmark-history" class="bench-history" hidden>
         <div id="benchmark-history-filters" class="history-filters bench-history-filters" role="group" aria-label="Filter benchmark history by competition">
           <button type="button" data-competition="all" aria-pressed="true" aria-controls="benchmark-history-graphs benchmark-history-body">ALL</button>
@@ -151,19 +152,21 @@
               <th scope="col"><button type="button" data-sort="reignNumber">REIGN</button></th>
               <th scope="col"><button type="button" data-sort="uid">UID</button></th>
               <th scope="col"><button type="button" data-sort="modelRepo">MODEL</button></th>
-              <th scope="col" title="Mean across all 12 completed benchmarks"><button type="button" data-sort="average">AVG</button></th>
+              <th scope="col" title="Mean of 12 benchmarks, using 2K Math-Verify instead of 256-token exact match"><button type="button" data-sort="average">AVG</button></th>
               <th scope="col"><button type="button" data-sort="BBH CoT">BBH COT</button></th>
               <th scope="col"><button type="button" data-sort="MMLU">MMLU</button></th>
               <th scope="col"><button type="button" data-sort="HellaSwag">HELLASWAG</button></th>
               <th scope="col"><button type="button" data-sort="WinoGrande">WINOGRANDE</button></th>
-              <th scope="col"><button type="button" data-sort="GSM8K">GSM8K</button></th>
               <th scope="col"><button type="button" data-sort="PIQA">PIQA</button></th>
               <th scope="col"><button type="button" data-sort="ARC-C">ARC-C</button></th>
               <th scope="col"><button type="button" data-sort="ARC-E">ARC-E</button></th>
               <th scope="col"><button type="button" data-sort="GPQA Diamond">GPQA DIAMOND</button></th>
-              <th scope="col"><button type="button" data-sort="MATH-500">MATH-500</button></th>
               <th scope="col"><button type="button" data-sort="HumanEval-Sanitized">HUMANEVAL-SANITIZED</button></th>
               <th scope="col"><button type="button" data-sort="MBPP-Sanitized">MBPP-SANITIZED</button></th>
+              <th scope="col"><button type="button" data-sort="MATH-500 · 256 tok">MATH-500<br>256 TOK</button></th>
+              <th scope="col" title="Math-Verify"><button type="button" data-sort="MATH-500 · 2K tok">MATH-500<br>2K TOK</button></th>
+              <th scope="col"><button type="button" data-sort="GSM8K · 256 tok">GSM8K<br>256 TOK</button></th>
+              <th scope="col" title="Math-Verify"><button type="button" data-sort="GSM8K · 2K tok">GSM8K<br>2K TOK</button></th>
             </tr></thead>
             <tbody id="benchmark-history-body"></tbody>
           </table>
@@ -264,8 +267,8 @@
 
     <footer><span>TEUTONIC / DASHBOARD V1</span><span id="last-refresh">LAST REFRESH --</span></footer>
   </main>
-  <script src="dashboard-v1.js?v=mini-rules-v1"></script>
+  <script src="dashboard-v1.js?v=math-2k-v2"></script>
   <script src="mini-loss.js?v=kings-4"></script>
-  <script src="app.js?v=mix-overview-v2"></script>
+  <script src="app.js?v=math-2k-v2"></script>
 </body>
 </html>
