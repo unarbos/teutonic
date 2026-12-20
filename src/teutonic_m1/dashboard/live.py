@@ -50,17 +50,23 @@ def _int(value: Any) -> Optional[int]:
 
 
 def base_checkpoint_sha256(base_dir: Union[str, Path]) -> Optional[str]:
-    """Canonical checkpoint hash: `checkpoint_sha256` from checkpoint_manifest.json (genesis
-    layout) or manifest.json, else the sha256 of manifest.json."""
+    """Canonical checkpoint hash: `merged_checkpoint_sha256` / `base_sha256_after` from
+    merge_manifest.json, or `checkpoint_sha256` from checkpoint_manifest.json / manifest.json."""
     base = Path(base_dir)
-    for name in ("checkpoint_manifest.json", "manifest.json"):
+    for name, keys in (
+        ("merge_manifest.json", ("merged_checkpoint_sha256", "base_sha256_after")),
+        ("checkpoint_manifest.json", ("checkpoint_sha256",)),
+        ("manifest.json", ("checkpoint_sha256",)),
+    ):
         p = base / name
         if p.is_file():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
-                sha = data.get("checkpoint_sha256") if isinstance(data, dict) else None
-                if isinstance(sha, str) and sha:
-                    return sha
+                if isinstance(data, dict):
+                    for k in keys:
+                        sha = data.get(k)
+                        if isinstance(sha, str) and sha:
+                            return sha
             except Exception:  # noqa: BLE001 - fall through to file hash
                 pass
     p = base / "manifest.json"

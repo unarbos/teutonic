@@ -12,8 +12,14 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 
 1. **Register on SN3 with an Ed25519 hotkey** (same convention as prior Teutonic).
    Standard `sr25519` hotkeys cannot decrypt per-epoch pre-signed R2 upload URLs.
-2. Fetch `latest.json` and download the current verified base checkpoint from
-   the public Cloudflare R2 model bucket.
+2. Fetch `latest.json` / `published/chain_index.json` and sync to the current
+   verified base checkpoint via **LoRA-chain replay** (`teutonic-miner sync` or
+   `teutonic-miner download`): if you already have an earlier verified checkpoint
+   locally, download only the winning LoRA deltas + `merge_manifest.json` for
+   intervening epochs and replay the deterministic FP32 -> bf16 merge locally,
+   verifying `merged_checkpoint_sha256` at every step. Fresh miners start from
+   the latest periodic full snapshot (genesis `epoch_0000`, plus background
+   snapshots every 16 epochs).
 3. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
    high-signal data / optimizer).
 4. Fetch your epoch's encrypted pre-signed R2 `PUT` URL from
@@ -30,8 +36,14 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    each file's SHA-256 against its on-chain commitment, and scores all valid
    adapters with **Pure Leave-One-Out (VCG) marginal contribution + paired
    document-level Lower Confidence Bound (LCB) + surplus burn to UID 0**.
-7. Winning adapters are deterministically merged in FP32 into `epoch_{e+1}`,
-   published to R2, and rewarded on finney via `SubtensorModule.set_weights`.
+7. Winning adapters are deterministically merged in FP32 into `epoch_{e+1}`.
+   Each epoch immediately publishes only the winning LoRA deltas
+   (`published/epoch_{e:04d}/uid_{uid:04d}.safetensors`),
+   `published/epoch_{e:04d}/merge_manifest.json` (with the exact resulting
+   `merged_checkpoint_sha256`), and updated `published/chain_index.json` +
+   `latest.json`, then rewards winners on finney via `SubtensorModule.set_weights`.
+   Full 66 GB checkpoint snapshots are uploaded asynchronously in a detached
+   background process every 16 epochs (`--snapshot-every-epochs 16`).
 
 ## 1. Live Sources of Truth
 
@@ -40,6 +52,8 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **Live Market Feed JSON:** https://teutonic.ai/dashboard.json
 - **Public R2 Model & Mailbox Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
 - **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json
+- **LoRA-Chain Index:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/chain_index.json
+- **Per-Epoch Merge Manifest & Winning Deltas:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/merge_manifest.json
 - **Per-Epoch Pre-Signed URL Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/manifest.json
 - **Per-Miner Encrypted Pre-Signed URL Mailbox:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/{hotkey}.json
 - **Private Submissions Bucket (no public access):** `teutonic-mech1-submissions` (validator-read-only; miners write solely via their per-epoch pre-signed `PUT` URL)
@@ -58,11 +72,23 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
   revision `8f971f030f5d801f812540007b396058f69cc08a`
   (`vocab_size = 152576`, `eos_token_id = 151645`, also bundled inside every
   epoch checkpoint directory).
-- **Merged checkpoints:** Published at
-  `https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_{e:04d}/`
-  with `checkpoint_manifest.json` (per-file SHA-256 + canonical
-  `checkpoint_sha256`). Winning adapters are published after epoch close at
-  `loras/mech1/epoch_{e:04d}/`.
+- **LoRA-chain per-epoch publishing (fast sync):** After every epoch closes,
+  the validator publishes ONLY the lightweight winning deltas and exact model
+  weight hash to R2:
+  - Winning deltas: `published/epoch_{e:04d}/uid_{uid:04d}.safetensors`
+  - Merge manifest: `published/epoch_{e:04d}/merge_manifest.json` containing
+    `epoch`, `parent_epoch`, `next_epoch`, `parent_checkpoint_sha256`,
+    `merged_checkpoint_sha256`, ordered `winning_deltas`
+    (`{uid, hotkey, object_key, sha256, weight}`), and `full_snapshot_available`.
+  - Chain index: `published/chain_index.json` listing `current_epoch`,
+    `current_checkpoint_sha256`, `latest_full_snapshot_epoch`, `full_snapshots`,
+    and the ordered chain of epoch `merge_manifest.json` pointers.
+- **Periodic background full-checkpoint snapshots:** Every 16 epochs by default
+  (`--snapshot-every-epochs 16`), the validator spawns a detached background
+  upload of the full 66 GB `checkpoints/mech1/epoch_{e:04d}/` snapshot +
+  `checkpoint_manifest.json` and then marks `full_snapshot_available: true`
+  in `published/chain_index.json` so late-joining miners only replay at most
+  15 epochs of LoRAs.
 
 ## 3. Full-Layer Adapter & Ed25519 Pre-Signed Private R2 Submission Contract (Format v2)
 
@@ -163,8 +189,10 @@ pip install -e ".[live]"
 # 1. Inspect current epoch, checkpoint SHA-256, and SN3 commit burn price
 teutonic-miner status
 
-# 2. Download & SHA-256 verify the latest epoch checkpoint from R2 (resumable)
-teutonic-miner download --dest ./checkpoints/epoch_0000 --workers 4
+# 2. Sync to the latest epoch via LoRA-chain replay (replays only winning LoRAs if you
+#    already have an earlier verified checkpoint locally; otherwise fetches latest full snapshot + replays)
+teutonic-miner sync --dest ./checkpoints/epoch_0001 --workers 4
+# (Or: teutonic-miner download --dest ./checkpoints/epoch_0001 --workers 4)
 
 # 3. Inspect / decrypt your epoch's pre-signed R2 PUT URL with your Ed25519 hotkey
 teutonic-miner fetch-presigned   --epoch 0   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner

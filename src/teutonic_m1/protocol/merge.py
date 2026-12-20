@@ -41,6 +41,22 @@ def checkpoint_sha256(model_dir: Union[str, Path]) -> str:
     return h.hexdigest()
 
 
+def read_local_checkpoint_sha256(model_dir: Union[str, Path]) -> Optional[str]:
+    """Return cached merged weight SHA-256 from merge_manifest.json if present."""
+    manifest_path = Path(model_dir) / "merge_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            sha = data.get("merged_checkpoint_sha256") or data.get("base_sha256_after")
+            if isinstance(sha, str) and len(sha) == 64:
+                return sha
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def canonical_json_dumps(obj: Any, *, float_precision: int = 12) -> str:
     """Serialize obj to canonical JSON with sorted keys and fixed float formatting."""
     fmt = f"{{:.{float_precision}f}}"
@@ -140,6 +156,7 @@ def merge_loras(
     output_dtype: str = "bfloat16",
     manifest_filename: str = "merge_manifest.json",
     device: str = "auto",
+    base_sha256_before: Optional[str] = None,
 ) -> MergeManifest:
     """Deterministically merge weighted full-layer adapters (2D LoRA + 1D/loop deltas) in FP32.
 
@@ -173,11 +190,12 @@ def merge_loras(
         raise ValueError("out_dir must be distinct from base_dir")
     dst_root.mkdir(parents=True, exist_ok=True)
 
-    base_sha_before = checkpoint_sha256(src_root)
+    base_sha_before = base_sha256_before if base_sha256_before else checkpoint_sha256(src_root)
 
-    # Copy all non-safetensors metadata/tokenizer/config files
+    # Copy all non-safetensors metadata/tokenizer/config files (skip stale manifests)
+    _skip_manifests = {"checkpoint_manifest.json", "merge_manifest.json", manifest_filename}
     for item in sorted(src_root.iterdir(), key=lambda p: p.name):
-        if item.suffix == ".safetensors":
+        if item.suffix == ".safetensors" or item.name in _skip_manifests:
             continue
         dest_item = dst_root / item.name
         if item.is_dir():
@@ -200,8 +218,12 @@ def merge_loras(
         parsed = parse_adapter_dir(spec.adapter_dir, available_hf_keys=None, device="cpu")
         loaded_adapters.append((spec, parsed))
 
-    # Process base safetensors shards one at a time in sorted order
+    # Process base safetensors shards one at a time in sorted order, hashing each
+    # saved shard immediately while warm in page cache for an exact checkpoint_sha256.
     shard_paths = sorted(src_root.glob("*.safetensors"), key=lambda p: p.name)
+    if not shard_paths:
+        raise FileNotFoundError(f"No .safetensors files found in {src_root}")
+    after_hasher = hashlib.sha256()
     with torch.no_grad():
         for shard_path in shard_paths:
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
@@ -273,9 +295,18 @@ def merge_loras(
                             else tensor.contiguous()
                         )
 
-            save_file(out_tensors, str(dst_root / shard_path.name), metadata=metadata)
+            dst_shard = dst_root / shard_path.name
+            save_file(out_tensors, str(dst_shard), metadata=metadata)
+            after_hasher.update(shard_path.name.encode("utf-8"))
+            after_hasher.update(b"\0")
+            with open(dst_shard, "rb") as hf:
+                while True:
+                    chunk = hf.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    after_hasher.update(chunk)
 
-    base_sha_after = checkpoint_sha256(dst_root)
+    base_sha_after = after_hasher.hexdigest()
     merged_lora_sha = _compute_merged_lora_sha256(specs)
 
     # Build manifest entries with rankings, Shapley scores, exact merge weights, and hashes
@@ -349,7 +380,9 @@ def merge_loras(
         "base_sha256_before": manifest.base_sha256_before,
         "entries": manifest.entries,
         "epoch": manifest.epoch,
+        "merged_checkpoint_sha256": manifest.base_sha256_after,
         "merged_lora_sha256": manifest.merged_lora_sha256,
+        "parent_checkpoint_sha256": manifest.base_sha256_before,
     }
     (dst_root / manifest_filename).write_text(
         canonical_json_dumps(manifest_payload),

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -27,6 +30,7 @@ from teutonic_m1.crypto.presigned import (
 from teutonic_m1.protocol.loo_lcb import score_epoch_loo_lcb
 from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
+    CHAIN_INDEX_KEY,
     DEFAULT_MAX_SUBMISSION_BYTES,
     DEFAULT_R2_PUBLIC_URL,
     R2ArtifactStore,
@@ -36,8 +40,10 @@ from teutonic_m1.storage.r2 import (
     fetch_latest_manifest,
     fetch_presigned_envelope,
     publish_epoch_presigned_urls,
+    published_delta_key,
     sha256_file,
     submission_object_key,
+    sync_checkpoint,
     upload_adapter_via_presigned_url,
 )
 
@@ -178,10 +184,24 @@ def _build_miner_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show latest R2 epoch manifest and SN3 commit burn info")
 
-    p_dl = sub.add_parser("download", help="Download and SHA-256 verify an epoch checkpoint from R2")
-    p_dl.add_argument("--epoch", type=int, default=None, help="Epoch to download (default: latest.json)")
+    p_dl = sub.add_parser(
+        "download",
+        help="Sync an epoch checkpoint via LoRA-chain replay (or full snapshot when starting fresh)",
+    )
+    p_dl.add_argument("--epoch", type=int, default=None, help="Target epoch (default: latest)")
     p_dl.add_argument("--dest", type=Path, required=True, help="Destination checkpoint directory")
+    p_dl.add_argument("--base-checkpoint", type=Path, default=None, help="Optional existing local base checkpoint directory")
+    p_dl.add_argument("--full-snapshot", action="store_true", help="Force downloading a full checkpoint snapshot instead of LoRA-chain replay")
     p_dl.add_argument("--workers", type=int, default=4)
+
+    p_sync = sub.add_parser(
+        "sync",
+        help="Sync to the latest (or target) epoch by replaying published LoRA deltas over a local base checkpoint",
+    )
+    p_sync.add_argument("--epoch", type=int, default=None, help="Target epoch (default: latest)")
+    p_sync.add_argument("--dest", type=Path, required=True, help="Destination checkpoint directory")
+    p_sync.add_argument("--base-checkpoint", type=Path, default=None, help="Optional existing local base checkpoint directory")
+    p_sync.add_argument("--workers", type=int, default=4)
 
     p_fp = sub.add_parser(
         "fetch-presigned",
@@ -286,25 +306,38 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
 
-    if args.cmd == "download":
-        epoch = args.epoch
-        if epoch is None:
-            latest = fetch_latest_manifest(args.r2_base_url)
-            epoch = int(latest["current_epoch"])
-        manifest = download_checkpoint(
-            args.r2_base_url, epoch, args.dest, max_workers=args.workers, verify_sha256=True
-        )
-        print(
-            json.dumps(
-                {
-                    "epoch": epoch,
-                    "dest": str(args.dest.resolve()),
-                    "checkpoint_sha256": manifest["checkpoint_sha256"],
-                    "file_count": manifest["file_count"],
-                },
-                indent=2,
+    if args.cmd in ("download", "sync"):
+        if args.cmd == "download" and getattr(args, "full_snapshot", False):
+            epoch = args.epoch
+            if epoch is None:
+                latest = fetch_latest_manifest(args.r2_base_url)
+                epoch = int(latest["current_epoch"])
+            manifest = download_checkpoint(
+                args.r2_base_url, epoch, args.dest, max_workers=args.workers, verify_sha256=True
             )
+            print(
+                json.dumps(
+                    {
+                        "epoch": epoch,
+                        "dest": str(args.dest.resolve()),
+                        "checkpoint_sha256": manifest["checkpoint_sha256"],
+                        "file_count": manifest["file_count"],
+                        "sync_mode": "full-checkpoint",
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        res = sync_checkpoint(
+            args.r2_base_url,
+            args.dest,
+            target_epoch=args.epoch,
+            local_checkpoint_dir=getattr(args, "base_checkpoint", None),
+            max_workers=args.workers,
+            verify_sha256=True,
         )
+        print(json.dumps(res, indent=2))
         return 0
 
     if args.cmd == "fetch-presigned":
@@ -419,7 +452,13 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         ckpt_dir = work / "checkpoints" / f"epoch_{epoch:04d}"
         lora_dir = work / "loras" / f"epoch_{epoch:04d}_uid_{args.uid}"
 
-        download_checkpoint(args.r2_base_url, epoch, ckpt_dir, verify_sha256=True)
+        sync_checkpoint(
+            args.r2_base_url,
+            ckpt_dir,
+            target_epoch=epoch,
+            search_dirs=[work / "checkpoints"],
+            verify_sha256=True,
+        )
 
         tok = AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True)
         sampler = EpochSampler(seed=args.seed, cache_dir=str(args.data_cache), tokenizer=tok)
@@ -548,6 +587,15 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--epoch", type=int, required=True)
     p_pub.add_argument("--workers", type=int, default=4)
 
+    p_snap = sub.add_parser(
+        "publish-snapshot",
+        help="Upload a full checkpoint snapshot to R2 (with non-blocking lockfile) and update chain_index.json",
+    )
+    p_snap.add_argument("--checkpoint-dir", type=Path, required=True)
+    p_snap.add_argument("--epoch", type=int, required=True)
+    p_snap.add_argument("--workers", type=int, default=4)
+    p_snap.add_argument("--lock-file", type=Path, default=None, help="Optional flock path to prevent overlapping snapshot uploads")
+
     p_pre = sub.add_parser(
         "publish-presigned",
         help="Publish Ed25519-encrypted per-epoch pre-signed R2 PUT URLs for registered SN3 miners",
@@ -630,6 +678,14 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument(
         "--eval-seed", type=int, default=None,
         help="Explicit eval seed for OFFLINE/DRY-RUN testing only (requires --dry-run; never used on live runs)",
+    )
+    p_ep.add_argument(
+        "--snapshot-every-epochs", type=int, default=16,
+        help="Spawn a detached background full-checkpoint R2 snapshot every N epochs (default 16; 0 disables)",
+    )
+    p_ep.add_argument(
+        "--snapshot-log-dir", type=Path, default=None,
+        help="Directory for background snapshot upload logs (default: /root/logs if writable, else <work-dir>/logs)",
     )
     return p
 
@@ -873,6 +929,78 @@ def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: i
         return None
 
 
+def should_trigger_snapshot(next_epoch: int, snapshot_every_epochs: int) -> bool:
+    """Return True when `next_epoch` should trigger a background full-checkpoint snapshot."""
+    if snapshot_every_epochs <= 0:
+        return False
+    return next_epoch > 0 and (next_epoch % snapshot_every_epochs == 0)
+
+
+def _default_snapshot_log_dir(work_dir: Path, explicit: Optional[Path] = None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    root_logs = Path("/root/logs")
+    if root_logs.is_dir() and os.access(str(root_logs), os.W_OK):
+        return root_logs
+    return work_dir / "logs"
+
+
+def spawn_background_snapshot(
+    *,
+    epoch: int,
+    checkpoint_dir: Path,
+    work_dir: Path,
+    r2_env: Optional[Path] = None,
+    netuid: int = DEFAULT_NETUID,
+    mecid: int = DEFAULT_MECID,
+    channel: int = DEFAULT_CHANNEL,
+    workers: int = 4,
+    log_dir: Optional[Path] = None,
+    lock_file: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Launch a detached background `publish-snapshot` process with lockfile protection."""
+    resolved_log_dir = _default_snapshot_log_dir(work_dir, log_dir)
+    resolved_log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = resolved_log_dir / f"snapshot-upload-epoch-{epoch:04d}.log"
+    lock_path = lock_file if lock_file is not None else (work_dir / "snapshot-upload.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd: list[str] = [
+        sys.executable,
+        "-c",
+        "import sys; from teutonic_m1.cli import validator_main; sys.exit(validator_main())",
+        "--netuid", str(netuid),
+        "--mecid", str(mecid),
+        "--channel", str(channel),
+    ]
+    if r2_env is not None:
+        cmd.extend(["--r2-env", str(r2_env)])
+    cmd.extend([
+        "publish-snapshot",
+        "--epoch", str(epoch),
+        "--checkpoint-dir", str(checkpoint_dir),
+        "--workers", str(workers),
+        "--lock-file", str(lock_path),
+    ])
+
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return {
+        "pid": proc.pid,
+        "epoch": int(epoch),
+        "log_path": str(log_path),
+        "lock_path": str(lock_path),
+        "cmd": cmd,
+    }
+
+
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_validator_parser()
     args = parser.parse_args(argv)
@@ -927,6 +1055,48 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(json.dumps({"manifest_url": manifest["manifest_url"], "latest": latest}, indent=2, sort_keys=True))
         return 0
+
+    if args.cmd == "publish-snapshot":
+        lock_fd = None
+        if args.lock_file is not None:
+            args.lock_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = open(args.lock_file, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(
+                    f"[snapshot] Another snapshot upload holds {args.lock_file}; skipping epoch {args.epoch}",
+                    flush=True,
+                )
+                lock_fd.close()
+                return 0
+        try:
+            cfg = R2Config.from_env(args.r2_env)
+            store = R2ArtifactStore(cfg)
+            print(f"[snapshot] Starting full checkpoint upload for epoch {args.epoch} from {args.checkpoint_dir}", flush=True)
+            manifest = store.publish_checkpoint(args.checkpoint_dir, args.epoch, max_workers=args.workers)
+            idx = store.mark_snapshot_available(args.epoch, checkpoint_sha256=manifest["checkpoint_sha256"])
+            print(
+                json.dumps(
+                    {
+                        "epoch": args.epoch,
+                        "manifest_url": manifest["manifest_url"],
+                        "checkpoint_sha256": manifest["checkpoint_sha256"],
+                        "latest_full_snapshot_epoch": idx.get("latest_full_snapshot_epoch"),
+                        "full_snapshots": idx.get("full_snapshots"),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return 0
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fd.close()
 
     if args.cmd == "publish-presigned":
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
@@ -1265,7 +1435,10 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
                     winners = [r for r in valid_refs if epoch_res.reward_weights.get(r.uid, 0.0) > 0.0]
                     if winners:
-                        next_ckpt = work / "checkpoints" / f"epoch_{args.epoch + 1:04d}"
+                        from teutonic_m1.protocol.merge import read_local_checkpoint_sha256
+
+                        next_epoch = args.epoch + 1
+                        next_ckpt = work / "checkpoints" / f"epoch_{next_epoch:04d}"
                         weighted_winners = [
                             (r.path, epoch_res.reward_weights[r.uid]) for r in winners
                         ]
@@ -1275,46 +1448,96 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 f"[validator] Reusing existing merged checkpoint {next_ckpt} (merge_manifest matches winners)",
                                 flush=True,
                             )
+                            _mm_data = json.loads((next_ckpt / "merge_manifest.json").read_text(encoding="utf-8"))
+                            from teutonic_m1.contracts import MergeManifest
+
+                            merged_manifest = MergeManifest(
+                                epoch=args.epoch,
+                                base_sha256_before=str(_mm_data.get("parent_checkpoint_sha256") or _mm_data["base_sha256_before"]),
+                                base_sha256_after=str(_mm_data.get("merged_checkpoint_sha256") or _mm_data["base_sha256_after"]),
+                                merged_lora_sha256=_mm_data.get("merged_lora_sha256"),
+                                entries=_mm_data.get("entries", []),
+                            )
                         else:
-                            merge_loras(
+                            cached_base_sha = read_local_checkpoint_sha256(args.base_checkpoint)
+                            merged_manifest = merge_loras(
                                 args.base_checkpoint,
                                 weighted_winners,
                                 next_ckpt,
                                 epoch=args.epoch,
+                                base_sha256_before=cached_base_sha,
                             )
                         if not args.dry_run:
-                            recorded = None
-                            if state_db is not None and merged_before:
-                                recorded = (state_db.get_epoch(args.epoch) or {}).get("next_checkpoint_sha256")
-                            m = _published_checkpoint_matches(public_store, next_ckpt, args.epoch + 1, recorded)
-                            if m is not None:
-                                print(
-                                    f"[validator] Checkpoint epoch_{args.epoch + 1:04d} already published to R2 "
-                                    f"(sha256 {recorded}); skipping upload",
-                                    flush=True,
-                                )
-                            else:
-                                m = public_store.publish_checkpoint(next_ckpt, args.epoch + 1)
+                            hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
+                            winning_deltas_payload = [
+                                {
+                                    "uid": int(r.uid),
+                                    "hotkey": hk_by_uid.get(int(r.uid), ""),
+                                    "local_path": str(_resolve_adapter_safetensors(Path(r.path))),
+                                    "object_key": published_delta_key(args.epoch, int(r.uid)),
+                                    "sha256": str(r.sha256),
+                                    "weight": float(epoch_res.reward_weights[r.uid]),
+                                }
+                                for r in sorted(winners, key=lambda x: int(x.uid))
+                            ]
+                            chain_pub = public_store.publish_lora_chain_epoch(
+                                epoch=args.epoch,
+                                next_epoch=next_epoch,
+                                parent_epoch=args.epoch,
+                                parent_checkpoint_sha256=merged_manifest.base_sha256_before,
+                                merged_checkpoint_sha256=merged_manifest.base_sha256_after,
+                                merged_lora_sha256=merged_manifest.merged_lora_sha256,
+                                winning_deltas=winning_deltas_payload,
+                                full_snapshot_available=False,
+                            )
                             if state_db is not None:
-                                state_db.update_epoch(args.epoch, next_checkpoint_sha256=m["checkpoint_sha256"])
-                            public_store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
+                                state_db.update_epoch(
+                                    args.epoch,
+                                    next_checkpoint_sha256=merged_manifest.base_sha256_after,
+                                )
                             public_store.publish_latest_pointer(
-                                current_epoch=args.epoch + 1,
-                                checkpoint_sha256=m["checkpoint_sha256"],
+                                current_epoch=next_epoch,
+                                checkpoint_sha256=merged_manifest.base_sha256_after,
                                 netuid=args.netuid,
                                 mecid=args.mecid,
                                 channel=args.channel,
+                                extra={
+                                    "sync_mode": "lora-chain",
+                                    "merged_checkpoint_sha256": merged_manifest.base_sha256_after,
+                                    "parent_checkpoint_sha256": merged_manifest.base_sha256_before,
+                                    "chain_index_key": CHAIN_INDEX_KEY,
+                                    "chain_index_url": chain_pub["chain_index_url"],
+                                    "merge_manifest_url": chain_pub["merge_manifest_url"],
+                                    "latest_full_snapshot_epoch": chain_pub["chain_index"]["latest_full_snapshot_epoch"],
+                                    "full_snapshot_available": False,
+                                },
                             )
                             mg_next = ledger.fetch_metagraph()
                             publish_epoch_presigned_urls(
                                 public_store,
                                 submissions_store,
-                                epoch=args.epoch + 1,
+                                epoch=next_epoch,
                                 hotkeys_by_uid=mg_next.hotkeys,
                                 expires_in=args.presigned_expires_in,
                                 max_bytes=args.max_submission_bytes,
                                 state_db=state_db,
                             )
+                            if should_trigger_snapshot(next_epoch, args.snapshot_every_epochs):
+                                snap_info = spawn_background_snapshot(
+                                    epoch=next_epoch,
+                                    checkpoint_dir=next_ckpt,
+                                    work_dir=work,
+                                    r2_env=args.r2_env,
+                                    netuid=args.netuid,
+                                    mecid=args.mecid,
+                                    channel=args.channel,
+                                    log_dir=args.snapshot_log_dir,
+                                )
+                                print(
+                                    f"[validator] Spawned background full-checkpoint snapshot for epoch {next_epoch} "
+                                    f"(pid={snap_info['pid']}, log={snap_info['log_path']})",
+                                    flush=True,
+                                )
 
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
             if kp is not None:

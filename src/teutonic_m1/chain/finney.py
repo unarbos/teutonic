@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 
 import json
+import sys
 import logging
 import shutil
 from dataclasses import dataclass, field
@@ -878,6 +879,7 @@ class FinneyChainLedger:
         if onchain > int(version_key):
             print(
                 f"[validator] version_key {int(version_key)} < on-chain WeightsVersionKey {onchain}; using {onchain}",
+                file=sys.stderr,
                 flush=True,
             )
             return onchain

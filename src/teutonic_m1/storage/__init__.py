@@ -8,6 +8,7 @@ from teutonic_m1.storage.state_db import (
     resolve_state_db_path,
 )
 from teutonic_m1.storage.r2 import (
+    CHAIN_INDEX_KEY,
     DEFAULT_R2_BUCKET,
     DEFAULT_R2_PUBLIC_URL,
     R2ArtifactStore,
@@ -18,10 +19,16 @@ from teutonic_m1.storage.r2 import (
     download_checkpoint,
     download_encrypted_lora,
     download_file_with_resume,
+    fetch_chain_index,
     fetch_checkpoint_manifest,
     fetch_latest_manifest,
+    fetch_merge_manifest,
     loras_prefix,
+    published_delta_key,
+    published_merge_manifest_key,
+    published_prefix,
     sha256_file,
+    sync_checkpoint,
 )
 
 __all__ = [
@@ -30,6 +37,7 @@ __all__ = [
     "coalition_key_for",
     "default_state_db_path",
     "resolve_state_db_path",
+    "CHAIN_INDEX_KEY",
     "DEFAULT_R2_BUCKET",
     "DEFAULT_R2_PUBLIC_URL",
     "R2ArtifactStore",
@@ -40,8 +48,14 @@ __all__ = [
     "download_checkpoint",
     "download_encrypted_lora",
     "download_file_with_resume",
+    "fetch_chain_index",
     "fetch_checkpoint_manifest",
     "fetch_latest_manifest",
+    "fetch_merge_manifest",
     "loras_prefix",
+    "published_delta_key",
+    "published_merge_manifest_key",
+    "published_prefix",
     "sha256_file",
+    "sync_checkpoint",
 ]

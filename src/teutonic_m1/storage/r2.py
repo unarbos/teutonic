@@ -45,6 +45,25 @@ def loras_prefix(epoch: int) -> str:
     return f"loras/mech1/epoch_{epoch:04d}"
 
 
+CHAIN_INDEX_KEY = "published/chain_index.json"
+
+
+def published_prefix(epoch: int) -> str:
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    return f"published/epoch_{epoch:04d}"
+
+
+def published_merge_manifest_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/merge_manifest.json"
+
+
+def published_delta_key(epoch: int, uid: int) -> str:
+    if uid < 0:
+        raise ValueError(f"uid must be >= 0, got {uid}")
+    return f"{published_prefix(epoch)}/uid_{uid:04d}.safetensors"
+
+
 def presigned_prefix(epoch: int) -> str:
     if epoch < 0:
         raise ValueError(f"epoch must be >= 0, got {epoch}")
@@ -365,6 +384,20 @@ class R2ArtifactStore:
         )
         return self.public_url(clean)
 
+    def get_json(self, key: str) -> Optional[dict[str, Any]]:
+        """Read and parse a JSON object from R2, returning None if not found."""
+        clean = key.lstrip("/")
+        try:
+            resp = self._s3.get_object(Bucket=self.config.bucket, Key=clean)
+        except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if code in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        body = resp["Body"]
+        raw = body.read() if hasattr(body, "read") else bytes(body)
+        return json.loads(raw.decode("utf-8"))
+
     def publish_checkpoint(
         self,
         checkpoint_dir: Union[str, Path],
@@ -426,6 +459,204 @@ class R2ArtifactStore:
     def delete_object(self, key: str) -> None:
         clean = self._guard_key(key)
         self._s3.delete_object(Bucket=self.config.bucket, Key=clean)
+
+    def publish_lora_chain_epoch(
+        self,
+        *,
+        epoch: int,
+        parent_checkpoint_sha256: str,
+        merged_checkpoint_sha256: str,
+        winning_deltas: list[dict[str, Any]],
+        next_epoch: Optional[int] = None,
+        parent_epoch: Optional[int] = None,
+        merged_lora_sha256: Optional[str] = None,
+        full_snapshot_available: bool = False,
+        max_workers: int = 4,
+    ) -> dict[str, Any]:
+        """Publish lightweight LoRA-chain artifacts for an epoch (winning deltas, merge_manifest.json,
+        and updated published/chain_index.json) without uploading the full base checkpoint."""
+        ep = int(epoch)
+        nxt = int(next_epoch if next_epoch is not None else ep + 1)
+        par = int(parent_epoch if parent_epoch is not None else ep)
+
+        # Normalize & sort winning deltas deterministically by uid
+        ordered_inputs = sorted(winning_deltas, key=lambda d: int(d["uid"]))
+        manifest_deltas: list[dict[str, Any]] = []
+        upload_tasks: list[tuple[Path, str]] = []
+
+        for d in ordered_inputs:
+            uid = int(d["uid"])
+            hotkey = str(d.get("hotkey") or "")
+            weight = float(d["weight"])
+            obj_key = str(d.get("object_key") or published_delta_key(ep, uid))
+            local_path = d.get("local_path")
+            sha = d.get("sha256")
+            if local_path is not None:
+                lp = Path(local_path)
+                if not lp.is_file():
+                    raise FileNotFoundError(f"Winning delta file not found: {lp}")
+                if not sha:
+                    sha = sha256_file(lp)
+                upload_tasks.append((lp, obj_key))
+            if not sha:
+                raise ValueError(f"sha256 is required for winning delta uid={uid}")
+            manifest_deltas.append(
+                {
+                    "uid": uid,
+                    "hotkey": hotkey,
+                    "object_key": obj_key,
+                    "sha256": str(sha),
+                    "weight": weight,
+                }
+            )
+
+        if upload_tasks:
+            def _up_delta(item: tuple[Path, str]) -> str:
+                lp, key = item
+                return self.upload_file(
+                    lp,
+                    key,
+                    content_type="application/octet-stream",
+                    cache_control="public, max-age=31536000, immutable",
+                    skip_if_same_size=True,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+                futs = [ex.submit(_up_delta, item) for item in upload_tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        merge_manifest: dict[str, Any] = {
+            "schema_version": 1,
+            "epoch": ep,
+            "parent_epoch": par,
+            "next_epoch": nxt,
+            "parent_checkpoint_sha256": str(parent_checkpoint_sha256),
+            "merged_checkpoint_sha256": str(merged_checkpoint_sha256),
+            "base_sha256_before": str(parent_checkpoint_sha256),
+            "base_sha256_after": str(merged_checkpoint_sha256),
+            "merged_lora_sha256": merged_lora_sha256,
+            "winning_deltas": manifest_deltas,
+            "full_snapshot_available": bool(full_snapshot_available),
+            "updated_at_utc": now_utc,
+        }
+        mm_key = published_merge_manifest_key(ep)
+        mm_url = self.upload_json(mm_key, merge_manifest, cache_control="no-cache, must-revalidate")
+
+        # Update published/chain_index.json idempotently
+        existing_idx = self.get_json(CHAIN_INDEX_KEY) or {}
+        epochs_by_num: dict[int, dict[str, Any]] = {}
+        for row in existing_idx.get("epochs", []):
+            if isinstance(row, dict) and "epoch" in row:
+                epochs_by_num[int(row["epoch"])] = dict(row)
+
+        epochs_by_num[ep] = {
+            "epoch": ep,
+            "parent_epoch": par,
+            "next_epoch": nxt,
+            "parent_checkpoint_sha256": str(parent_checkpoint_sha256),
+            "merged_checkpoint_sha256": str(merged_checkpoint_sha256),
+            "merge_manifest_key": mm_key,
+            "merge_manifest_url": mm_url,
+            "winning_uids": [d["uid"] for d in manifest_deltas],
+            "full_snapshot_available": bool(full_snapshot_available),
+        }
+
+        full_snapshots = {0}
+        for s in existing_idx.get("full_snapshots", []):
+            try:
+                full_snapshots.add(int(s))
+            except (TypeError, ValueError):
+                pass
+        if full_snapshot_available:
+            full_snapshots.add(nxt)
+        sorted_snaps = sorted(full_snapshots)
+        latest_snap = sorted_snaps[-1]
+        snap_prefix = checkpoint_prefix(latest_snap)
+
+        ordered_epochs = [epochs_by_num[k] for k in sorted(epochs_by_num.keys())]
+        latest_ep_row = ordered_epochs[-1]
+        chain_index: dict[str, Any] = {
+            "schema_version": 1,
+            "current_epoch": int(latest_ep_row["next_epoch"]),
+            "current_checkpoint_sha256": str(latest_ep_row["merged_checkpoint_sha256"]),
+            "latest_full_snapshot_epoch": latest_snap,
+            "latest_full_snapshot_prefix": snap_prefix,
+            "latest_full_snapshot_manifest_url": self.public_url(f"{snap_prefix}/checkpoint_manifest.json"),
+            "full_snapshots": sorted_snaps,
+            "epochs": ordered_epochs,
+            "updated_at_utc": now_utc,
+        }
+        ci_url = self.upload_json(CHAIN_INDEX_KEY, chain_index, cache_control="no-cache, must-revalidate")
+        return {
+            "merge_manifest": merge_manifest,
+            "chain_index": chain_index,
+            "merge_manifest_key": mm_key,
+            "merge_manifest_url": mm_url,
+            "chain_index_key": CHAIN_INDEX_KEY,
+            "chain_index_url": ci_url,
+        }
+
+    def mark_snapshot_available(
+        self,
+        epoch: int,
+        *,
+        checkpoint_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Record that a full checkpoint snapshot for `epoch` has finished uploading to R2."""
+        ep = int(epoch)
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. Update published/epoch_{ep-1:04d}/merge_manifest.json if present
+        if ep > 0:
+            mm_key = published_merge_manifest_key(ep - 1)
+            mm = self.get_json(mm_key)
+            if mm is not None:
+                mm["full_snapshot_available"] = True
+                mm["updated_at_utc"] = now_utc
+                self.upload_json(mm_key, mm, cache_control="no-cache, must-revalidate")
+
+        # 2. Update published/chain_index.json
+        idx = self.get_json(CHAIN_INDEX_KEY) or {
+            "schema_version": 1,
+            "current_epoch": ep,
+            "current_checkpoint_sha256": checkpoint_sha256 or "",
+            "full_snapshots": [0],
+            "epochs": [],
+        }
+        snaps = {0, ep}
+        for s in idx.get("full_snapshots", []):
+            try:
+                snaps.add(int(s))
+            except (TypeError, ValueError):
+                pass
+        sorted_snaps = sorted(snaps)
+        latest_snap = sorted_snaps[-1]
+        snap_prefix = checkpoint_prefix(latest_snap)
+
+        for row in idx.get("epochs", []):
+            if isinstance(row, dict) and int(row.get("next_epoch", -1)) == ep:
+                row["full_snapshot_available"] = True
+
+        idx["full_snapshots"] = sorted_snaps
+        idx["latest_full_snapshot_epoch"] = latest_snap
+        idx["latest_full_snapshot_prefix"] = snap_prefix
+        idx["latest_full_snapshot_manifest_url"] = self.public_url(f"{snap_prefix}/checkpoint_manifest.json")
+        idx["updated_at_utc"] = now_utc
+        self.upload_json(CHAIN_INDEX_KEY, idx, cache_control="no-cache, must-revalidate")
+
+        # 3. Update latest.json snapshot pointer without clobbering a newer current_epoch
+        latest = self.get_json("latest.json")
+        if latest is not None:
+            prev_snap = int(latest.get("latest_full_snapshot_epoch", 0) or 0)
+            latest["latest_full_snapshot_epoch"] = max(prev_snap, latest_snap)
+            if int(latest.get("current_epoch", -1)) == ep:
+                latest["full_snapshot_available"] = True
+            latest["updated_at_utc"] = now_utc
+            self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
+
+        return idx
 
     def publish_latest_pointer(
         self,
@@ -592,6 +823,37 @@ def fetch_checkpoint_manifest(
     return r.json()
 
 
+def fetch_chain_index(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    *,
+    timeout: int = 30,
+    session: Optional[requests.Session] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch published/chain_index.json from R2 public HTTP(S), returning None on 404."""
+    sess = session or _http_session()
+    url = f"{base_url.rstrip('/')}/{CHAIN_INDEX_KEY}"
+    r = sess.get(url, timeout=timeout)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+def fetch_merge_manifest(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    epoch: int = 0,
+    *,
+    timeout: int = 30,
+    session: Optional[requests.Session] = None,
+) -> dict[str, Any]:
+    """Fetch published/epoch_{epoch:04d}/merge_manifest.json from R2 public HTTP(S)."""
+    sess = session or _http_session()
+    url = f"{base_url.rstrip('/')}/{published_merge_manifest_key(epoch)}"
+    r = sess.get(url, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
 def download_file_with_resume(
     url: str,
     dest_path: Union[str, Path],
@@ -714,6 +976,261 @@ def download_checkpoint(
         encoding="utf-8",
     )
     return manifest
+
+
+def _expected_epoch_weight_sha(chain_index: dict[str, Any], epoch: int) -> Optional[str]:
+    """Return expected checkpoint_sha256 (weight hash) for `epoch` from chain_index, if known."""
+    for row in chain_index.get("epochs", []):
+        if not isinstance(row, dict):
+            continue
+        if epoch == 0 and int(row.get("parent_epoch", -1)) == 0:
+            sha = row.get("parent_checkpoint_sha256")
+            if isinstance(sha, str) and sha:
+                return sha
+        if int(row.get("next_epoch", -1)) == epoch:
+            sha = row.get("merged_checkpoint_sha256")
+            if isinstance(sha, str) and sha:
+                return sha
+    return None
+
+
+def sync_checkpoint(
+    base_url: str,
+    dest_dir: Union[str, Path],
+    *,
+    target_epoch: Optional[int] = None,
+    local_checkpoint_dir: Optional[Union[str, Path]] = None,
+    search_dirs: Optional[list[Union[str, Path]]] = None,
+    max_workers: int = 4,
+    verify_sha256: bool = True,
+    timeout: int = 120,
+    merge_device: str = "auto",
+) -> dict[str, Any]:
+    """Sync a miner to `target_epoch` (default: latest) using LoRA-chain replay when possible.
+
+    1. Fetches `published/chain_index.json` (falls back to `download_checkpoint` if absent).
+    2. If `dest_dir` already matches the target weight SHA-256, returns immediately.
+    3. Searches `local_checkpoint_dir`, `dest_dir`, and `search_dirs` for the highest locally
+       verified `epoch_K` (K <= target_epoch) matching its expected weight SHA-256.
+    4. If no local checkpoint matches, downloads the latest available full snapshot S <= target_epoch.
+    5. Downloads ONLY the winning LoRA deltas + `merge_manifest.json` for epochs K..target_epoch-1,
+       deterministically replays `merge_loras`, and verifies `merged_checkpoint_sha256` at every step.
+    """
+    import shutil
+    import tempfile
+    from teutonic_m1.protocol.merge import checkpoint_sha256 as weight_sha256, merge_loras
+
+    dest = Path(dest_dir).resolve()
+    chain_index = fetch_chain_index(base_url, timeout=min(timeout, 30))
+
+    if chain_index is None:
+        ep = target_epoch
+        if ep is None:
+            latest = fetch_latest_manifest(base_url, timeout=min(timeout, 30))
+            ep = int(latest["current_epoch"])
+        manifest = download_checkpoint(
+            base_url, ep, dest, max_workers=max_workers, verify_sha256=verify_sha256, timeout=timeout
+        )
+        return {
+            "epoch": ep,
+            "dest": str(dest),
+            "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "sync_mode": "full-checkpoint",
+            "start_epoch": ep,
+            "replayed_epochs": [],
+        }
+
+    ep = int(target_epoch if target_epoch is not None else chain_index["current_epoch"])
+    target_sha = _expected_epoch_weight_sha(chain_index, ep)
+
+    # Fast path: dest already contains verified target checkpoint
+    if dest.is_dir() and list(dest.glob("*.safetensors")) and target_sha is not None:
+        if weight_sha256(dest) == target_sha:
+            return {
+                "epoch": ep,
+                "dest": str(dest),
+                "checkpoint_sha256": target_sha,
+                "sync_mode": "already-synced",
+                "start_epoch": ep,
+                "replayed_epochs": [],
+            }
+
+    # Build candidate local directories from highest epoch k <= ep downwards
+    cand_by_epoch: dict[int, list[Path]] = {}
+    roots_to_scan: list[Path] = [dest.parent]
+    if search_dirs:
+        roots_to_scan.extend(Path(p).resolve() for p in search_dirs)
+    for root in roots_to_scan:
+        if not root.is_dir():
+            continue
+        for k in range(ep, -1, -1):
+            p = root / f"epoch_{k:04d}"
+            if p.is_dir() and list(p.glob("*.safetensors")):
+                cand_by_epoch.setdefault(k, []).append(p)
+
+    # Explicit local_checkpoint_dir (can be any epoch <= ep)
+    explicit_dir = Path(local_checkpoint_dir).resolve() if local_checkpoint_dir is not None else None
+    explicit_sha: Optional[str] = None
+    if explicit_dir is not None and explicit_dir.is_dir() and list(explicit_dir.glob("*.safetensors")):
+        explicit_sha = weight_sha256(explicit_dir)
+
+    start_epoch: Optional[int] = None
+    current_dir: Optional[Path] = None
+    current_sha: Optional[str] = None
+
+    for k in range(ep, -1, -1):
+        exp_sha = _expected_epoch_weight_sha(chain_index, k)
+        if exp_sha is None:
+            continue
+        if explicit_sha is not None and explicit_sha == exp_sha and explicit_dir is not None:
+            start_epoch, current_dir, current_sha = k, explicit_dir, explicit_sha
+            break
+        for cand in cand_by_epoch.get(k, []):
+            if weight_sha256(cand) == exp_sha:
+                start_epoch, current_dir, current_sha = k, cand, exp_sha
+                break
+        if start_epoch is not None:
+            break
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f".lorachain_sync_ep{ep:04d}_", dir=str(dest.parent)))
+    try:
+        used_snapshot_download = False
+        if start_epoch is None or current_dir is None or current_sha is None:
+            snaps = sorted({0, *(int(s) for s in chain_index.get("full_snapshots", [0]))})
+            eligible = [s for s in snaps if s <= ep]
+            snap_epoch = eligible[-1] if eligible else 0
+            used_snapshot_download = True
+
+            if snap_epoch == ep:
+                manifest = download_checkpoint(
+                    base_url,
+                    snap_epoch,
+                    dest,
+                    max_workers=max_workers,
+                    verify_sha256=verify_sha256,
+                    timeout=timeout,
+                )
+                got_sha = weight_sha256(dest)
+                if target_sha is not None and got_sha != target_sha:
+                    raise ValueError(
+                        f"Downloaded snapshot epoch {snap_epoch} weight SHA-256 mismatch: "
+                        f"{got_sha} != {target_sha}"
+                    )
+                return {
+                    "epoch": ep,
+                    "dest": str(dest),
+                    "checkpoint_sha256": got_sha,
+                    "canonical_manifest_sha256": manifest["checkpoint_sha256"],
+                    "sync_mode": "full-snapshot",
+                    "start_epoch": snap_epoch,
+                    "replayed_epochs": [],
+                }
+
+            snap_dir = tmp_root / f"snapshot_epoch_{snap_epoch:04d}"
+            download_checkpoint(
+                base_url,
+                snap_epoch,
+                snap_dir,
+                max_workers=max_workers,
+                verify_sha256=verify_sha256,
+                timeout=timeout,
+            )
+            start_epoch = snap_epoch
+            current_dir = snap_dir
+            current_sha = weight_sha256(snap_dir)
+            exp_snap_sha = _expected_epoch_weight_sha(chain_index, snap_epoch)
+            if exp_snap_sha is not None and current_sha != exp_snap_sha:
+                raise ValueError(
+                    f"Downloaded snapshot epoch {snap_epoch} weight SHA-256 mismatch: "
+                    f"{current_sha} != {exp_snap_sha}"
+                )
+
+        if start_epoch == ep:
+            if current_dir != dest:
+                if dest.exists():
+                    shutil.rmtree(dest)
+                shutil.copytree(current_dir, dest)
+            return {
+                "epoch": ep,
+                "dest": str(dest),
+                "checkpoint_sha256": current_sha,
+                "sync_mode": "already-synced",
+                "start_epoch": start_epoch,
+                "replayed_epochs": [],
+            }
+
+        # Replay LoRA-chain for epochs start_epoch .. ep - 1
+        replayed: list[int] = []
+        base_clean = base_url.rstrip("/")
+        for step_ep in range(start_epoch, ep):
+            mm = fetch_merge_manifest(base_url, step_ep, timeout=min(timeout, 60))
+            exp_parent = mm.get("parent_checkpoint_sha256") or mm.get("base_sha256_before")
+            if exp_parent and current_sha != exp_parent:
+                raise ValueError(
+                    f"Epoch {step_ep} parent_checkpoint_sha256 mismatch: "
+                    f"local={current_sha} != manifest={exp_parent}"
+                )
+
+            deltas = sorted(mm.get("winning_deltas", []), key=lambda d: int(d["uid"]))
+            weighted_adapters: list[tuple[str, float]] = []
+            for d in deltas:
+                uid = int(d["uid"])
+                obj_key = str(d["object_key"]).lstrip("/")
+                exp_delta_sha = str(d["sha256"]) if verify_sha256 else None
+                adapter_dir = tmp_root / "loras" / f"epoch_{step_ep:04d}" / f"uid_{uid:04d}"
+                adapter_file = adapter_dir / "adapter_model.safetensors"
+                download_file_with_resume(
+                    f"{base_clean}/{obj_key}",
+                    adapter_file,
+                    expected_sha256=exp_delta_sha,
+                    timeout=timeout,
+                )
+                weighted_adapters.append((str(adapter_dir), float(d["weight"])))
+
+            is_final = (step_ep + 1) == ep
+            step_out = (tmp_root / f"final_epoch_{ep:04d}") if (is_final and current_dir == dest) else (
+                dest if is_final else (tmp_root / f"replay_epoch_{step_ep + 1:04d}")
+            )
+            merged = merge_loras(
+                current_dir,
+                weighted_adapters,
+                step_out,
+                epoch=step_ep,
+                device=merge_device,
+                base_sha256_before=current_sha,
+            )
+            exp_after = mm.get("merged_checkpoint_sha256") or mm.get("base_sha256_after")
+            if verify_sha256 and exp_after and merged.base_sha256_after != exp_after:
+                raise ValueError(
+                    f"Epoch {step_ep} replay merged_checkpoint_sha256 mismatch: "
+                    f"got={merged.base_sha256_after} != expected={exp_after}"
+                )
+
+            prev_dir = current_dir
+            current_dir = step_out
+            current_sha = merged.base_sha256_after
+            replayed.append(step_ep)
+
+            # Free intermediate replay checkpoint inside tmp_root immediately
+            if prev_dir != dest and tmp_root in prev_dir.parents:
+                shutil.rmtree(prev_dir, ignore_errors=True)
+
+        if current_dir != dest:
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.move(str(current_dir), str(dest))
+
+        return {
+            "epoch": ep,
+            "dest": str(dest),
+            "checkpoint_sha256": current_sha,
+            "sync_mode": "snapshot+lora-chain" if used_snapshot_download else "lora-chain",
+            "start_epoch": start_epoch,
+            "replayed_epochs": replayed,
+        }
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def download_encrypted_lora(
