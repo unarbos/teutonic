@@ -360,14 +360,19 @@ def _save_peft_adapter(
             out_tensors[key] = delta
             delta_keys.append(dname)
 
+    peft_cfg = peft_model.peft_config["default"]
     sorted_out = {k: out_tensors[k] for k in sorted(out_tensors.keys())}
     save_file(
         sorted_out,
         str(out_path / config.ADAPTER_WEIGHTS_FILE),
-        metadata={"format": "pt", "format_version": str(config.ADAPTER_FORMAT_VERSION)},
+        metadata={
+            "format": "pt",
+            "format_version": str(config.ADAPTER_FORMAT_VERSION),
+            "adapter_type": config.ADAPTER_TYPE_FULL_LAYER,
+            "r": str(int(peft_cfg.r)),
+            "lora_alpha": str(float(peft_cfg.lora_alpha)),
+        },
     )
-
-    peft_cfg = peft_model.peft_config["default"]
     target_mods = sorted(list(peft_cfg.target_modules)) if peft_cfg.target_modules else []
     adapter_cfg = {
         "adapter_type": config.ADAPTER_TYPE_FULL_LAYER,

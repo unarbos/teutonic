@@ -324,6 +324,37 @@ def compute_lora_delta(a_t: Any, b_t: Any, *, scale: float, transpose_product: b
     return prod
 
 
+def _load_adapter_config(root: Path, weights_path: Path) -> dict[str, Any]:
+    """Load adapter config from adapter_config.json or fallback to safetensors header metadata."""
+    cfg_path = root / config.ADAPTER_CONFIG_FILE
+    if cfg_path.is_file():
+        return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    from safetensors import safe_open
+
+    with safe_open(str(weights_path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        keys = list(f.keys())
+        inferred_r: Optional[int] = None
+        if "r" not in meta:
+            for k in keys:
+                parsed = parse_lora_tensor_key(k)
+                if parsed is not None and parsed[1] == "A":
+                    inferred_r = int(f.get_slice(k).get_shape()[0])
+                    break
+        has_deltas = any(parse_delta_tensor_key(k) is not None for k in keys)
+
+    r_val = int(meta["r"]) if "r" in meta else (inferred_r if inferred_r is not None else config.DEFAULT_LORA_RANK)
+    alpha_val = float(meta["lora_alpha"]) if "lora_alpha" in meta else float(2 * r_val)
+    fmt_ver = int(meta["format_version"]) if "format_version" in meta else (2 if has_deltas else 1)
+    return {
+        "r": r_val,
+        "lora_alpha": alpha_val,
+        "format_version": fmt_ver,
+        "adapter_type": meta.get("adapter_type", config.ADAPTER_TYPE_FULL_LAYER if fmt_ver == 2 else "peft_lora"),
+    }
+
+
 def parse_adapter_dir(
     adapter_dir: Union[str, Path],
     *,
@@ -334,7 +365,8 @@ def parse_adapter_dir(
     from safetensors.torch import load_file
 
     root = Path(adapter_dir)
-    cfg = json.loads((root / config.ADAPTER_CONFIG_FILE).read_text(encoding="utf-8"))
+    weights_path = root / config.ADAPTER_WEIGHTS_FILE
+    cfg = _load_adapter_config(root, weights_path)
     r = int(cfg["r"])
     alpha = float(cfg.get("lora_alpha", r))
     fmt_ver = int(cfg.get("format_version", 1))
@@ -397,21 +429,8 @@ def validate_adapter(
     root = Path(adapter_dir)
     errors: list[str] = []
 
-    cfg_path = root / config.ADAPTER_CONFIG_FILE
     weights_path = root / config.ADAPTER_WEIGHTS_FILE
 
-    if not cfg_path.is_file():
-        return AdapterValidationResult(
-            valid=False,
-            errors=(f"Missing {config.ADAPTER_CONFIG_FILE}",),
-            format_version=0,
-            rank=0,
-            alpha=0.0,
-            num_lora_pairs=0,
-            num_deltas=0,
-            total_bytes=0,
-            sha256="",
-        )
     if not weights_path.is_file():
         return AdapterValidationResult(
             valid=False,
@@ -432,11 +451,11 @@ def validate_adapter(
     sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
 
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = _load_adapter_config(root, weights_path)
     except Exception as exc:
         return AdapterValidationResult(
             valid=False,
-            errors=(f"Invalid {config.ADAPTER_CONFIG_FILE}: {exc}",),
+            errors=(f"Invalid adapter config/metadata: {exc}",),
             format_version=0,
             rank=0,
             alpha=0.0,

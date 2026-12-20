@@ -54,14 +54,7 @@ def test_paired_doc_lcb_edge_cases() -> None:
     assert abs(lcb - 0.1) < 1e-9
 
 
-def test_cli_validator_keygen_and_dry_run(tmp_path: Path, capsys: Any) -> None:
-    priv_out = tmp_path / "val.key"
-    rc = validator_main(["keygen", "--private-key-out", str(priv_out)])
-    assert rc == 0
-    assert priv_out.is_file()
-    out = json.loads(capsys.readouterr().out)
-    assert len(out["validator_x25519_pubkey"]) == 64
-
+def test_cli_validator_set_weights_dry_run(tmp_path: Path, capsys: Any) -> None:
     scores_file = tmp_path / "scores.json"
     scores_file.write_text(json.dumps({"1": 0.01, "2": 0.02}), encoding="utf-8")
     rc2 = validator_main(
@@ -75,15 +68,16 @@ def test_cli_validator_keygen_and_dry_run(tmp_path: Path, capsys: Any) -> None:
 
 
 def test_cli_miner_commit_dry_run(tmp_path: Path, capsys: Any) -> None:
-    enc = tmp_path / "u1.enc"
-    enc.write_bytes(b"encrypted-lora-ciphertext")
+    adapter = tmp_path / "adapter_model.safetensors"
+    adapter.write_bytes(b"unencrypted-adapter-weights")
+    hk = "5GshuhsdF6qkrUqLuaPu6gRvPhwD2ktzjreqapevcr59vW9b"
     rc = miner_main(
         [
             "commit",
             "--epoch", "0",
-            "--ciphertext", str(enc),
-            "--url", "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/u1.enc",
-            "--hotkey", "5GshuhsdF6qkrUqLuaPu6gRvPhwD2ktzjreqapevcr59vW9b",
+            "--adapter", str(adapter),
+            "--uid", "7",
+            "--hotkey", hk,
             "--dry-run",
         ]
     )
@@ -91,4 +85,5 @@ def test_cli_miner_commit_dry_run(tmp_path: Path, capsys: Any) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True
     assert out["call"] == "set_commitment_to"
+    assert out["object_key"] == f"submissions/epoch_0000/uid_0007_{hk}.safetensors"
     assert out["encoded_call_hex"].startswith("0x")

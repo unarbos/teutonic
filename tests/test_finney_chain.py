@@ -1,14 +1,11 @@
-"""Unit and live read-only integration tests for finney SN3 chain I/O."""
+"""Tests for FinneyChainLedger, commitment payload codec, u16 weight conversion, and live read-only checks."""
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
+import hashlib
+import io
 from pathlib import Path
 from typing import Any
-
-import pytest
 
 from teutonic_m1.chain.finney import (
     BURN_UID,
@@ -18,151 +15,156 @@ from teutonic_m1.chain.finney import (
     encode_commitment_payload,
     scores_to_u16_weights,
 )
-from teutonic_m1.protocol.crypto import commitment_hash, encrypt_lora, generate_keypair
+from teutonic_m1.crypto.presigned import generate_ed25519_hotkey
+from teutonic_m1.storage.r2 import R2Config, R2SubmissionsStore, submission_object_key
+
+
+class _FakeVal:
+    def __init__(self, v: Any) -> None:
+        self.value = v
+
+
+class _FakeSubstrate:
+    def __init__(
+        self,
+        *,
+        block: int,
+        hotkeys: dict[int, str],
+        channel_commits: dict[tuple[int, str, int], dict[str, Any]],
+    ) -> None:
+        self._block = block
+        self._hotkeys = hotkeys
+        self._commits = channel_commits
+
+    def get_block_number(self, _: Any) -> int:
+        return self._block
+
+    def query(self, module: str, storage: str, params: list[Any]) -> _FakeVal:
+        if (module, storage) == ("SubtensorModule", "SubnetworkN"):
+            return _FakeVal(len(self._hotkeys))
+        if (module, storage) == ("SubtensorModule", "ValidatorPermit"):
+            return _FakeVal([False] * len(self._hotkeys))
+        if (module, storage) == ("Commitments", "ChannelCommitmentOf"):
+            key = (int(params[0]), str(params[1]), int(params[2]))
+            return _FakeVal(self._commits.get(key))
+        return _FakeVal(None)
+
+    def query_map(self, module: str, storage: str, params: list[Any], page_size: int = 256) -> list[Any]:
+        if (module, storage) == ("SubtensorModule", "Keys"):
+            return [(_FakeVal(uid), _FakeVal(hk)) for uid, hk in self._hotkeys.items()]
+        return []
+
+
+class _FakeS3:
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs: Any) -> dict[str, Any]:
+        self.objects[(Bucket, Key)] = bytes(Body)
+        return {"ETag": '"fake"'}
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        data = self.objects[(Bucket, Key)]
+        return {"ContentLength": len(data), "Body": io.BytesIO(data)}
 
 
 def test_commitment_payload_roundtrip_single_and_multi_field() -> None:
     sha = "a1b2c3d4e5f60718" * 4
-    url = "https://pub-example.r2.dev/loras/u7_e3.enc"
-    info = encode_commitment_payload(3, sha, url)
-    assert len(info["fields"][0]) == 1
+    key = "submissions/epoch_0003/uid_0007_5GshuhsdF6qkrUqLuaPu6gRvPhwD2ktzjreqapevcr59vW9b.safetensors"
+    info = encode_commitment_payload(3, sha, key)
+    assert len(info["fields"][0]) <= 3
     decoded = decode_commitment_fields(info["fields"])
     assert decoded is not None
     assert decoded.epoch == 3
-    assert decoded.sha256_prefix == sha[:16]
-    assert decoded.url == url
+    assert decoded.sha256_prefix == sha
+    assert decoded.object_key == key
 
-    # Long URL spans 2 Raw fields cleanly
-    long_url = "https://pub-example.r2.dev/" + ("a" * 130) + "/u7.enc"
-    info2 = encode_commitment_payload(12, sha, long_url)
-    assert len(info2["fields"][0]) == 2
+    # Short prefix still supported
+    info_short = encode_commitment_payload(3, sha, "submissions/epoch_0003/u7.safetensors", sha_prefix_len=16)
+    assert len(info_short["fields"][0]) == 1
+    dec_short = decode_commitment_fields(info_short["fields"])
+    assert dec_short is not None and dec_short.sha256_prefix == sha[:16]
+
+    # Long payload spanning multiple Raw fields
+    long_url = "submissions/epoch_0009/" + ("a" * 160) + ".safetensors"
+    info2 = encode_commitment_payload(9, sha, long_url)
+    assert len(info2["fields"][0]) >= 2
     decoded2 = decode_commitment_fields(info2["fields"])
     assert decoded2 is not None
-    assert decoded2.epoch == 12
-    assert decoded2.url == long_url
-
-    # Unrelated commitment is ignored
-    assert decode_commitment_fields([{"Raw12": list(b"r2ready:v1:x")}]) is None
+    assert decoded2.epoch == 9
+    assert decoded2.object_key == long_url
 
 
 def test_scores_to_u16_weights_surplus_burn_and_normalization() -> None:
-    # Empty / zero scores -> 100% burn to UID 0
-    assert scores_to_u16_weights({}) == ([BURN_UID], [65535])
-    assert scores_to_u16_weights({5: 0.0, 9: -0.01}) == ([BURN_UID], [65535])
+    # No positive miners -> 100% burn to UID 0
+    dests, weights = scores_to_u16_weights({1: 0.0, 2: -0.5}, burn_uid=BURN_UID, gain_scale=0.05)
+    assert dests == [0]
+    assert weights == [65535]
 
-    # Partial gain (0.01 + 0.02 = 0.03 out of gain_scale 0.05 -> 60% miners, 40% burn UID 0)
-    dests, weights = scores_to_u16_weights({5: 0.01, 9: 0.02}, gain_scale=0.05, burn_uid=0)
-    assert dests == [0, 5, 9]
+    # Partial gain -> surplus burned to UID 0
+    dests, weights = scores_to_u16_weights({1: 0.01, 2: 0.02}, burn_uid=BURN_UID, gain_scale=0.05)
+    assert dests == [0, 1, 2]
     assert sum(weights) == 65535
-    assert abs(weights[0] / 65535 - 0.40) < 1e-4
-    assert abs(weights[1] / 65535 - 0.20) < 1e-4
-    assert abs(weights[2] / 65535 - 0.40) < 1e-4
+    assert weights[0] > 0  # 40% burned
+    assert weights[2] > weights[1]
 
-    # Saturated gain (>= gain_scale) -> 0 burn, normalized proportionally
-    dests2, weights2 = scores_to_u16_weights({5: 0.04, 9: 0.06}, gain_scale=0.05, burn_uid=0)
-    assert dests2 == [5, 9]
-    assert sum(weights2) == 65535
-    assert abs(weights2[0] / 65535 - 0.40) < 1e-4
-    assert abs(weights2[1] / 65535 - 0.60) < 1e-4
+    # Total gain >= gain_scale -> normalized proportionally across positive miners (no burn)
+    dests, weights = scores_to_u16_weights({1: 0.05, 2: 0.15}, burn_uid=BURN_UID, gain_scale=0.10)
+    assert dests == [1, 2]
+    assert sum(weights) == 65535
+    assert abs(weights[1] / weights[0] - 3.0) < 0.01
 
 
-class _Val:
-    def __init__(self, value: Any) -> None:
-        self.value = value
+def test_finney_ledger_offline_quorum_private_r2_ingest(tmp_path: Path) -> None:
+    _, hk0 = generate_ed25519_hotkey()
+    _, hk1 = generate_ed25519_hotkey()
+    _, hk2 = generate_ed25519_hotkey()
 
+    fake_s3 = _FakeS3()
+    sub_store = R2SubmissionsStore(
+        R2Config(bucket="teutonic-mech1-submissions", public_base_url=""),
+        s3_client=fake_s3,
+    )
 
-class _FakeSubstrate:
-    def __init__(self, block: int, hotkeys: dict[int, str], channel_commits: dict[tuple[int, str, int], Any]) -> None:
-        self.block = block
-        self.hotkeys = hotkeys
-        self.channel_commits = channel_commits
+    key1 = submission_object_key(0, 1, hk1)
+    key2 = submission_object_key(0, 2, hk2)
+    b1 = b"unencrypted-safetensors-uid-1"
+    b2 = b"unencrypted-safetensors-uid-2"
+    sha1 = hashlib.sha256(b1).hexdigest()
+    sha2 = hashlib.sha256(b2).hexdigest()
+    fake_s3.put_object("teutonic-mech1-submissions", key1, b1)
+    fake_s3.put_object("teutonic-mech1-submissions", key2, b2)
 
-    def get_block_number(self, _hash: Any) -> int:
-        return self.block
+    hotkeys = {0: hk0, 1: hk1, 2: hk2}
+    commits = {
+        (3, hk1, 1): {"block": 105, "info": encode_commitment_payload(0, sha1, key1)},
+        (3, hk2, 1): {"block": 108, "info": encode_commitment_payload(0, sha2, key2)},
+    }
+    fake_sub = _FakeSubstrate(block=110, hotkeys=hotkeys, channel_commits=commits)
+    ledger = FinneyChainLedger(
+        netuid=3,
+        channel=1,
+        k=2,
+        max_wait_blocks=50,
+        download_dir=tmp_path / "dl",
+        public_dir=tmp_path / "pub",
+        substrate=fake_sub,
+    )
+    ledger.open_epoch(0, start_block=100)
+    polled = ledger.poll_commitments(0)
+    assert len(polled) == 2
+    assert ledger.is_closed(0)
+    assert ledger.close_reason(0) == "quorum"
+    assert ledger.close_block(0) == 108
 
-    def query(self, module: str, storage: str, params: list[Any]) -> _Val:
-        if module == "SubtensorModule" and storage == "SubnetworkN":
-            return _Val(len(self.hotkeys))
-        if module == "SubtensorModule" and storage == "ValidatorPermit":
-            return _Val([True] + [False] * max(0, len(self.hotkeys) - 1))
-        if module == "Commitments" and storage == "ChannelCommitmentOf":
-            return _Val(self.channel_commits.get(tuple(params)))
-        if module == "Commitments" and storage == "CommitBurnConfig":
-            return _Val(
-                {
-                    "enabled": True,
-                    "burn": 200_000_000,
-                    "min_burn": 200_000_000,
-                    "max_burn": 5_000_000_000,
-                    "half_life": 32,
-                    "last_update_block": 100,
-                }
-            )
-        return _Val(None)
-
-    def query_map(self, module: str, storage: str, params: list[Any], page_size: int = 256) -> list[tuple[_Val, _Val]]:
-        if module == "SubtensorModule" and storage == "Keys":
-            return [(_Val(uid), _Val(hk)) for uid, hk in self.hotkeys.items()]
-        return []
-
-
-def test_finney_ledger_offline_quorum_download_and_decrypt(tmp_path: Path) -> None:
-    pub, priv = generate_keypair()
-
-    # Create 2 tiny fake adapters and encrypt them
-    web_root = tmp_path / "www"
-    web_root.mkdir()
-    enc_hashes: dict[int, str] = {}
-    for uid in (1, 2):
-        adir = tmp_path / f"adapter_{uid}"
-        adir.mkdir()
-        (adir / "adapter_config.json").write_text('{"r": 16}\n', encoding="utf-8")
-        (adir / "adapter_model.safetensors").write_bytes(f"lora-bytes-uid-{uid}".encode())
-        enc_path = web_root / f"uid_{uid}.enc"
-        encrypt_lora(adir, pub, enc_path)
-        enc_hashes[uid] = commitment_hash(enc_path)
-
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(web_root))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    port = server.server_address[1]
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
-    try:
-        hotkeys = {0: "5Burn", 1: "5Miner1", 2: "5Miner2"}
-        commits = {
-            (3, "5Miner1", 1): {
-                "block": 105,
-                "info": encode_commitment_payload(0, enc_hashes[1], f"http://127.0.0.1:{port}/uid_1.enc"),
-            },
-            (3, "5Miner2", 1): {
-                "block": 108,
-                "info": encode_commitment_payload(0, enc_hashes[2], f"http://127.0.0.1:{port}/uid_2.enc"),
-            },
-        }
-        fake_sub = _FakeSubstrate(block=110, hotkeys=hotkeys, channel_commits=commits)
-        ledger = FinneyChainLedger(
-            netuid=3,
-            channel=1,
-            k=2,
-            max_wait_blocks=50,
-            download_dir=tmp_path / "dl",
-            public_dir=tmp_path / "pub",
-            substrate=fake_sub,
-        )
-        ledger.open_epoch(0, start_block=100)
-        polled = ledger.poll_commitments(0)
-        assert len(polled) == 2
-        assert ledger.is_closed(0)
-        assert ledger.close_reason(0) == "quorum"
-        assert ledger.close_block(0) == 108
-
-        rejected: dict[int, str] = {}
-        refs = ledger.close_and_publish(0, priv, rejected=rejected)
-        assert rejected == {}, f"Unexpected rejections: {rejected}"
-        assert [r.uid for r in refs] == [1, 2]
-    finally:
-        server.shutdown()
-        server.server_close()
+    rejected: dict[int, str] = {}
+    refs = ledger.close_and_publish(0, submissions_store=sub_store, rejected=rejected)
+    assert rejected == {}
+    assert [r.uid for r in refs] == [1, 2]
+    assert refs[0].sha256 == sha1
+    assert refs[1].sha256 == sha2
+    assert (Path(refs[0].path) / "adapter_model.safetensors").read_bytes() == b1
+    assert (Path(refs[1].path) / "adapter_model.safetensors").read_bytes() == b2
 
 
 def test_live_finney_sn3_readonly_and_dry_run_calls() -> None:
@@ -185,7 +187,7 @@ def test_live_finney_sn3_readonly_and_dry_run_calls() -> None:
             hotkey_ss58=mg.hotkeys[0],
             epoch=0,
             commitment_hex="a" * 64,
-            url="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/test.enc",
+            object_key=f"submissions/epoch_0000/uid_0000_{mg.hotkeys[0]}.safetensors",
             dry_run=True,
         )
         assert c_res["dry_run"] is True

@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
-import sys
 import time
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from teutonic_m1 import config
 from teutonic_m1.chain.finney import (
@@ -19,44 +16,81 @@ from teutonic_m1.chain.finney import (
     DEFAULT_NETUID,
     FINNEY_WS_URL,
     FinneyChainLedger,
-    scores_to_u16_weights,
 )
-from teutonic_m1.protocol.crypto import commitment_hash, encrypt_lora, generate_keypair
+from teutonic_m1.crypto.presigned import (
+    decrypt_presigned_url,
+    encode_ss58_public_key,
+    load_ed25519_signing_key,
+)
 from teutonic_m1.protocol.loo_lcb import score_epoch_loo_lcb
 from teutonic_m1.storage.r2 import (
+    DEFAULT_MAX_SUBMISSION_BYTES,
     DEFAULT_R2_PUBLIC_URL,
     R2ArtifactStore,
     R2Config,
+    R2SubmissionsStore,
     download_checkpoint,
     fetch_latest_manifest,
+    fetch_presigned_envelope,
+    publish_epoch_presigned_urls,
+    sha256_file,
+    submission_object_key,
+    upload_adapter_via_presigned_url,
 )
 
 
-def _load_keypair(mnemonic_or_uri: Optional[str], keyfile: Optional[str]) -> object:
-    from substrateinterface import Keypair
+def _load_keypair(
+    mnemonic_or_uri: Optional[str],
+    keyfile: Optional[str],
+    *,
+    ed25519: bool = False,
+) -> Any:
+    from substrateinterface import Keypair, KeypairType
+
+    ctype = KeypairType.ED25519 if ed25519 else KeypairType.SR25519
 
     if mnemonic_or_uri:
         if mnemonic_or_uri.startswith("//"):
-            return Keypair.create_from_uri(mnemonic_or_uri)
-        return Keypair.create_from_mnemonic(mnemonic_or_uri)
+            return Keypair.create_from_uri(mnemonic_or_uri, crypto_type=ctype)
+        return Keypair.create_from_mnemonic(mnemonic_or_uri, crypto_type=ctype)
     if keyfile:
         raw = Path(keyfile).read_text(encoding="utf-8").strip()
         if raw.startswith("{"):
             data = json.loads(raw)
-            if "secretPhrase" in data:
-                return Keypair.create_from_mnemonic(data["secretPhrase"])
             if "secretSeed" in data:
-                return Keypair.create_from_seed(data["secretSeed"])
+                return Keypair.create_from_seed(data["secretSeed"], crypto_type=ctype)
+            if "secretPhrase" in data:
+                return Keypair.create_from_mnemonic(data["secretPhrase"], crypto_type=ctype)
         if raw.startswith("//"):
-            return Keypair.create_from_uri(raw)
-        return Keypair.create_from_mnemonic(raw)
+            return Keypair.create_from_uri(raw, crypto_type=ctype)
+        return Keypair.create_from_mnemonic(raw, crypto_type=ctype)
     raise ValueError("Provide --key-uri / --keyfile (or use --dry-run)")
+
+
+def _load_miner_ed25519_key(key_uri: Optional[str], keyfile: Optional[str]) -> Any:
+    if keyfile:
+        return load_ed25519_signing_key(Path(keyfile))
+    if key_uri:
+        return load_ed25519_signing_key(key_uri)
+    raise ValueError("Provide --keyfile or --key-uri for your Ed25519 miner hotkey")
+
+
+def _resolve_adapter_safetensors(adapter_path: Path) -> Path:
+    p = adapter_path.resolve()
+    if p.is_dir():
+        candidate = p / "adapter_model.safetensors"
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"No adapter_model.safetensors found in directory {p}")
+    if not p.is_file():
+        raise FileNotFoundError(f"Adapter file not found: {p}")
+    return p
 
 
 def _build_miner_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="teutonic-miner",
-        description="Teutonic Mechanism 1 (SN3) public miner CLI",
+        description="Teutonic Mechanism 1 (SN3) public miner CLI (Ed25519 pre-signed private R2 flow)",
     )
     p.add_argument("--r2-base-url", default=DEFAULT_R2_PUBLIC_URL, help="Public R2 model bucket base URL")
     p.add_argument("--ws-url", default=FINNEY_WS_URL, help="Bittensor finney WebSocket RPC URL")
@@ -72,30 +106,75 @@ def _build_miner_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--dest", type=Path, required=True, help="Destination checkpoint directory")
     p_dl.add_argument("--workers", type=int, default=4)
 
-    p_commit = sub.add_parser("commit", help="Commit an encrypted LoRA URL on finney SN3")
+    p_fp = sub.add_parser(
+        "fetch-presigned",
+        help="Fetch and decrypt your epoch's Ed25519-sealed pre-signed R2 PUT URL",
+    )
+    p_fp.add_argument("--epoch", type=int, default=None, help="Epoch (default: latest.json)")
+    p_fp.add_argument("--hotkey", default=None, help="Miner Ed25519 hotkey SS58 (inferred from key if omitted)")
+    p_fp.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed hex, mnemonic, or //URI")
+    p_fp.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON file")
+
+    p_up = sub.add_parser(
+        "upload",
+        help="Decrypt pre-signed R2 PUT URL, upload unencrypted .safetensors, and commit SHA-256 on SN3",
+    )
+    p_up.add_argument("--epoch", type=int, default=None, help="Epoch (default: latest.json)")
+    p_up.add_argument(
+        "--adapter",
+        type=Path,
+        required=True,
+        help="Path to unencrypted adapter .safetensors file or adapter directory",
+    )
+    p_up.add_argument("--hotkey", default=None, help="Miner Ed25519 hotkey SS58 (inferred from key if omitted)")
+    p_up.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed hex, mnemonic, or //URI")
+    p_up.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON file")
+    p_up.add_argument("--commit-key-uri", default=None, help="Optional coldkey/signer URI for set_commitment_to")
+    p_up.add_argument("--commit-keyfile", default=None, help="Optional coldkey/signer keyfile for set_commitment_to")
+    p_up.add_argument("--max-burn-rao", type=int, default=None)
+    p_up.add_argument("--skip-commit", action="store_true", help="Upload to private R2 only; skip on-chain commit")
+    p_up.add_argument("--dry-run", action="store_true", help="Compose on-chain commit without submitting")
+
+    p_commit = sub.add_parser(
+        "commit",
+        help="Submit on-chain SHA-256 commitment for an uploaded unencrypted adapter on finney SN3",
+    )
     p_commit.add_argument("--epoch", type=int, required=True)
-    p_commit.add_argument("--ciphertext", type=Path, required=True, help="Path to encrypted .enc file")
-    p_commit.add_argument("--url", required=True, help="Public HTTPS URL where ciphertext is hosted")
-    p_commit.add_argument("--hotkey", required=True, help="Miner hotkey SS58 address")
+    p_commit.add_argument(
+        "--adapter",
+        type=Path,
+        required=True,
+        help="Path to unencrypted adapter .safetensors file or adapter directory",
+    )
+    p_commit.add_argument("--hotkey", required=True, help="Miner Ed25519 hotkey SS58 address")
+    p_commit.add_argument(
+        "--object-key",
+        default=None,
+        help="Private R2 object key (default: submissions/epoch_XXXX/uid_YYYY_<hotkey>.safetensors)",
+    )
+    p_commit.add_argument("--uid", type=int, default=None, help="Miner UID (used if --object-key is omitted)")
     p_commit.add_argument("--key-uri", default=None, help="Signing mnemonic or //URI (coldkey/hotkey)")
     p_commit.add_argument("--keyfile", default=None, help="Path to keyfile JSON or mnemonic")
+    p_commit.add_argument("--ed25519-signer", action="store_true", help="Load signing key as Ed25519")
     p_commit.add_argument("--max-burn-rao", type=int, default=None)
     p_commit.add_argument("--dry-run", action="store_true", help="Compose and verify call without submitting")
 
-    p_run = sub.add_parser("run", help="End-to-end: download latest -> train LoRA -> encrypt -> commit on SN3")
+    p_run = sub.add_parser(
+        "run",
+        help="End-to-end: download latest -> train LoRA -> pre-signed R2 upload -> commit SHA-256 on SN3",
+    )
     p_run.add_argument("--work-dir", type=Path, default=Path("./miner_work"))
     p_run.add_argument("--uid", type=int, required=True)
-    p_run.add_argument("--hotkey", required=True, help="Miner hotkey SS58 address")
-    p_run.add_argument("--public-url", required=True, help="Public HTTPS URL where .enc will be reachable")
-    p_run.add_argument("--upload-cmd", default=None, help="Shell command template with {file} to upload .enc")
+    p_run.add_argument("--hotkey", default=None, help="Miner Ed25519 hotkey SS58 (inferred from key if omitted)")
     p_run.add_argument("--steps", type=int, default=50)
     p_run.add_argument("--lr", type=float, default=1e-4)
     p_run.add_argument("--seq-len", type=int, default=2048)
     p_run.add_argument("--seed", type=int, default=42)
     p_run.add_argument("--data-cache", type=Path, default=Path("./r2_cache"))
-    p_run.add_argument("--validator-pubkey", default=None, help="Override validator X25519 pubkey hex")
-    p_run.add_argument("--key-uri", default=None)
-    p_run.add_argument("--keyfile", default=None)
+    p_run.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
+    p_run.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
+    p_run.add_argument("--commit-key-uri", default=None, help="Optional coldkey URI for set_commitment_to")
+    p_run.add_argument("--commit-keyfile", default=None, help="Optional coldkey keyfile for set_commitment_to")
     p_run.add_argument("--max-burn-rao", type=int, default=None)
     p_run.add_argument("--dry-run", action="store_true")
     return p
@@ -151,25 +230,101 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0
 
+    if args.cmd == "fetch-presigned":
+        epoch = args.epoch
+        if epoch is None:
+            latest = fetch_latest_manifest(args.r2_base_url)
+            epoch = int(latest["current_epoch"])
+        sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
+        hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
+        envelope = fetch_presigned_envelope(args.r2_base_url, epoch, hotkey)
+        payload = decrypt_presigned_url(sk, envelope)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "upload":
+        epoch = args.epoch
+        if epoch is None:
+            latest = fetch_latest_manifest(args.r2_base_url)
+            epoch = int(latest["current_epoch"])
+        sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
+        hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
+        adapter_file = _resolve_adapter_safetensors(args.adapter)
+
+        envelope = fetch_presigned_envelope(args.r2_base_url, epoch, hotkey)
+        payload = decrypt_presigned_url(sk, envelope)
+        adapter_sha = upload_adapter_via_presigned_url(
+            payload["put_url"],
+            adapter_file,
+            content_type=payload.get("content_type", "application/octet-stream"),
+            max_bytes=int(payload["max_bytes"]),
+        )
+
+        result: dict[str, Any] = {
+            "epoch": epoch,
+            "uid": payload["uid"],
+            "hotkey": hotkey,
+            "object_key": payload["object_key"],
+            "adapter_sha256": adapter_sha,
+            "uploaded": True,
+        }
+        if not args.skip_commit:
+            ledger = FinneyChainLedger(
+                ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel
+            )
+            try:
+                if args.dry_run:
+                    kp = None
+                elif args.commit_key_uri or args.commit_keyfile:
+                    kp = _load_keypair(args.commit_key_uri, args.commit_keyfile, ed25519=False)
+                else:
+                    kp = _load_keypair(args.key_uri, args.keyfile, ed25519=True)
+                result["commit_tx"] = ledger.commit_lora(
+                    keypair=kp,
+                    hotkey_ss58=hotkey,
+                    epoch=epoch,
+                    commitment_hex=adapter_sha,
+                    object_key=payload["object_key"],
+                    max_burn_rao=args.max_burn_rao,
+                    dry_run=args.dry_run,
+                )
+            finally:
+                ledger.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
     if args.cmd == "commit":
-        chash = commitment_hash(args.ciphertext)
+        adapter_file = _resolve_adapter_safetensors(args.adapter)
+        adapter_sha = sha256_file(adapter_file)
+        if args.object_key:
+            object_key = args.object_key
+        elif args.uid is not None:
+            object_key = submission_object_key(args.epoch, args.uid, args.hotkey)
+        else:
+            raise ValueError("Provide --object-key or --uid to derive the private R2 submission key")
+
         ledger = FinneyChainLedger(
             ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel
         )
         try:
-            kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
+            kp = (
+                None
+                if args.dry_run
+                else _load_keypair(args.key_uri, args.keyfile, ed25519=args.ed25519_signer)
+            )
             res = ledger.commit_lora(
                 keypair=kp,
                 hotkey_ss58=args.hotkey,
                 epoch=args.epoch,
-                commitment_hex=chash,
-                url=args.url,
+                commitment_hex=adapter_sha,
+                object_key=object_key,
                 max_burn_rao=args.max_burn_rao,
                 dry_run=args.dry_run,
             )
         finally:
             ledger.close()
-        res["commitment_sha256"] = chash
+        res["adapter_sha256"] = adapter_sha
+        res["object_key"] = object_key
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
@@ -180,22 +335,25 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
 
         latest = fetch_latest_manifest(args.r2_base_url)
         epoch = int(latest["current_epoch"])
-        vpub = args.validator_pubkey or latest["validator_x25519_pubkey"]
+        sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
+        hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
 
         work = args.work_dir.resolve()
         ckpt_dir = work / "checkpoints" / f"epoch_{epoch:04d}"
         lora_dir = work / "loras" / f"epoch_{epoch:04d}_uid_{args.uid}"
-        enc_path = work / "encrypted" / f"epoch_{epoch:04d}_uid_{args.uid}.enc"
-        enc_path.parent.mkdir(parents=True, exist_ok=True)
 
-        print(f"[miner] Downloading & verifying epoch {epoch} checkpoint from {args.r2_base_url}...", flush=True)
         download_checkpoint(args.r2_base_url, epoch, ckpt_dir, verify_sha256=True)
 
-        tok = AutoTokenizer.from_pretrained(str(ckpt_dir))
+        tok = AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True)
         sampler = EpochSampler(seed=args.seed, cache_dir=str(args.data_cache), tokenizer=tok)
-        batch = sampler.sample_training_batch(
-            epoch=epoch, uid=args.uid, n_sequences=args.steps, seq_len=args.seq_len
+        ep_data = sampler.sample_epoch(
+            epoch=epoch,
+            n_miners=1,
+            train_tokens_per_miner=args.steps * args.seq_len,
+            eval_tokens=args.seq_len,
+            seq_len=args.seq_len,
         )
+        batch = ep_data.miner_slices[0]
 
         print(f"[miner] Training rank-{config.DEFAULT_LORA_RANK} full-layer adapter ({args.steps} steps)...", flush=True)
         train_full_layer(
@@ -211,34 +369,54 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
             epoch=epoch,
             save_dtype="bfloat16",
         )
+        adapter_file = _resolve_adapter_safetensors(lora_dir)
 
-        print(f"[miner] Encrypting LoRA to validator pubkey {vpub[:16]}...", flush=True)
-        encrypt_lora(lora_dir, vpub, enc_path)
-        chash = commitment_hash(enc_path)
-
-        if args.upload_cmd:
-            cmd = args.upload_cmd.format(file=str(enc_path))
-            subprocess.run(cmd, shell=True, check=True)
+        envelope = fetch_presigned_envelope(args.r2_base_url, epoch, hotkey)
+        payload = decrypt_presigned_url(sk, envelope)
+        adapter_sha = upload_adapter_via_presigned_url(
+            payload["put_url"],
+            adapter_file,
+            content_type=payload.get("content_type", "application/octet-stream"),
+            max_bytes=int(payload["max_bytes"]),
+        )
 
         ledger = FinneyChainLedger(
             ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel
         )
         try:
-            kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
-            res = ledger.commit_lora(
+            if args.dry_run:
+                kp = None
+            elif args.commit_key_uri or args.commit_keyfile:
+                kp = _load_keypair(args.commit_key_uri, args.commit_keyfile, ed25519=False)
+            else:
+                kp = _load_keypair(args.key_uri, args.keyfile, ed25519=True)
+            commit_res = ledger.commit_lora(
                 keypair=kp,
-                hotkey_ss58=args.hotkey,
+                hotkey_ss58=hotkey,
                 epoch=epoch,
-                commitment_hex=chash,
-                url=args.public_url,
+                commitment_hex=adapter_sha,
+                object_key=payload["object_key"],
                 max_burn_rao=args.max_burn_rao,
                 dry_run=args.dry_run,
             )
         finally:
             ledger.close()
-        res["epoch"] = epoch
-        res["commitment_sha256"] = chash
-        print(json.dumps(res, indent=2, sort_keys=True))
+
+        print(
+            json.dumps(
+                {
+                    "epoch": epoch,
+                    "uid": args.uid,
+                    "hotkey": hotkey,
+                    "lora_dir": str(lora_dir),
+                    "object_key": payload["object_key"],
+                    "adapter_sha256": adapter_sha,
+                    "commit": commit_res,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 0
 
     return 2
@@ -253,19 +431,43 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p.add_argument("--netuid", type=int, default=DEFAULT_NETUID)
     p.add_argument("--mecid", type=int, default=DEFAULT_MECID)
     p.add_argument("--channel", type=int, default=DEFAULT_CHANNEL)
-    p.add_argument("--r2-env", type=Path, default=None, help="Optional .env file with TEUTONIC_R2_* credentials")
+    p.add_argument("--r2-env", type=Path, default=None, help="Public R2 .env file (TEUTONIC_R2_*)")
+    p.add_argument(
+        "--submissions-r2-env",
+        type=Path,
+        default=None,
+        help="Private submissions R2 .env file (TEUTONIC_R2_SUBMISSIONS_*)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show live SN3 metagraph, commit burn configs, and active channel commitments")
 
-    p_kg = sub.add_parser("keygen", help="Generate a new X25519 validator keypair")
-    p_kg.add_argument("--private-key-out", type=Path, required=True, help="Output file for private key hex (chmod 600)")
-
     p_pub = sub.add_parser("publish-checkpoint", help="Publish a checkpoint directory and latest.json to R2")
     p_pub.add_argument("--checkpoint-dir", type=Path, required=True)
     p_pub.add_argument("--epoch", type=int, required=True)
-    p_pub.add_argument("--validator-pubkey", required=True, help="Validator X25519 public key hex")
     p_pub.add_argument("--workers", type=int, default=4)
+
+    p_pre = sub.add_parser(
+        "publish-presigned",
+        help="Publish Ed25519-encrypted per-epoch pre-signed R2 PUT URLs for registered SN3 miners",
+    )
+    p_pre.add_argument("--epoch", type=int, required=True)
+    p_pre.add_argument("--expires-in", type=int, default=3600, help="Pre-signed PUT URL TTL in seconds")
+    p_pre.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
+    p_pre.add_argument("--cutoff-utc", default=None, help="Optional ISO-8601 UTC cutoff recorded in manifest.json")
+    p_pre.add_argument(
+        "--refresh-interval",
+        type=float,
+        default=0.0,
+        help="If > 0, continuously poll metagraph and refresh URLs as new UIDs register or URLs near expiry",
+    )
+    p_pre.add_argument("--workers", type=int, default=8)
+    p_pre.add_argument(
+        "--hotkeys-json",
+        type=Path,
+        default=None,
+        help="Optional JSON map {uid: hotkey_ss58} (skips live finney metagraph query)",
+    )
 
     p_w = sub.add_parser("set-weights", help="Convert LOO+LCB scores JSON to u16 weights (burn surplus to UID 0)")
     p_w.add_argument("--scores-json", type=Path, required=True, help="JSON map of {uid: lcb_score}")
@@ -277,16 +479,19 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--keyfile", default=None)
     p_w.add_argument("--dry-run", action="store_true")
 
-    p_ep = sub.add_parser("run-epoch", help="Poll SN3 commitments, score via Pure LOO+LCB, merge, publish to R2")
+    p_ep = sub.add_parser(
+        "run-epoch",
+        help="Publish pre-signed URLs, poll SN3 commitments, ingest private R2 submissions, score & merge",
+    )
     p_ep.add_argument("--epoch", type=int, required=True)
     p_ep.add_argument("--base-checkpoint", type=Path, required=True)
     p_ep.add_argument("--work-dir", type=Path, default=Path("./validator_work"))
-    p_ep.add_argument("--eval-server-url", required=True, help="vLLM Punica eval server URL")
-    p_ep.add_argument("--private-key-file", type=Path, required=True)
-    p_ep.add_argument("--validator-pubkey", required=True)
+    p_ep.add_argument("--eval-server-url", required=True, help="vLLM eval server URL")
     p_ep.add_argument("--k", type=int, default=config.DEFAULT_QUORUM_K)
     p_ep.add_argument("--max-wait-blocks", type=int, default=360)
     p_ep.add_argument("--poll-seconds", type=float, default=12.0)
+    p_ep.add_argument("--presigned-expires-in", type=int, default=3600)
+    p_ep.add_argument("--max-submission-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
     p_ep.add_argument("--lcb-z", type=float, default=2.0)
     p_ep.add_argument("--gain-scale", type=float, default=0.05)
     p_ep.add_argument("--key-uri", default=None)
@@ -295,17 +500,26 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _fetch_hotkeys_by_uid(args: argparse.Namespace, ledger: Optional[FinneyChainLedger] = None) -> dict[int, str]:
+    if getattr(args, "hotkeys_json", None) is not None:
+        raw = json.loads(args.hotkeys_json.read_text(encoding="utf-8"))
+        return {int(k): str(v) for k, v in raw.items()}
+    owns_ledger = ledger is None
+    if ledger is None:
+        ledger = FinneyChainLedger(
+            ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel
+        )
+    try:
+        mg = ledger.fetch_metagraph()
+        return dict(mg.hotkeys)
+    finally:
+        if owns_ledger:
+            ledger.close()
+
+
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_validator_parser()
     args = parser.parse_args(argv)
-
-    if args.cmd == "keygen":
-        pub, priv = generate_keypair()
-        args.private_key_out.parent.mkdir(parents=True, exist_ok=True)
-        args.private_key_out.write_text(priv + "\n", encoding="utf-8")
-        os.chmod(args.private_key_out, 0o600)
-        print(json.dumps({"validator_x25519_pubkey": pub, "private_key_file": str(args.private_key_out)}, indent=2))
-        return 0
 
     if args.cmd == "status":
         ledger = FinneyChainLedger(
@@ -351,12 +565,59 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         latest = store.publish_latest_pointer(
             current_epoch=args.epoch,
             checkpoint_sha256=manifest["checkpoint_sha256"],
-            validator_x25519_pubkey=args.validator_pubkey,
             netuid=args.netuid,
             mecid=args.mecid,
             channel=args.channel,
         )
         print(json.dumps({"manifest_url": manifest["manifest_url"], "latest": latest}, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "publish-presigned":
+        public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
+        submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
+
+        last_hotkeys: dict[int, str] = {}
+        last_publish_ts = 0.0
+        refresh_threshold = max(60.0, args.expires_in * (2.0 / 3.0))
+
+        while True:
+            hotkeys = _fetch_hotkeys_by_uid(args)
+            now = time.monotonic()
+            needs_publish = (
+                last_publish_ts == 0.0
+                or hotkeys != last_hotkeys
+                or (now - last_publish_ts) >= refresh_threshold
+            )
+            if needs_publish:
+                manifest = publish_epoch_presigned_urls(
+                    public_store,
+                    submissions_store,
+                    epoch=args.epoch,
+                    hotkeys_by_uid=hotkeys,
+                    expires_in=args.expires_in,
+                    cutoff_utc=args.cutoff_utc,
+                    max_bytes=args.max_bytes,
+                    max_workers=args.workers,
+                )
+                last_hotkeys = dict(hotkeys)
+                last_publish_ts = now
+                print(
+                    json.dumps(
+                        {
+                            "epoch": manifest["epoch"],
+                            "manifest_url": manifest["manifest_url"],
+                            "available_count": manifest["available_count"],
+                            "skipped_count": manifest["skipped_count"],
+                            "expires_at_utc": manifest["expires_at_utc"],
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+            if args.refresh_interval <= 0.0:
+                break
+            time.sleep(args.refresh_interval)
         return 0
 
     if args.cmd == "set-weights":
@@ -389,7 +650,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         from teutonic_m1.protocol.merge import merge_loras
 
         work = args.work_dir.resolve()
-        priv_hex = args.private_key_file.read_text(encoding="utf-8").strip()
+        public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
+        submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
         ledger = FinneyChainLedger(
             ws_url=args.ws_url,
             netuid=args.netuid,
@@ -403,15 +665,51 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             sb = ledger.open_epoch(args.epoch)
             print(f"[validator] Opened epoch {args.epoch} at block {sb} (k={args.k}, ch={args.channel})", flush=True)
+
+            last_hotkeys: dict[int, str] = {}
+            last_presigned_ts = 0.0
+            refresh_threshold = max(60.0, args.presigned_expires_in * (2.0 / 3.0))
+
             while not ledger.is_closed(args.epoch):
-                commits = ledger.poll_commitments(args.epoch)
+                mg = ledger.fetch_metagraph()
+                now = time.monotonic()
+                if (
+                    not args.dry_run
+                    and (
+                        last_presigned_ts == 0.0
+                        or mg.hotkeys != last_hotkeys
+                        or (now - last_presigned_ts) >= refresh_threshold
+                    )
+                ):
+                    pm = publish_epoch_presigned_urls(
+                        public_store,
+                        submissions_store,
+                        epoch=args.epoch,
+                        hotkeys_by_uid=mg.hotkeys,
+                        expires_in=args.presigned_expires_in,
+                        max_bytes=args.max_submission_bytes,
+                    )
+                    last_hotkeys = dict(mg.hotkeys)
+                    last_presigned_ts = now
+                    print(
+                        f"[validator] Published pre-signed PUT URLs for epoch {args.epoch}: "
+                        f"{pm['available_count']} available, {pm['skipped_count']} skipped",
+                        flush=True,
+                    )
+
+                commits = ledger.poll_commitments(args.epoch, metagraph=mg)
                 if ledger.is_closed(args.epoch):
                     break
                 print(f"[validator] Epoch {args.epoch}: {len(commits)}/{args.k} commitments...", flush=True)
                 time.sleep(args.poll_seconds)
 
             rejected: dict[int, str] = {}
-            refs = ledger.close_and_publish(args.epoch, priv_hex, rejected=rejected)
+            refs = ledger.close_and_publish(
+                args.epoch,
+                submissions_store=submissions_store,
+                rejected=rejected,
+                max_bytes=args.max_submission_bytes,
+            )
             print(
                 f"[validator] Epoch {args.epoch} closed ({ledger.close_reason(args.epoch)}): "
                 f"{len(refs)} published, {len(rejected)} rejected",
@@ -421,9 +719,16 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             if not refs:
                 lcb_scores: dict[int, float] = {}
             else:
-                tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint))
+                tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint), trust_remote_code=True)
                 sampler = EpochSampler(seed=9000 + args.epoch, cache_dir=str(work / "r2_cache"), tokenizer=tok)
-                eval_seqs = sampler.sample_eval_slice(epoch=args.epoch, n_sequences=64, seq_len=512)
+                ep_data = sampler.sample_epoch(
+                    epoch=args.epoch,
+                    n_miners=0,
+                    train_tokens_per_miner=0,
+                    eval_tokens=64 * 512,
+                    seq_len=512,
+                )
+                eval_seqs = ep_data.eval_slice
                 # Strict full-layer adapter schema & numerical validation before scoring
                 valid_refs = []
                 for r in refs:
@@ -474,16 +779,23 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             epoch=args.epoch,
                         )
                         if not args.dry_run:
-                            store = R2ArtifactStore(R2Config.from_env(args.r2_env))
-                            m = store.publish_checkpoint(next_ckpt, args.epoch + 1)
-                            store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
-                            store.publish_latest_pointer(
+                            m = public_store.publish_checkpoint(next_ckpt, args.epoch + 1)
+                            public_store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
+                            public_store.publish_latest_pointer(
                                 current_epoch=args.epoch + 1,
                                 checkpoint_sha256=m["checkpoint_sha256"],
-                                validator_x25519_pubkey=args.validator_pubkey,
                                 netuid=args.netuid,
                                 mecid=args.mecid,
                                 channel=args.channel,
+                            )
+                            mg_next = ledger.fetch_metagraph()
+                            publish_epoch_presigned_urls(
+                                public_store,
+                                submissions_store,
+                                epoch=args.epoch + 1,
+                                hotkeys_by_uid=mg_next.hotkeys,
+                                expires_in=args.presigned_expires_in,
+                                max_bytes=args.max_submission_bytes,
                             )
 
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)

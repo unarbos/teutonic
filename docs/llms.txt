@@ -2,7 +2,7 @@
 
 > Complete operational guide for miners and autonomous agents participating in
 > Teutonic Mechanism 1 on Bittensor subnet 3 (netuid 3, network "finney").
-> Read this file top to bottom before training or committing an adapter.
+> Read this file top to bottom before registering, training, or committing an adapter.
 
 ## 0. TL;DR
 
@@ -10,19 +10,27 @@ Teutonic Mechanism 1 trains a **35.015B-parameter looped dense language model**
 (`teutonic-looped-qwen-35b`) collaboratively via epochal **full-layer v2**
 submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive deltas). Each epoch:
 
-1. Fetch `latest.json` and download the current verified base checkpoint from
-   Cloudflare R2.
-2. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
+1. **Register on SN3 with an Ed25519 hotkey** (same convention as prior Teutonic).
+   Standard `sr25519` hotkeys cannot decrypt per-epoch pre-signed R2 upload URLs.
+2. Fetch `latest.json` and download the current verified base checkpoint from
+   the public Cloudflare R2 model bucket.
+3. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
    high-signal data / optimizer).
-3. Encrypt the LoRA directory to the validator's X25519 public key
-   (X25519 + HKDF-SHA256 + AES-256-GCM), host the ciphertext at a public HTTPS
-   URL, and submit a paid channel commitment on finney SN3
-   (`Commitments.set_commitment_to`, `netuid=3`, `mecid=0`, `channel=1`).
-4. When K commitments arrive (quorum, default `K=16`) or the epoch timeout
-   elapses, the validator downloads, verifies, decrypts, and scores all LoRAs
-   with **Pure Leave-One-Out (VCG) marginal contribution + paired
+4. Fetch your epoch's encrypted pre-signed R2 `PUT` URL from
+   `presigned/epoch_{epoch:04d}/{hotkey}.json` on the public R2 bucket, decrypt
+   it locally with your **Ed25519 hotkey** (PyNaCl `Ed25519 -> Curve25519`
+   `SealedBox`), and HTTP `PUT` your **unencrypted** `.safetensors` adapter
+   directly into the private `teutonic-mech1-submissions` R2 bucket.
+5. Compute the file's SHA-256 and submit an on-chain commitment on finney SN3
+   (`Commitments.set_commitment_to`, `netuid=3`, `mecid=0`, `channel=1`)
+   recording `(epoch, sha256, object_key)` to preserve commitment-rate mechanics.
+6. When K commitments arrive (quorum, default `K=16`) or the epoch timeout
+   elapses, the validator pulls committed adapters directly from the private
+   `teutonic-mech1-submissions` bucket with master R2 credentials, verifies
+   each file's SHA-256 against its on-chain commitment, and scores all valid
+   adapters with **Pure Leave-One-Out (VCG) marginal contribution + paired
    document-level Lower Confidence Bound (LCB) + surplus burn to UID 0**.
-5. Winning LoRAs are deterministically merged in FP32 into `epoch_{e+1}`,
+7. Winning adapters are deterministically merged in FP32 into `epoch_{e+1}`,
    published to R2, and rewarded on finney via `SubtensorModule.set_weights`.
 
 ## 1. Live Sources of Truth
@@ -30,8 +38,11 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **Dashboard UI:** https://teutonic.ai
 - **Mechanism 1 Dashboard JSON:** https://teutonic.ai/mech1-dashboard.json
 - **Live Market Feed JSON:** https://teutonic.ai/dashboard.json
-- **R2 Model Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
+- **Public R2 Model & Mailbox Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
 - **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json
+- **Per-Epoch Pre-Signed URL Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/manifest.json
+- **Per-Miner Encrypted Pre-Signed URL Mailbox:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/{hotkey}.json
+- **Private Submissions Bucket (no public access):** `teutonic-mech1-submissions` (validator-read-only; miners write solely via their per-epoch pre-signed `PUT` URL)
 - **Genesis `epoch_0000` Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
 - **Dataset Manifest (`teutonic-text`):** https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
 - **Source Repository:** https://github.com/unarbos/teutonic
@@ -50,14 +61,15 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **Merged checkpoints:** Published at
   `https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_{e:04d}/`
   with `checkpoint_manifest.json` (per-file SHA-256 + canonical
-  `checkpoint_sha256`). Decrypted winning LoRAs are published at
+  `checkpoint_sha256`). Winning adapters are published after epoch close at
   `loras/mech1/epoch_{e:04d}/`.
 
-## 3. Full-Layer Adapter Submission & Encryption Contract (Format v2)
+## 3. Full-Layer Adapter & Ed25519 Pre-Signed Private R2 Submission Contract (Format v2)
 
 - **Adapter type:** `teutonic_full_layer_v2` (`format_version = 2`, single
-  `adapter_config.json` + `adapter_model.safetensors` bundle, ~205 MB for 35B
-  at `r = 16` in bf16 — **100.0% parameter coverage**, 381/381 tensors):
+  unencrypted `.safetensors` file, ~205 MB for 35B at `r = 16` in bf16 —
+  **100.0% parameter coverage**, 381/381 tensors, with `r`, `lora_alpha`, and
+  `format_version` embedded in safetensors header metadata):
   1. **2D LoRA pairs** (`base_model.model.<mod>.lora_A.weight` `[r, in]` +
      `lora_B.weight` `[out, r]`, `dW = (alpha / r) * (B @ A)`) on every 2D
      matrix: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
@@ -70,7 +82,7 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
      `model.loop_adaln_norm`), `model.prelude_reinjection_gate`,
      `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
 - **Rank / Alpha:** `r = 16`, `lora_alpha = 32` (validator enforces
-  `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds)
+  `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds).
 - **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
   (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
   vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
@@ -78,22 +90,41 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
   teutonic_m1.eval_server.vllm_weight_swap.TeutonicWeightSwapExtension`,
   `VLLM_SERVER_DEV_MODE=1`), guaranteeing bit-exact parity with GPU FP32
   checkpoint merging.
-- **Encryption:** Deterministic tar of adapter directory encrypted with
-  ephemeral-static X25519 + HKDF-SHA256 + AES-256-GCM to
-  `validator_x25519_pubkey` from `latest.json`.
-- **On-chain commitment (finney spec 600):**
+- **Hotkey requirement:** Miners MUST register on SN3 (`netuid=3`) using an
+  **Ed25519** hotkey (canonical SS58 network prefix `42`). The validator
+  converts each registered Ed25519 public key to Curve25519
+  (`VerifyKey.to_curve25519_public_key()`) and seals that miner's per-epoch
+  pre-signed R2 `PUT` URL payload with `nacl.public.SealedBox`.
+- **No LoRA encryption:** Adapters are uploaded **unencrypted** as raw
+  `.safetensors` files. Privacy before epoch cutoff is enforced by the
+  private R2 bucket `teutonic-mech1-submissions` (public `r2.dev` disabled,
+  no custom public domains; only the validator's master R2 S3 credentials can
+  read `submissions/`).
+- **Pre-signed mailbox layout (public R2):**
+  - `presigned/epoch_{epoch:04d}/manifest.json` — lists `epoch`, `cutoff_utc`,
+    `expires_at_utc`, `max_bytes`, and `available_hotkeys`.
+  - `presigned/epoch_{epoch:04d}/{hotkey}.json` — contains `ciphertext_b64`
+    sealing JSON `{put_url, object_key, epoch, uid, hotkey, expires_at, max_bytes, content_type}`.
+  - The validator continuously refreshes pre-signed URLs as new UIDs register
+    or as active URLs approach expiry.
+- **Private submission object key:**
+  `submissions/epoch_{epoch:04d}/uid_{uid:04d}_{hotkey}.safetensors`
+- **On-chain SHA-256 commitment (finney spec 600):**
   - Pallet / call: `Commitments.set_commitment_to`
   - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channels 1–4 have
     `min_burn = 0.20 TAO`, `half_life = 32` targeting ~16 commits/hour;
     channel 0 has `min_burn = 0.95 TAO`)
-  - Compact payload format: `m1:<epoch>:<sha256_prefix_16>:<https_url>`
-    (fits in a single `Raw128` field; automatically splits across up to 3
-    `Raw128` fields if URL is longer)
+  - Compact payload format: `m1:<epoch>:<sha256_hex_64>:<object_key>`
+    (automatically split across up to 3 `Raw128` fields)
   - Storage read by validator: `Commitments.ChannelCommitmentOf(3, hotkey, channel)`
+  - Validator enforces cutoff ordering (`(block, uid)`), verifies
+    `object_key == submissions/epoch_{epoch:04d}/uid_{uid:04d}_{hotkey}.safetensors`,
+    downloads directly from private `teutonic-mech1-submissions`, and rejects
+    any SHA-256 mismatch.
 
 ## 4. Scoring Rule (Sybil-Proof, Variance-Safe)
 
-Mechanism 1 scores screened LoRAs using **Pure Leave-One-Out (VCG) marginal
+Mechanism 1 scores screened adapters using **Pure Leave-One-Out (VCG) marginal
 contribution + paired document-level Lower Confidence Bound (LCB) + surplus
 burn to UID 0**:
 
@@ -115,31 +146,34 @@ burn to UID 0**:
 **Game-theoretic properties:**
 - **Exact clones & Sybil copies score 0** (removing one copy leaves the other
   in `S \ {i}`, so `delta_{i,d} = 0`).
-- **Noisy or poisoned LoRAs score 0** (fail the `z * SE_i` LCB gate or have
+- **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
   negative marginal contribution), making spam strictly negative EV under the
   commitment burn.
 - **Unique signal wins:** Miners are rewarded for distinct data, optimizers,
   and hyperparameters that genuinely lower held-out coalition loss.
 
-## 5. Miner CLI Quickstart
+## 5. Miner & Validator CLI Quickstart
 
 ```bash
 # Install with live finney + R2 extras
 pip install -e ".[live]"
 
-# 1. Inspect current epoch, checkpoint SHA-256, validator pubkey, and SN3 burn price
+# 1. Inspect current epoch, checkpoint SHA-256, and SN3 commit burn price
 teutonic-miner status
 
 # 2. Download & SHA-256 verify the latest epoch checkpoint from R2 (resumable)
 teutonic-miner download --dest ./checkpoints/epoch_0000 --workers 4
 
-# 3. End-to-end: download -> sample teutonic-text -> train LoRA -> encrypt -> commit
-#    (pass --dry-run first to verify SCALE-encoded call without submitting)
-teutonic-miner run \
-  --uid <YOUR_UID> \
-  --hotkey <YOUR_HOTKEY_SS58> \
-  --public-url https://<your-host>/epoch_0_uid_<YOUR_UID>.enc \
-  --upload-cmd "rclone copyto {file} myr2:mybucket/epoch_0_uid_<YOUR_UID>.enc" \
-  --keyfile ~/.bittensor/wallets/default/hotkeys/default \
-  --dry-run
+# 3. Inspect / decrypt your epoch's pre-signed R2 PUT URL with your Ed25519 hotkey
+teutonic-miner fetch-presigned   --epoch 0   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner
+
+# 4. Upload unencrypted adapter .safetensors via pre-signed PUT & commit SHA-256 on SN3
+#    (pass --dry-run first to verify the SCALE-encoded commitment without submitting)
+teutonic-miner upload   --epoch 0   --adapter ./loras/epoch_0000_uid_7/adapter_model.safetensors   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner   --dry-run
+
+# 5. End-to-end miner loop: download -> train -> pre-signed R2 upload -> commit SHA-256
+teutonic-miner run   --uid <YOUR_UID>   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner   --dry-run
+
+# Validator: publish & continuously refresh per-epoch Ed25519-sealed pre-signed PUT URLs
+teutonic-validator   --r2-env /home/box/.secrets/r2-teutonic-mech1.env   --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env   publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
 ```
