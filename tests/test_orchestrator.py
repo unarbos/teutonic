@@ -270,8 +270,17 @@ def test_normalization_helpers(tmp_path: Path):
     assert subs[1].uid == 1 and subs[1].commitment == "bb" and subs[1].ciphertext_path.endswith("u1.enc")
 
 
-def test_default_backend_raises_clear_missing_module_error(tmp_path: Path):
-    """When sibling modules are not yet merged, DefaultBackend raises MissingModuleError."""
+def test_default_backend_raises_clear_missing_module_error(tmp_path: Path, monkeypatch):
+    """When sibling modules are absent, DefaultBackend raises MissingModuleError."""
+    import sys
+
+    for name in (
+        "teutonic_m1.model.init_checkpoint",
+        "teutonic_m1.protocol.crypto",
+        "teutonic_m1.eval_server.client",
+        "teutonic_m1.data.teutonic_dataset",
+    ):
+        monkeypatch.setitem(sys.modules, name, None)
     be = DefaultBackend()
     with pytest.raises(MissingModuleError, match="Module A"):
         be.init_base_checkpoint("tiny", str(tmp_path / "ckpt"), seed=0, dtype="float32")

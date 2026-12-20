@@ -370,6 +370,9 @@ class LocalHFScorer:
             # Register custom looped_qwen model if Module A is present
             try:
                 import teutonic_m1.model  # noqa: F401
+                # teutonic_m1.model is lazy; importing modeling registers
+                # LoopedQwenForCausalLM with AutoModelForCausalLM.
+                import teutonic_m1.model.modeling  # noqa: F401
             except Exception:
                 pass
             from transformers import AutoModelForCausalLM

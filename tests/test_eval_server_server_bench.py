@@ -74,9 +74,13 @@ def test_server_cli_dry_run(capsys):
 
 
 def test_register_looped_model_plugin_handles_absent_and_present(monkeypatch):
-    # Without teutonic_m1.model.vllm_plugin installed, returns False cleanly
-    monkeypatch.delitem(sys.modules, "teutonic_m1.model.vllm_plugin", raising=False)
+    # Simulate Module A absent: None in sys.modules makes the import raise ImportError
+    import teutonic_m1.model as _model_pkg
+
+    monkeypatch.delattr(_model_pkg, "vllm_plugin", raising=False)
+    monkeypatch.setitem(sys.modules, "teutonic_m1.model.vllm_plugin", None)
     assert server.register_looped_model_plugin() is False
+    monkeypatch.delitem(sys.modules, "teutonic_m1.model.vllm_plugin", raising=False)
 
     # Inject a fake plugin module and verify register() is invoked
     called = []
