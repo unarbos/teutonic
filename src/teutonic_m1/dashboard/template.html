@@ -142,7 +142,7 @@ tr:hover small{color:inherit}
     <dl class="weight-grid">
       <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
       <div><dt>QUORUM</dt><dd id="quorum">--</dd></div>
-      <div><dt>BASE LOSS</dt><dd id="loss">--</dd></div>
+      <div><dt>COALITION LOSS</dt><dd id="loss">--</dd></div>
       <div><dt>TOTAL Δ</dt><dd id="delta">--</dd></div>
       <div><dt>MERGED LORAS</dt><dd id="merged">--</dd></div>
       <div><dt>POISON REJECTED</dt><dd id="poison">--</dd></div>
@@ -358,7 +358,7 @@ function renderEval(e, p) {
 const chart = el("mini-loss-chart"), tip = el("mini-loss-tip");
 const tracks = [
   ["eval_loss_before","PRE-MERGE","Fresh slice","var(--mini1)"],
-  ["eval_loss_after_same_slice","POST-MERGE","Same slice","var(--mini2)"],
+  ["eval_loss_after_same_slice","COALITION","Same slice","var(--mini2)"],
   ["next_eval_loss","NEXT EPOCH","Fresh slice","var(--mini3)"]
 ];
 const hidden = new Set();
@@ -462,7 +462,7 @@ function drawChart() {
     cursor.setAttribute("x2",x(i));
     cursor.setAttribute("opacity",1);
     tip.textContent = ["EPOCH "+r.epoch,"PRE-MERGE  "+fixed(r.eval_loss_before),
-      "POST-MERGE "+fixed(r.eval_loss_after_same_slice),"Δ "+signed(r.delta),
+      "COALITION  "+fixed(r.eval_loss_after_same_slice),"Δ "+signed(r.delta),
       "NEXT FRESH "+fixed(r.next_eval_loss),"MERGED "+r.n_merged].join("\n");
     tip.hidden = false;
     tip.style.left = Math.max(0,px+tip.offsetWidth+15>width ? px-tip.offsetWidth-12 : px+12)+"px";

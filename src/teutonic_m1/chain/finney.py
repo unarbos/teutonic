@@ -865,6 +865,40 @@ class FinneyChainLedger:
             )
         return call, dests, weights
 
+    def effective_version_key(self, version_key: int) -> int:
+        """Raise version_key to the subnet's on-chain WeightsVersionKey when it is lower.
+
+        The chain rejects set_weights with version_key < WeightsVersionKey at pool validation
+        (Invalid Transaction, Custom error: 255 = BadRequest).
+        """
+        try:
+            onchain = int(self.substrate.query("SubtensorModule", "WeightsVersionKey", [self.netuid]).value or 0)
+        except Exception:  # noqa: BLE001
+            return int(version_key)
+        if onchain > int(version_key):
+            print(
+                f"[validator] version_key {int(version_key)} < on-chain WeightsVersionKey {onchain}; using {onchain}",
+                flush=True,
+            )
+            return onchain
+        return int(version_key)
+
+    def weights_rate_limit_wait_blocks(self, hotkey_ss58: str) -> tuple[int, int]:
+        """Return (blocks_to_wait, earliest_block) before hotkey may set weights again (0 if allowed)."""
+        try:
+            uid = self.substrate.query("SubtensorModule", "Uids", [self.netuid, hotkey_ss58]).value
+            if uid is None:
+                return 0, 0
+            last = int(self.substrate.query("SubtensorModule", "LastUpdate", [self.netuid]).value[int(uid)])
+            limit = int(self.substrate.query("SubtensorModule", "WeightsSetRateLimit", [self.netuid]).value or 0)
+            now = int(self.substrate.get_block_number(None))
+        except Exception:  # noqa: BLE001
+            return 0, 0
+        if last == 0:
+            return 0, 0
+        earliest = last + limit
+        return max(0, earliest - now), earliest
+
     def set_epoch_weights(
         self,
         *,
@@ -886,6 +920,7 @@ class FinneyChainLedger:
         submission outcome (tx_hash, submitted_block, status, error) are persisted to
         scores_and_weights.
         """
+        version_key = self.effective_version_key(version_key)
         call, dests, weights = self.build_set_weights_call(
             lcb_scores,
             gain_scale=gain_scale,

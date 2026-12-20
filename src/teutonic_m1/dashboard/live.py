@@ -225,6 +225,7 @@ def build_live_dashboard(
     eval_progress: Optional[dict[str, Any]] = None,
     state_db: Any = None,
     mode: str = "b300-35b-live",
+    eval_seq_len: Optional[int] = None,
 ) -> dict[str, Any]:
     """Assemble the live dashboard JSON (schema v1 keys + live additions)."""
     commits = list(commitments)
@@ -240,19 +241,45 @@ def build_live_dashboard(
 
     for e in sorted(db_epochs):
         row = db_epochs[e]
-        if e >= epoch and row.get("status") != "published":
-            continue
         if row.get("status") != "published":
-            continue
+            # Also show an epoch whose eval finished but whose publish (e.g. set_weights) has not
+            # succeeded yet, so its coalition loss is visible.
+            try:
+                scored = any(j.get("job_type") == "coalition" and j.get("status") == "completed"
+                             for j in state_db.list_eval_jobs(e))
+            except Exception:  # noqa: BLE001
+                scored = False
+            if not scored or row.get("status") not in ("evaluating", "failed", "closed"):
+                continue
         subs = state_db.list_submissions(e)
         scores = {int(s["uid"]): s for s in state_db.list_scores(e)}
         n_rej = sum(1 for s in subs if s.get("verification_status") in ("rejected", "download_failed"))
         n_merged = sum(1 for s in scores.values() if (_num(s.get("normalized_weight")) or 0.0) > 0)
+        jobs = [j for j in state_db.list_eval_jobs(e) if j.get("status") == "completed"]
+        coal = [j for j in jobs if j.get("job_type") == "coalition"]
+        coal_loss = _num(coal[-1].get("mean_loss")) if coal else None
+        n_docs = None
+        if coal and coal[-1].get("per_doc_losses_json"):
+            try:
+                n_docs = len(json.loads(coal[-1]["per_doc_losses_json"]))
+            except Exception:  # noqa: BLE001
+                n_docs = None
+        loo_loss: dict[int, Optional[float]] = {}
+        for j in jobs:
+            if j.get("job_type") == "loo":
+                key = str(j.get("coalition_key") or "")
+                if key.startswith("left_out="):
+                    try:
+                        loo_loss[int(key[len("left_out="):].split("|")[0])] = _num(j.get("mean_loss"))
+                    except ValueError:
+                        pass
         epochs_rows.append({
             "epoch": e,
-            "eval_tokens_count": None,
+            "eval_tokens_count": (n_docs * eval_seq_len) if (n_docs and eval_seq_len) else n_docs,
             "eval_loss_before": None,
-            "eval_loss_after_same_slice": None,
+            "eval_loss_after_same_slice": coal_loss,
+            "coalition_loss": coal_loss,
+            "eval_sequences": n_docs,
             "delta": None,
             "next_eval_loss": None,
             "n_committed": len(subs),
@@ -285,6 +312,8 @@ def build_live_dashboard(
                 "status": st,
                 "reject_reason": reason,
                 "individual_loss": None,
+                "loo_loss": loo_loss.get(uid),
+                "coalition_loss": coal_loss,
                 "base_loss": None,
                 "delta_vs_base": _num(sc.get("raw_delta")),
                 "shapley": None,
@@ -345,8 +374,9 @@ def build_live_dashboard(
             "k": int(k),
             "epochs_completed": epochs_completed,
             "base_sha256": net_base,
-            "initial_loss": None,
-            "latest_loss": None,
+            "initial_loss": next((er["coalition_loss"] for er in epochs_rows if er.get("coalition_loss") is not None), None),
+            "latest_loss": next((er["coalition_loss"] for er in reversed(epochs_rows) if er.get("coalition_loss") is not None), None),
+            "latest_coalition_loss": next((er["coalition_loss"] for er in reversed(epochs_rows) if er.get("coalition_loss") is not None), None),
             "total_delta": None,
             "merged_loras": merged_total,
             "poison_rejected": poison_total,
@@ -559,6 +589,7 @@ class LiveDashboard:
             commitments=self.commitments, status=self.status,
             close_block=self.close_block, closed_by=self.closed_by,
             base_sha256=self.base_sha256, eval_progress=self._progress_snapshot(),
+            eval_seq_len=(self._progress_snapshot().get("eval_seq_len")),
             state_db=self.state_db,
         )
 

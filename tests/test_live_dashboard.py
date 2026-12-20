@@ -215,3 +215,30 @@ def test_miner_run_uses_miner_train_field():
     src = inspect.getsource(cli.miner_main)
     assert "miner_slices" not in src
     assert "ep_data.miner_train[0]" in src
+
+
+def test_published_epoch_includes_coalition_loss(tmp_path):
+    import json as _json
+
+    db = ValidatorStateStore(tmp_path / "loss.db")
+    db.record_epoch_open(0, 9766218)
+    for uid in (45, 181, 253):
+        db.upsert_submission(0, uid, hotkey="5X", committed_sha256="aa", commit_block=9766253)
+    db.upsert_score(0, 181, raw_delta=0.1276, marginal_lcb=0.1168, normalized_weight=1.0)
+    key = "45,181,253"
+    db.start_eval_job(0, "coalition", key)
+    db.complete_eval_job(0, "coalition", key, mean_loss=7.8793, per_doc_losses=[7.8] * 1024)
+    db.start_eval_job(0, "loo", "left_out=181|45,253")
+    db.complete_eval_job(0, "loo", "left_out=181|45,253", mean_loss=8.0069, per_doc_losses=[8.0] * 1024)
+    db.update_epoch(0, status="published")
+    d = build_live_dashboard(epoch=0, k=16, max_wait_blocks=50, start_block=9766218,
+                             current_block=None, status="published", base_sha256="b", state_db=db,
+                             eval_seq_len=1024)
+    row = d["epochs"][0]
+    assert row["coalition_loss"] == 7.8793 and row["eval_loss_after_same_slice"] == 7.8793
+    assert row["eval_tokens_count"] == 1024 * 1024
+    assert d["network"]["latest_loss"] == 7.8793
+    h = {r["uid"]: r for r in d["history"]}
+    assert h[181]["loo_loss"] == 8.0069 and h[181]["coalition_loss"] == 7.8793
+    _json.dumps(d, allow_nan=False)
+    db.close()

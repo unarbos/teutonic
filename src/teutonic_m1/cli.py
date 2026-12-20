@@ -42,6 +42,80 @@ from teutonic_m1.storage.r2 import (
 )
 
 
+def _wait_for_weights_rate_limit(ledger: Any, keypair: Any, poll_s: float = 12.0) -> None:
+    """Sleep until the signing hotkey is past the subnet WeightsSetRateLimit window."""
+    hotkey = getattr(keypair, "ss58_address", None)
+    if not hotkey or not hasattr(ledger, "weights_rate_limit_wait_blocks"):
+        return
+    announced = False
+    while True:
+        wait, earliest = ledger.weights_rate_limit_wait_blocks(hotkey)
+        if wait <= 0:
+            if announced:
+                print("[validator] weights rate limit window passed; submitting set_weights", flush=True)
+            return
+        if not announced:
+            print(
+                f"[validator] weights rate limit: waiting {wait} block(s) until block {earliest} before set_weights",
+                flush=True,
+            )
+            announced = True
+        time.sleep(poll_s)
+
+
+def _existing_merge_matches(next_ckpt: Path, weighted_winners: list, epoch: int) -> bool:
+    """True if next_ckpt already holds a complete merge of exactly these (adapter_dir, weight) winners."""
+    try:
+        from teutonic_m1.protocol.crypto import lora_weights_sha256
+
+        mm_path = Path(next_ckpt) / "merge_manifest.json"
+        if not mm_path.is_file() or not (Path(next_ckpt) / "model.safetensors.index.json").is_file():
+            return False
+        mm = json.loads(mm_path.read_text(encoding="utf-8"))
+        if int(mm.get("epoch", -1)) != int(epoch):
+            return False
+        want = sorted(
+            (lora_weights_sha256(d), round(float(w), 12))
+            for d, w in weighted_winners if float(w) != 0.0
+        )
+        got = sorted(
+            (e.get("adapter_sha256"), round(float(e.get("weight", 0.0)), 12))
+            for e in mm.get("entries", []) if float(e.get("weight", 0.0)) != 0.0
+        )
+        if not want or want != got:
+            return False
+        idx = json.loads((Path(next_ckpt) / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        shards = set(idx.get("weight_map", {}).values())
+        if not shards or any(not (Path(next_ckpt) / sh).is_file() for sh in shards):
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _published_checkpoint_matches(public_store: Any, next_ckpt: Path, epoch: int, recorded_sha: Any) -> Optional[dict]:
+    """Return the remote checkpoint manifest if epoch's checkpoint is already fully published to R2."""
+    try:
+        if not recorded_sha:
+            return None
+        from teutonic_m1.storage.r2 import checkpoint_prefix
+
+        prefix = checkpoint_prefix(epoch)
+        raw = public_store._s3.get_object(
+            Bucket=public_store.config.bucket, Key=f"{prefix}/checkpoint_manifest.json"
+        )["Body"].read()
+        m = json.loads(raw)
+        if m.get("checkpoint_sha256") != recorded_sha:
+            return None
+        for e in m.get("files", []):
+            lp = Path(next_ckpt) / e["path"]
+            if not lp.is_file() or lp.stat().st_size != int(e["size"]):
+                return None
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _load_keypair(
     mnemonic_or_uri: Optional[str],
     keyfile: Optional[str],
@@ -1195,14 +1269,32 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         weighted_winners = [
                             (r.path, epoch_res.reward_weights[r.uid]) for r in winners
                         ]
-                        merge_loras(
-                            args.base_checkpoint,
-                            weighted_winners,
-                            next_ckpt,
-                            epoch=args.epoch,
-                        )
+                        merged_before = _existing_merge_matches(next_ckpt, weighted_winners, args.epoch)
+                        if merged_before:
+                            print(
+                                f"[validator] Reusing existing merged checkpoint {next_ckpt} (merge_manifest matches winners)",
+                                flush=True,
+                            )
+                        else:
+                            merge_loras(
+                                args.base_checkpoint,
+                                weighted_winners,
+                                next_ckpt,
+                                epoch=args.epoch,
+                            )
                         if not args.dry_run:
-                            m = public_store.publish_checkpoint(next_ckpt, args.epoch + 1)
+                            recorded = None
+                            if state_db is not None and merged_before:
+                                recorded = (state_db.get_epoch(args.epoch) or {}).get("next_checkpoint_sha256")
+                            m = _published_checkpoint_matches(public_store, next_ckpt, args.epoch + 1, recorded)
+                            if m is not None:
+                                print(
+                                    f"[validator] Checkpoint epoch_{args.epoch + 1:04d} already published to R2 "
+                                    f"(sha256 {recorded}); skipping upload",
+                                    flush=True,
+                                )
+                            else:
+                                m = public_store.publish_checkpoint(next_ckpt, args.epoch + 1)
                             if state_db is not None:
                                 state_db.update_epoch(args.epoch, next_checkpoint_sha256=m["checkpoint_sha256"])
                             public_store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
@@ -1225,6 +1317,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             )
 
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
+            if kp is not None:
+                _wait_for_weights_rate_limit(ledger, kp)
             wres = ledger.set_epoch_weights(
                 keypair=kp,
                 lcb_scores=lcb_scores,
