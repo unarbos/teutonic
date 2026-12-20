@@ -113,6 +113,7 @@ tr:hover small{color:inherit}
   td.empty-cell{text-align:left;padding-left:12px}
   footer{flex-direction:column;gap:4px}
 }
+#tao-change.is-up{color:var(--good)}#tao-change.is-down{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -130,7 +131,7 @@ tr:hover small{color:inherit}
       <h1>Teutonic</h1>
       <div class="hero-links">
         <span>MECHANISM {{MECH_ID}} / PARALLEL LORA PRE-TRAINING</span>
-        <span>BASE CHECKPOINT <span class="model-revision">@ <a id="base" href="./dashboard.json">--</a></span></span>
+        <span>BASE CHECKPOINT <span class="model-revision">@ <a id="base" href="{{DATA_URL}}">--</a></span></span>
         <span id="current">EPOCH -- / K --</span>
       </div>
     </section>
@@ -455,7 +456,7 @@ function render() {
 }
 async function refresh() {
   try {
-    const response = await fetch("./dashboard.json",{cache:"no-store"});
+    const response = await fetch("{{DATA_URL}}",{cache:"no-store"});
     if (!response.ok) throw Error(response.status);
     const snapshot = await response.json();
     if (!data || snapshot.generated_at !== data.generated_at) {
@@ -472,6 +473,31 @@ async function refresh() {
   }
 }
 refresh();
+
+// Top-bar market feed (TAO / SN3 ALPHA / SN3 REG), same source and formatting as teutonic.ai.
+const MARKET_URL = "{{MARKET_URL}}";
+function finiteNum(v) { if (v == null || v === "") return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
+async function refreshMarket() {
+  if (!MARKET_URL) return;
+  try {
+    const res = await fetch(MARKET_URL, {cache: "no-store", credentials: "omit"});
+    if (!res.ok) throw Error(res.status);
+    const m = (await res.json()).market || {};
+    const tao = finiteNum(m.tao_price_usd), ch = finiteNum(m.tao_change_24h);
+    const alpha = finiteNum(m.sn3_alpha_price_tao), reg = finiteNum(m.sn3_reg_burn_tao);
+    el("tao-price").textContent = tao == null ? "--" : "$" + tao.toFixed(2);
+    const c = el("tao-change");
+    c.textContent = ch == null ? "" : (ch > 0 ? "+" : "") + ch.toFixed(1) + "%";
+    c.className = ch == null ? "" : (ch >= 0 ? "is-up" : "is-down");
+    el("sn3-alpha").textContent = alpha == null ? "--" : alpha.toFixed(4) + " \u03c4";
+    el("sn3-reg").textContent = reg == null ? "--" : reg.toFixed(6) + " \u03c4";
+  } catch (error) {
+    console.error(error);
+  } finally {
+    setTimeout(refreshMarket, Math.max({{POLL_MS}}, 15000));
+  }
+}
+refreshMarket();
 </script>
 </body>
 </html>

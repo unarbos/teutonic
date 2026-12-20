@@ -260,18 +260,38 @@ def main(argv=None):
     parser.add_argument("--mech-id", type=int, default=1)
     parser.add_argument("--ledger-snapshot", type=Path)
     parser.add_argument("--poll-seconds", type=float, default=15)
+    parser.add_argument(
+        "--root",
+        action="store_true",
+        help="Write straight into --out (site root) instead of --out/<mech_id>/.",
+    )
+    parser.add_argument(
+        "--data-name",
+        default="dashboard.json",
+        help="File name of the dashboard data JSON written next to index.html and fetched by it.",
+    )
+    parser.add_argument(
+        "--market-url",
+        default="",
+        help="Optional URL of the teutonic.ai dashboard.json feed supplying top-bar market prices.",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
         parser.error("--poll-seconds must be positive")
     data = build_dashboard(args.trial_dir, args.mech_id, args.ledger_snapshot)
-    target = args.out / str(args.mech_id)
+    if "/" in args.data_name or args.data_name in ("", ".", ".."):
+        parser.error("--data-name must be a bare file name")
+    target = args.out if args.root else args.out / str(args.mech_id)
     target.mkdir(parents=True, exist_ok=True)
     html = (ASSETS / "template.html").read_text(encoding="utf-8")
-    html = html.replace("{{MECH_ID}}", str(args.mech_id)).replace(
-        "{{POLL_MS}}", str(round(args.poll_seconds * 1000))
+    html = (
+        html.replace("{{MECH_ID}}", str(args.mech_id))
+        .replace("{{POLL_MS}}", str(round(args.poll_seconds * 1000)))
+        .replace("{{DATA_URL}}", "./" + args.data_name)
+        .replace("{{MARKET_URL}}", args.market_url)
     )
     shutil.copyfile(ASSETS / "favicon.png", target / "favicon.png")
-    (target / "dashboard.json").write_text(
+    (target / args.data_name).write_text(
         json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
     (target / "index.html").write_text(html, encoding="utf-8")
