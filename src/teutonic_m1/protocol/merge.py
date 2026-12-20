@@ -17,6 +17,7 @@ from teutonic_m1.protocol.adapter import (
     compute_lora_delta,
     lora_prefix_to_hf_weight_key,
     parse_adapter_dir,
+    _load_adapter_config,
 )
 from teutonic_m1.protocol.crypto import lora_weights_sha256
 
@@ -95,8 +96,10 @@ class _AdapterSpec:
 
 
 def _load_adapter_spec(adapter_dir: str, weight: float) -> _AdapterSpec:
-    cfg_path = Path(adapter_dir) / config.ADAPTER_CONFIG_FILE
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # adapter_config.json if present, else the safetensors header metadata (r / lora_alpha).
+    # Live miner submissions are staged as a bare adapter_model.safetensors.
+    root = Path(adapter_dir)
+    cfg = _load_adapter_config(root, root / config.ADAPTER_WEIGHTS_FILE)
     r = float(cfg["r"])
     alpha = float(cfg.get("lora_alpha", r))
     sha = lora_weights_sha256(adapter_dir)
