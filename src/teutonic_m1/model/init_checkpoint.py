@@ -108,6 +108,7 @@ def _make_tensor(
     base_std: float,
     residual_std: float,
     generator,
+    device: str = "cpu",
 ):
     import torch
 
@@ -119,9 +120,15 @@ def _make_tensor(
         return torch.full(shape, -2.0, dtype=dtype)
     if init_kind == "residual":
         # Generate in target dtype directly to minimize peak RAM for 35B scale.
-        return torch.empty(shape, dtype=dtype).normal_(mean=0.0, std=residual_std, generator=generator)
+        t = torch.empty(shape, dtype=dtype, device=device).normal_(
+            mean=0.0, std=residual_std, generator=generator
+        )
+        return t.cpu() if device != "cpu" else t
     if init_kind == "normal":
-        return torch.empty(shape, dtype=dtype).normal_(mean=0.0, std=base_std, generator=generator)
+        t = torch.empty(shape, dtype=dtype, device=device).normal_(
+            mean=0.0, std=base_std, generator=generator
+        )
+        return t.cpu() if device != "cpu" else t
     raise ValueError(f"Unknown init_kind: {init_kind!r}")
 
 
@@ -229,6 +236,7 @@ def init_checkpoint(
     tokenizer_dir: Optional[str] = None,
     max_shard_size: str = "5GB",
     offline: bool = False,
+    device: str = "cpu",
 ) -> dict:
     """Initialize and write a sharded safetensors checkpoint for LoopedQwenForCausalLM.
 
@@ -267,7 +275,7 @@ def init_checkpoint(
     max_shard_bytes = _parse_size_bytes(max_shard_size)
     base_std = config.initializer_range
     residual_std = base_std / math.sqrt(2.0 * config.effective_num_layers)
-    gen = torch.Generator(device="cpu")
+    gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
 
     # Plan shards up front so we know exact shard count for naming.
@@ -317,6 +325,7 @@ def init_checkpoint(
                 base_std=base_std,
                 residual_std=residual_std,
                 generator=gen,
+                device=device,
             )
             weight_map[name] = shard_filename
 
@@ -382,6 +391,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Do not contact HuggingFace Hub for tokenizer files",
     )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="RNG device for initialization ('cpu' or 'cuda')",
+    )
     args = parser.parse_args(argv)
 
     info = init_checkpoint(
@@ -392,6 +406,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tokenizer_dir=args.tokenizer_dir,
         max_shard_size=args.max_shard_size,
         offline=args.offline,
+        device=args.device,
     )
     print(
         f"Initialized LoopedQwenForCausalLM ({info['scale']}): "

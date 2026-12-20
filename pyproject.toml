@@ -25,3 +25,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.entry-points."vllm.general_plugins"]
+teutonic_looped_qwen = "teutonic_m1.model.vllm_plugin:register_vllm_plugin"

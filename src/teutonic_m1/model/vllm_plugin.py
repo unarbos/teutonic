@@ -39,7 +39,10 @@ try:
     import vllm  # noqa: F401
     import torch
     import torch.nn as nn
-    from vllm.attention import Attention
+    try:
+        from vllm.model_executor.layers.attention import Attention
+    except ImportError:
+        from vllm.attention import Attention
     from vllm.config import CacheConfig, VllmConfig
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.model_executor.layers.activation import SiluAndMul
@@ -151,13 +154,28 @@ if VLLM_AVAILABLE:
                 quant_config=quant_config,
                 prefix=f"{prefix}.o_proj",
             )
-            self.rotary_emb = get_rope(
-                self.head_dim,
-                rotary_dim=self.head_dim,
-                max_position=config.max_position_embeddings,
-                base=int(config.rope_theta),
-                is_neox_style=True,
-            )
+            import inspect as _inspect
+
+            _rope_params = _inspect.signature(get_rope).parameters
+            if "rope_parameters" in _rope_params:
+                _rp = getattr(config, "rope_parameters", None) or {
+                    "rope_theta": float(config.rope_theta),
+                    "rope_type": "default",
+                }
+                self.rotary_emb = get_rope(
+                    self.head_dim,
+                    max_position=config.max_position_embeddings,
+                    is_neox_style=True,
+                    rope_parameters=_rp,
+                )
+            else:
+                self.rotary_emb = get_rope(
+                    self.head_dim,
+                    rotary_dim=self.head_dim,
+                    max_position=config.max_position_embeddings,
+                    base=int(config.rope_theta),
+                    is_neox_style=True,
+                )
             self.attns = nn.ModuleList(
                 [
                     Attention(
@@ -312,6 +330,9 @@ if VLLM_AVAILABLE:
         def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
             return self.embed_tokens(input_ids)
 
+        def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.embed_tokens(input_ids)
+
         def forward(
             self,
             input_ids: torch.Tensor,
@@ -382,6 +403,9 @@ if VLLM_AVAILABLE:
 
         def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
             return self.model.get_input_embeddings(input_ids)
+
+        def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.model.embed_input_ids(input_ids)
 
         def forward(
             self,
