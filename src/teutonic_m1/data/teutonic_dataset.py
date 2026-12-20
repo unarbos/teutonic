@@ -580,8 +580,10 @@ class EpochSampler:
             raise ValueError("n_miners must be >= 0")
         if seq_len <= 0:
             raise ValueError("seq_len must be > 0")
-        if train_tokens_per_miner <= 0 or eval_tokens <= 0:
-            raise ValueError("train_tokens_per_miner and eval_tokens must be > 0")
+        if eval_tokens <= 0:
+            raise ValueError("eval_tokens must be > 0")
+        if train_tokens_per_miner <= 0 and not (train_tokens_per_miner == 0 and n_miners == 0):
+            raise ValueError("train_tokens_per_miner must be > 0 (0 is allowed only for eval-only sampling with n_miners=0)")
 
         cache_path = self._epoch_cache_path(
             epoch, n_miners, train_tokens_per_miner, eval_tokens, seq_len
