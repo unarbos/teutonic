@@ -1,0 +1,708 @@
+"""Real Bittensor finney (spec 600) SN3 chain ledger, commitments, and weight submission."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Union
+
+from teutonic_m1 import config
+from teutonic_m1.contracts import LoraRef
+from teutonic_m1.protocol.crypto import (
+    CryptoError,
+    commitment_hash,
+    decrypt_lora,
+    lora_weights_sha256,
+)
+from teutonic_m1.protocol.quorum import QuorumError
+from teutonic_m1.storage.r2 import download_encrypted_lora
+
+FINNEY_WS_URL = "wss://entrypoint-finney.opentensor.ai:443"
+DEFAULT_NETUID = 3
+DEFAULT_MECID = 0
+DEFAULT_CHANNEL = 1  # Channel 1..3 have min_burn=0.20 TAO, half_life=32 on SN3
+BURN_UID = 0
+
+MAX_FIELD_BYTES = 128
+MAX_FIELDS = 3
+PAYLOAD_PREFIX = "m1:"
+
+
+@dataclass(frozen=True)
+class LoRACommitmentPayload:
+    epoch: int
+    sha256_prefix: str  # at least 16 hex chars (up to 64)
+    url: str
+    raw_text: str
+
+
+@dataclass(frozen=True)
+class CommitBurnInfo:
+    netuid: int
+    channel: int
+    enabled: bool
+    burn_rao: int
+    min_burn_rao: int
+    max_burn_rao: int
+    half_life: int
+    last_update_block: int
+
+    @property
+    def burn_tao(self) -> float:
+        return self.burn_rao / 1e9
+
+    @property
+    def min_burn_tao(self) -> float:
+        return self.min_burn_rao / 1e9
+
+
+@dataclass(frozen=True)
+class MetagraphSnapshot:
+    netuid: int
+    block: int
+    n: int
+    uids: list[int]
+    hotkeys: dict[int, str]
+    hotkey_to_uid: dict[str, int]
+    stakes_rao: dict[int, int] = field(default_factory=dict)
+    validator_permits: dict[int, bool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class OnChainCommitment:
+    uid: int
+    hotkey: str
+    epoch: int
+    sha256_prefix: str
+    url: str
+    block: int
+    channel: int
+    raw_payload: str
+
+
+def encode_commitment_payload(
+    epoch: int,
+    commitment_hex: str,
+    url: str,
+    *,
+    sha_prefix_len: int = 16,
+) -> dict[str, list[dict[str, list[int]]]]:
+    """Encode a Mechanism 1 LoRA commitment into spec-600 CommitmentInfo.fields.
+
+    Compact format: m1:<epoch>:<sha256_prefix>:<url>
+    Splits across up to MAX_FIELDS (3) RawN fields of <= 128 bytes each.
+    """
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    clean_sha = commitment_hex.strip().lower()
+    if len(clean_sha) < 16:
+        raise ValueError(f"commitment_hex too short: {commitment_hex!r}")
+    int(clean_sha, 16)
+    clean_url = url.strip()
+    if not clean_url:
+        raise ValueError("url must be non-empty")
+
+    prefix = clean_sha[: max(16, min(len(clean_sha), sha_prefix_len))]
+    text = f"{PAYLOAD_PREFIX}{epoch}:{prefix}:{clean_url}"
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_FIELD_BYTES * MAX_FIELDS:
+        raise ValueError(
+            f"Commitment payload ({len(raw)} bytes) exceeds max "
+            f"{MAX_FIELD_BYTES * MAX_FIELDS} bytes"
+        )
+
+    fields: list[dict[str, list[int]]] = []
+    for i in range(0, len(raw), MAX_FIELD_BYTES):
+        chunk = raw[i : i + MAX_FIELD_BYTES]
+        fields.append({f"Raw{len(chunk)}": list(chunk)})
+    # Spec-600 BoundedVec<Data, MaxFields> encodes as a 1-element tuple wrapping the list of Data items
+    return {"fields": [fields]}
+
+
+def _extract_field_bytes(field_obj: Any) -> bytes:
+    if not isinstance(field_obj, dict):
+        return b""
+    for k, v in field_obj.items():
+        if not str(k).startswith("Raw"):
+            continue
+        if isinstance(v, (bytes, bytearray)):
+            return bytes(v)
+        if isinstance(v, str):
+            if v.startswith("0x") or v.startswith("0X"):
+                return bytes.fromhex(v[2:])
+            return v.encode("utf-8")
+        if isinstance(v, list):
+            return bytes(int(x) & 0xFF for x in v)
+    return b""
+
+
+def decode_commitment_fields(fields: Any) -> Optional[LoRACommitmentPayload]:
+    """Decode spec-600 CommitmentInfo.fields into LoRACommitmentPayload, or None if unrelated."""
+    if not fields:
+        return None
+    # Unwrap 1-element tuple/list wrapper used by BoundedVec in compose_call
+    flat: list[Any] = []
+    for item in fields:
+        if isinstance(item, (list, tuple)):
+            flat.extend(item)
+        else:
+            flat.append(item)
+    raw = b"".join(_extract_field_bytes(f) for f in flat)
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith(PAYLOAD_PREFIX):
+        return None
+    rest = text[len(PAYLOAD_PREFIX) :]
+    parts = rest.split(":", 2)
+    if len(parts) != 3:
+        return None
+    epoch_str, sha_prefix, url = parts
+    try:
+        epoch = int(epoch_str)
+    except ValueError:
+        return None
+    if epoch < 0 or len(sha_prefix) < 16 or not url:
+        return None
+    try:
+        int(sha_prefix, 16)
+    except ValueError:
+        return None
+    return LoRACommitmentPayload(
+        epoch=epoch,
+        sha256_prefix=sha_prefix.lower(),
+        url=url,
+        raw_text=text,
+    )
+
+
+def scores_to_u16_weights(
+    lcb_scores: dict[int, float],
+    *,
+    burn_uid: int = BURN_UID,
+    gain_scale: float = 1.0,
+    max_u16: int = 65535,
+) -> tuple[list[int], list[int]]:
+    """Convert Pure LOO + LCB scores into (dests, weights) u16 vectors with surplus burn to UID 0.
+
+    - Each miner's raw fraction is max(0, lcb_i) / gain_scale.
+    - If total raw fraction < 1.0, the unallocated surplus (1.0 - total) is burned to burn_uid.
+    - If total raw fraction >= 1.0, weights are normalized proportionally across positive miners.
+    - If no miner has positive LCB, 100% (max_u16) is assigned to burn_uid.
+    """
+    if gain_scale <= 0.0:
+        raise ValueError(f"gain_scale must be > 0, got {gain_scale}")
+    if max_u16 <= 0 or max_u16 > 65535:
+        raise ValueError(f"max_u16 must be in 1..65535, got {max_u16}")
+
+    pos: dict[int, float] = {}
+    for uid, val in lcb_scores.items():
+        fv = float(val)
+        if fv > 0.0:
+            pos[int(uid)] = fv
+
+    if not pos:
+        return [int(burn_uid)], [int(max_u16)]
+
+    raw_fracs = {uid: val / gain_scale for uid, val in pos.items()}
+    total_frac = sum(raw_fracs.values())
+
+    fracs: dict[int, float] = {}
+    if total_frac >= 1.0:
+        for uid, f in raw_fracs.items():
+            fracs[uid] = f / total_frac
+    else:
+        for uid, f in raw_fracs.items():
+            fracs[uid] = f
+        surplus = 1.0 - total_frac
+        if surplus > 1e-12:
+            fracs[int(burn_uid)] = fracs.get(int(burn_uid), 0.0) + surplus
+
+    items = sorted(fracs.items(), key=lambda kv: kv[0])
+    exact = [(uid, f * max_u16) for uid, f in items]
+    floored = {uid: int(val) for uid, val in exact}
+    remainder = max_u16 - sum(floored.values())
+    if remainder > 0:
+        by_frac = sorted(exact, key=lambda kv: (-(kv[1] - int(kv[1])), kv[0]))
+        for uid, _ in by_frac[:remainder]:
+            floored[uid] += 1
+
+    dests = [uid for uid, w in sorted(floored.items()) if w > 0]
+    weights = [floored[uid] for uid in dests]
+    if not dests:
+        return [int(burn_uid)], [int(max_u16)]
+    return dests, weights
+
+
+@dataclass
+class _LiveEpochState:
+    epoch: int
+    start_block: int
+    closed: bool = False
+    close_block: Optional[int] = None
+    close_reason: Optional[str] = None
+    commitments: dict[int, OnChainCommitment] = field(default_factory=dict)
+
+
+class FinneyChainLedger:
+    """Live Bittensor finney SN3 commitment ledger & weight submitter (spec 600)."""
+
+    def __init__(
+        self,
+        *,
+        ws_url: str = FINNEY_WS_URL,
+        netuid: int = DEFAULT_NETUID,
+        mecid: int = DEFAULT_MECID,
+        channel: int = DEFAULT_CHANNEL,
+        k: int = config.DEFAULT_QUORUM_K,
+        max_wait_blocks: int = 360,
+        download_dir: Optional[Union[str, Path]] = None,
+        public_dir: Optional[Union[str, Path]] = None,
+        substrate: Any = None,
+    ) -> None:
+        if k < 1:
+            raise ValueError(f"Quorum k must be >= 1, got {k}")
+        if max_wait_blocks < 0:
+            raise ValueError(f"max_wait_blocks must be >= 0, got {max_wait_blocks}")
+
+        self.ws_url = ws_url
+        self.netuid = int(netuid)
+        self.mecid = int(mecid)
+        self.channel = int(channel)
+        self.k = int(k)
+        self.max_wait_blocks = int(max_wait_blocks)
+        self.download_dir = Path(download_dir).resolve() if download_dir else None
+        self.public_dir = Path(public_dir).resolve() if public_dir else None
+        if self.download_dir:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+        if self.public_dir:
+            self.public_dir.mkdir(parents=True, exist_ok=True)
+
+        self._substrate = substrate
+        self._epochs: dict[int, _LiveEpochState] = {}
+
+    @property
+    def substrate(self) -> Any:
+        if self._substrate is None:
+            from substrateinterface import SubstrateInterface
+
+            sub = SubstrateInterface(url=self.ws_url)
+            sub.init_runtime()
+            self._substrate = sub
+        return self._substrate
+
+    def close(self) -> None:
+        if self._substrate is not None and hasattr(self._substrate, "close"):
+            self._substrate.close()
+            self._substrate = None
+
+    def current_block(self) -> int:
+        return int(self.substrate.get_block_number(None))
+
+    def fetch_commit_burn_config(self, channel: Optional[int] = None) -> CommitBurnInfo:
+        ch = self.channel if channel is None else int(channel)
+        raw = self.substrate.query("Commitments", "CommitBurnConfig", [(self.netuid, ch)]).value
+        if not raw:
+            raise RuntimeError(f"No CommitBurnConfig for netuid={self.netuid}, channel={ch}")
+        return CommitBurnInfo(
+            netuid=self.netuid,
+            channel=ch,
+            enabled=bool(raw.get("enabled", False)),
+            burn_rao=int(raw.get("burn", 0)),
+            min_burn_rao=int(raw.get("min_burn", 0)),
+            max_burn_rao=int(raw.get("max_burn", 0)),
+            half_life=int(raw.get("half_life", 0)),
+            last_update_block=int(raw.get("last_update_block", 0)),
+        )
+
+    def fetch_metagraph(self) -> MetagraphSnapshot:
+        sub = self.substrate
+        block = int(sub.get_block_number(None))
+        n = int(sub.query("SubtensorModule", "SubnetworkN", [self.netuid]).value or 0)
+
+        hotkeys: dict[int, str] = {}
+        hotkey_to_uid: dict[str, int] = {}
+        for k_obj, v_obj in sub.query_map("SubtensorModule", "Keys", [self.netuid], page_size=256):
+            uid = int(k_obj.value)
+            hk = str(v_obj.value)
+            hotkeys[uid] = hk
+            hotkey_to_uid[hk] = uid
+
+        permits_raw = sub.query("SubtensorModule", "ValidatorPermit", [self.netuid]).value or []
+        validator_permits = {i: bool(p) for i, p in enumerate(permits_raw)}
+
+        uids = sorted(hotkeys.keys())
+        return MetagraphSnapshot(
+            netuid=self.netuid,
+            block=block,
+            n=n,
+            uids=uids,
+            hotkeys=hotkeys,
+            hotkey_to_uid=hotkey_to_uid,
+            stakes_rao={},
+            validator_permits=validator_permits,
+        )
+
+    def fetch_channel_commitments(
+        self,
+        *,
+        metagraph: Optional[MetagraphSnapshot] = None,
+        epoch: Optional[int] = None,
+        min_block: Optional[int] = None,
+    ) -> list[OnChainCommitment]:
+        """Read spec-600 ChannelCommitmentOf entries for registered SN3 hotkeys on self.channel."""
+        mg = metagraph or self.fetch_metagraph()
+        sub = self.substrate
+        found: list[OnChainCommitment] = []
+
+        for uid in mg.uids:
+            hk = mg.hotkeys[uid]
+            res = sub.query("Commitments", "ChannelCommitmentOf", [self.netuid, hk, self.channel])
+            val = res.value if res is not None else None
+            if not val:
+                continue
+            blk = int(val.get("block", 0))
+            if min_block is not None and blk < min_block:
+                continue
+            fields = (val.get("info") or {}).get("fields") or []
+            parsed = decode_commitment_fields(fields)
+            if parsed is None:
+                continue
+            if epoch is not None and parsed.epoch != epoch:
+                continue
+            found.append(
+                OnChainCommitment(
+                    uid=uid,
+                    hotkey=hk,
+                    epoch=parsed.epoch,
+                    sha256_prefix=parsed.sha256_prefix,
+                    url=parsed.url,
+                    block=blk,
+                    channel=self.channel,
+                    raw_payload=parsed.raw_text,
+                )
+            )
+
+        found.sort(key=lambda c: (c.block, c.uid))
+        return found
+
+    def open_epoch(self, epoch: int, start_block: Optional[int] = None) -> int:
+        if epoch in self._epochs:
+            raise QuorumError(f"Epoch {epoch} is already open")
+        sb = self.current_block() if start_block is None else int(start_block)
+        self._epochs[epoch] = _LiveEpochState(epoch=epoch, start_block=sb)
+        return sb
+
+    def _get_epoch(self, epoch: int) -> _LiveEpochState:
+        if epoch not in self._epochs:
+            raise QuorumError(f"Unknown epoch {epoch}")
+        return self._epochs[epoch]
+
+    def poll_commitments(
+        self,
+        epoch: int,
+        *,
+        metagraph: Optional[MetagraphSnapshot] = None,
+    ) -> list[OnChainCommitment]:
+        """Sync on-chain SN3 commitments for epoch and enforce K-quorum / timeout cutoff."""
+        state = self._get_epoch(epoch)
+        if state.closed:
+            return sorted(state.commitments.values(), key=lambda c: (c.block, c.uid))
+
+        mg = metagraph or self.fetch_metagraph()
+        now_block = mg.block
+        onchain = self.fetch_channel_commitments(
+            metagraph=mg,
+            epoch=epoch,
+            min_block=state.start_block,
+        )
+
+        deadline = state.start_block + self.max_wait_blocks
+        for rec in onchain:
+            if rec.block >= deadline:
+                break
+            if rec.uid in state.commitments:
+                continue
+            state.commitments[rec.uid] = rec
+            if len(state.commitments) >= self.k:
+                state.closed = True
+                state.close_block = rec.block
+                state.close_reason = "quorum"
+                break
+
+        if not state.closed and now_block >= deadline:
+            state.closed = True
+            state.close_block = deadline
+            state.close_reason = "timeout"
+
+        return sorted(state.commitments.values(), key=lambda c: (c.block, c.uid))
+
+    def is_closed(self, epoch: int, now_block: Optional[int] = None) -> bool:
+        state = self._get_epoch(epoch)
+        if not state.closed and now_block is not None:
+            if now_block - state.start_block >= self.max_wait_blocks:
+                state.closed = True
+                state.close_block = state.start_block + self.max_wait_blocks
+                state.close_reason = "timeout"
+        return state.closed
+
+    def close_reason(self, epoch: int) -> Optional[str]:
+        return self._get_epoch(epoch).close_reason
+
+    def close_block(self, epoch: int) -> Optional[int]:
+        return self._get_epoch(epoch).close_block
+
+    def get_commitments(self, epoch: int) -> list[OnChainCommitment]:
+        state = self._get_epoch(epoch)
+        return sorted(state.commitments.values(), key=lambda c: (c.block, c.uid))
+
+    def close_and_publish(
+        self,
+        epoch: int,
+        private_hex: str,
+        *,
+        now_block: Optional[int] = None,
+        strict: bool = False,
+        rejected: Optional[dict[int, str]] = None,
+    ) -> list[LoraRef]:
+        """Download committed encrypted LoRAs from miner URLs, verify commitment prefix, decrypt & publish."""
+        state = self._get_epoch(epoch)
+        if not self.is_closed(epoch, now_block=now_block):
+            raise QuorumError(
+                f"Cannot publish epoch {epoch}: not closed yet "
+                f"({len(state.commitments)}/{self.k} commitments)"
+            )
+        if self.download_dir is None or self.public_dir is None:
+            raise QuorumError("download_dir and public_dir must be configured on FinneyChainLedger")
+
+        dl_epoch_dir = self.download_dir / f"epoch_{epoch}"
+        dl_epoch_dir.mkdir(parents=True, exist_ok=True)
+        pub_epoch_dir = self.public_dir / f"epoch_{epoch}"
+        pub_epoch_dir.mkdir(parents=True, exist_ok=True)
+
+        published: list[LoraRef] = []
+        local_rejected: dict[int, str] = {}
+
+        for rec in self.get_commitments(epoch):
+            enc_path = dl_epoch_dir / f"uid_{rec.uid}.enc"
+            try:
+                download_encrypted_lora(rec.url, enc_path)
+            except Exception as exc:
+                if strict:
+                    raise
+                local_rejected[rec.uid] = f"download_failed: {exc}"
+                continue
+
+            actual_sha = commitment_hash(enc_path)
+            if not actual_sha.startswith(rec.sha256_prefix):
+                reason = f"commitment_mismatch: expected prefix {rec.sha256_prefix}, got {actual_sha}"
+                if strict:
+                    raise QuorumError(f"uid={rec.uid} {reason}")
+                local_rejected[rec.uid] = reason
+                continue
+
+            dest_dir = pub_epoch_dir / f"uid_{rec.uid}"
+            if dest_dir.exists():
+                shutil.rmtree(dest_dir)
+            try:
+                adapter_dir = decrypt_lora(enc_path, private_hex, dest_dir)
+                weights_sha = lora_weights_sha256(adapter_dir)
+            except (CryptoError, FileNotFoundError) as exc:
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+                if strict:
+                    raise
+                local_rejected[rec.uid] = f"decrypt_failed: {exc}"
+                continue
+
+            published.append(
+                LoraRef(uid=rec.uid, epoch=epoch, path=adapter_dir, sha256=weights_sha)
+            )
+
+        if rejected is not None:
+            rejected.update(local_rejected)
+
+        manifest = {
+            "epoch": epoch,
+            "netuid": self.netuid,
+            "channel": self.channel,
+            "close_reason": state.close_reason,
+            "close_block": state.close_block,
+            "published": [
+                {"uid": r.uid, "epoch": r.epoch, "path": r.path, "sha256": r.sha256}
+                for r in published
+            ],
+            "rejected": {str(u): r for u, r in sorted(local_rejected.items())},
+        }
+        (pub_epoch_dir / "published_manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return published
+
+    def build_commit_lora_call(
+        self,
+        *,
+        hotkey_ss58: str,
+        epoch: int,
+        commitment_hex: str,
+        url: str,
+        max_burn_rao: Optional[int] = None,
+    ) -> Any:
+        """Compose a spec-600 Commitments.set_commitment_to call."""
+        info = encode_commitment_payload(epoch, commitment_hex, url)
+        if max_burn_rao is None:
+            burn_info = self.fetch_commit_burn_config()
+            max_burn_rao = int(burn_info.burn_rao * 1.25) + 10_000_000
+        return self.substrate.compose_call(
+            call_module="Commitments",
+            call_function="set_commitment_to",
+            call_params={
+                "netuid": self.netuid,
+                "mecid": self.mecid,
+                "channel": self.channel,
+                "hotkey": hotkey_ss58,
+                "info": info,
+                "max_burn": int(max_burn_rao),
+            },
+        )
+
+    def commit_lora(
+        self,
+        *,
+        keypair: Any,
+        hotkey_ss58: str,
+        epoch: int,
+        commitment_hex: str,
+        url: str,
+        max_burn_rao: Optional[int] = None,
+        dry_run: bool = False,
+        wait_for_inclusion: bool = True,
+        wait_for_finalization: bool = False,
+    ) -> dict[str, Any]:
+        """Submit (or dry-run compose) an encrypted LoRA commitment on SN3 finney."""
+        call = self.build_commit_lora_call(
+            hotkey_ss58=hotkey_ss58,
+            epoch=epoch,
+            commitment_hex=commitment_hex,
+            url=url,
+            max_burn_rao=max_burn_rao,
+        )
+        encoded_hex = call.encode().to_hex() if hasattr(call, "encode") else ""
+        if dry_run:
+            return {
+                "dry_run": True,
+                "pallet": "Commitments",
+                "call": "set_commitment_to",
+                "netuid": self.netuid,
+                "mecid": self.mecid,
+                "channel": self.channel,
+                "epoch": epoch,
+                "encoded_call_hex": encoded_hex,
+            }
+        extrinsic = self.substrate.create_signed_extrinsic(call=call, keypair=keypair)
+        receipt = self.substrate.submit_extrinsic(
+            extrinsic,
+            wait_for_inclusion=wait_for_inclusion,
+            wait_for_finalization=wait_for_finalization,
+        )
+        return {
+            "dry_run": False,
+            "extrinsic_hash": receipt.extrinsic_hash,
+            "block_hash": receipt.block_hash,
+            "is_success": bool(receipt.is_success),
+            "error_message": getattr(receipt, "error_message", None),
+        }
+
+    def build_set_weights_call(
+        self,
+        lcb_scores: dict[int, float],
+        *,
+        gain_scale: float = 1.0,
+        burn_uid: int = BURN_UID,
+        version_key: int = 1,
+        use_mechanism_weights: bool = False,
+    ) -> tuple[Any, list[int], list[int]]:
+        """Compose a spec-600 SubtensorModule.set_weights (or set_mechanism_weights) call."""
+        dests, weights = scores_to_u16_weights(
+            lcb_scores,
+            burn_uid=burn_uid,
+            gain_scale=gain_scale,
+        )
+        if use_mechanism_weights:
+            call = self.substrate.compose_call(
+                call_module="SubtensorModule",
+                call_function="set_mechanism_weights",
+                call_params={
+                    "netuid": self.netuid,
+                    "mecid": self.mecid,
+                    "dests": dests,
+                    "weights": weights,
+                    "version_key": int(version_key),
+                },
+            )
+        else:
+            call = self.substrate.compose_call(
+                call_module="SubtensorModule",
+                call_function="set_weights",
+                call_params={
+                    "netuid": self.netuid,
+                    "dests": dests,
+                    "weights": weights,
+                    "version_key": int(version_key),
+                },
+            )
+        return call, dests, weights
+
+    def set_epoch_weights(
+        self,
+        *,
+        keypair: Any,
+        lcb_scores: dict[int, float],
+        gain_scale: float = 1.0,
+        burn_uid: int = BURN_UID,
+        version_key: int = 1,
+        use_mechanism_weights: bool = False,
+        dry_run: bool = False,
+        wait_for_inclusion: bool = True,
+        wait_for_finalization: bool = False,
+    ) -> dict[str, Any]:
+        """Submit (or dry-run compose) Pure LOO + LCB weights with surplus burned to UID 0."""
+        call, dests, weights = self.build_set_weights_call(
+            lcb_scores,
+            gain_scale=gain_scale,
+            burn_uid=burn_uid,
+            version_key=version_key,
+            use_mechanism_weights=use_mechanism_weights,
+        )
+        encoded_hex = call.encode().to_hex() if hasattr(call, "encode") else ""
+        if dry_run:
+            return {
+                "dry_run": True,
+                "pallet": "SubtensorModule",
+                "call": "set_mechanism_weights" if use_mechanism_weights else "set_weights",
+                "netuid": self.netuid,
+                "mecid": self.mecid,
+                "dests": dests,
+                "weights": weights,
+                "burn_uid": burn_uid,
+                "encoded_call_hex": encoded_hex,
+            }
+        extrinsic = self.substrate.create_signed_extrinsic(call=call, keypair=keypair)
+        receipt = self.substrate.submit_extrinsic(
+            extrinsic,
+            wait_for_inclusion=wait_for_inclusion,
+            wait_for_finalization=wait_for_finalization,
+        )
+        return {
+            "dry_run": False,
+            "dests": dests,
+            "weights": weights,
+            "extrinsic_hash": receipt.extrinsic_hash,
+            "block_hash": receipt.block_hash,
+            "is_success": bool(receipt.is_success),
+            "error_message": getattr(receipt, "error_message", None),
+        }

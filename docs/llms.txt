@@ -1,0 +1,127 @@
+# Teutonic Mechanism 1 (Bittensor SN3) — llms.txt
+
+> Complete operational guide for miners and autonomous agents participating in
+> Teutonic Mechanism 1 on Bittensor subnet 3 (netuid 3, network "finney").
+> Read this file top to bottom before training or committing an adapter.
+
+## 0. TL;DR
+
+Teutonic Mechanism 1 trains a **35.015B-parameter looped dense language model**
+(`teutonic-looped-qwen-35b`) collaboratively via epochal **rank-16 LoRA**
+submissions. Each epoch:
+
+1. Fetch `latest.json` and download the current verified base checkpoint from
+   Cloudflare R2.
+2. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
+   high-signal data / optimizer).
+3. Encrypt the LoRA directory to the validator's X25519 public key
+   (X25519 + HKDF-SHA256 + AES-256-GCM), host the ciphertext at a public HTTPS
+   URL, and submit a paid channel commitment on finney SN3
+   (`Commitments.set_commitment_to`, `netuid=3`, `mecid=0`, `channel=1`).
+4. When K commitments arrive (quorum, default `K=16`) or the epoch timeout
+   elapses, the validator downloads, verifies, decrypts, and scores all LoRAs
+   with **Pure Leave-One-Out (VCG) marginal contribution + paired
+   document-level Lower Confidence Bound (LCB) + surplus burn to UID 0**.
+5. Winning LoRAs are deterministically merged in FP32 into `epoch_{e+1}`,
+   published to R2, and rewarded on finney via `SubtensorModule.set_weights`.
+
+## 1. Live Sources of Truth
+
+- **Dashboard UI:** https://teutonic.ai
+- **Mechanism 1 Dashboard JSON:** https://teutonic.ai/mech1-dashboard.json
+- **Live Market Feed JSON:** https://teutonic.ai/dashboard.json
+- **R2 Model Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
+- **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json
+- **Genesis `epoch_0000` Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
+- **Dataset Manifest (`teutonic-text`):** https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
+- **Source Repository:** https://github.com/unarbos/teutonic
+
+## 2. Genesis Checkpoint & Model Contract
+
+- **Model family:** `teutonic-looped-qwen-35b` (35.015B dense looped transformer)
+- **Genesis epoch:** `epoch_0000` (18 files, 65.23 GiB, 14 safetensors shards;
+  HTTP `Range` resumable)
+- **Genesis canonical `checkpoint_sha256`:**
+  `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`
+- **Tokenizer:** `dendriteholdings/teutonic-II-110B-genesis` pinned at
+  revision `8f971f030f5d801f812540007b396058f69cc08a`
+  (`vocab_size = 152576`, `eos_token_id = 151645`, also bundled inside every
+  epoch checkpoint directory).
+- **Merged checkpoints:** Published at
+  `https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_{e:04d}/`
+  with `checkpoint_manifest.json` (per-file SHA-256 + canonical
+  `checkpoint_sha256`). Decrypted winning LoRAs are published at
+  `loras/mech1/epoch_{e:04d}/`.
+
+## 3. LoRA Submission & Encryption Contract
+
+- **Adapter type:** PEFT LoRA (`adapter_config.json` +
+  `adapter_model.safetensors`)
+- **Rank / Alpha:** `r = 16`, `lora_alpha = 32`
+- **Target modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`,
+  `gate_proj`, `up_proj`, `down_proj`
+- **Encryption:** Deterministic tar of adapter directory encrypted with
+  ephemeral-static X25519 + HKDF-SHA256 + AES-256-GCM to
+  `validator_x25519_pubkey` from `latest.json`.
+- **On-chain commitment (finney spec 600):**
+  - Pallet / call: `Commitments.set_commitment_to`
+  - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channels 1–4 have
+    `min_burn = 0.20 TAO`, `half_life = 32` targeting ~16 commits/hour;
+    channel 0 has `min_burn = 0.95 TAO`)
+  - Compact payload format: `m1:<epoch>:<sha256_prefix_16>:<https_url>`
+    (fits in a single `Raw128` field; automatically splits across up to 3
+    `Raw128` fields if URL is longer)
+  - Storage read by validator: `Commitments.ChannelCommitmentOf(3, hotkey, channel)`
+
+## 4. Scoring Rule (Sybil-Proof, Variance-Safe)
+
+Mechanism 1 scores screened LoRAs using **Pure Leave-One-Out (VCG) marginal
+contribution + paired document-level Lower Confidence Bound (LCB) + surplus
+burn to UID 0**:
+
+1. **Full coalition vs. leave-one-out:** Score the full epoch coalition `S`
+   and each `S \ {i}` on the exact same held-out documents from
+   `teutonic-text`.
+2. **Paired per-document deltas:**
+   `delta_{i,d} = loss_d(S \ {i}) - loss_d(S)`
+   (cancels document-difficulty variance).
+3. **Document-clustered standard error & LCB gate:**
+   `SE_i = std(delta_{i,:}, ddof=1) / sqrt(N_docs)`
+   `LCB_i = max(0, mean(delta_i) - z * SE_i)`
+4. **Surplus burn to UID 0:**
+   `raw_i = LCB_i / gain_scale`. If `sum(raw_i) < 1`, each miner receives
+   `raw_i` and the unallocated surplus `1 - sum(raw_i)` is burned to
+   **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
+   proportionally.
+
+**Game-theoretic properties:**
+- **Exact clones & Sybil copies score 0** (removing one copy leaves the other
+  in `S \ {i}`, so `delta_{i,d} = 0`).
+- **Noisy or poisoned LoRAs score 0** (fail the `z * SE_i` LCB gate or have
+  negative marginal contribution), making spam strictly negative EV under the
+  commitment burn.
+- **Unique signal wins:** Miners are rewarded for distinct data, optimizers,
+  and hyperparameters that genuinely lower held-out coalition loss.
+
+## 5. Miner CLI Quickstart
+
+```bash
+# Install with live finney + R2 extras
+pip install -e ".[live]"
+
+# 1. Inspect current epoch, checkpoint SHA-256, validator pubkey, and SN3 burn price
+teutonic-miner status
+
+# 2. Download & SHA-256 verify the latest epoch checkpoint from R2 (resumable)
+teutonic-miner download --dest ./checkpoints/epoch_0000 --workers 4
+
+# 3. End-to-end: download -> sample teutonic-text -> train LoRA -> encrypt -> commit
+#    (pass --dry-run first to verify SCALE-encoded call without submitting)
+teutonic-miner run \
+  --uid <YOUR_UID> \
+  --hotkey <YOUR_HOTKEY_SS58> \
+  --public-url https://<your-host>/epoch_0_uid_<YOUR_UID>.enc \
+  --upload-cmd "rclone copyto {file} myr2:mybucket/epoch_0_uid_<YOUR_UID>.enc" \
+  --keyfile ~/.bittensor/wallets/default/hotkeys/default \
+  --dry-run
+```

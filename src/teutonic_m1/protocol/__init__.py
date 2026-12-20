@@ -1,4 +1,4 @@
-"""Protocol module (Module C): crypto, quorum, Shapley scoring, and deterministic merge."""
+"""Protocol module (Module C): crypto, quorum, Shapley & Pure LOO+LCB scoring, deterministic merge."""
 
 from teutonic_m1.protocol.crypto import (
     CryptoError,
@@ -7,6 +7,12 @@ from teutonic_m1.protocol.crypto import (
     encrypt_lora,
     generate_keypair,
     lora_weights_sha256,
+)
+from teutonic_m1.protocol.loo_lcb import (
+    LooLcbEpochResult,
+    LooLcbMinerResult,
+    paired_doc_lcb,
+    score_epoch_loo_lcb,
 )
 from teutonic_m1.protocol.merge import (
     canonical_json_dumps,
@@ -23,6 +29,8 @@ from teutonic_m1.protocol.shapley import (
 
 __all__ = [
     "CryptoError",
+    "LooLcbEpochResult",
+    "LooLcbMinerResult",
     "MockLedger",
     "QuorumError",
     "ScreenConfig",
@@ -36,5 +44,7 @@ __all__ = [
     "inspect_adapter_weights",
     "lora_weights_sha256",
     "merge_loras",
+    "paired_doc_lcb",
     "score_epoch",
+    "score_epoch_loo_lcb",
 ]

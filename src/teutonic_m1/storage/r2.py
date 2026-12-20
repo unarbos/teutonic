@@ -1,0 +1,646 @@
+"""Cloudflare R2 artifact store (S3-compatible) and public HTTPS miner downloader."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as _dt
+import hashlib
+import json
+import mimetypes
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Union
+
+import requests
+
+DEFAULT_R2_BUCKET = "teutonic-mech1"
+DEFAULT_R2_PUBLIC_URL = "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev"
+USER_AGENT = "teutonic-m1/0.1"
+
+# Keys that belong to the dashboard/site and must never be overwritten by model publishing helpers.
+PROTECTED_SITE_KEYS = frozenset(
+    {
+        "dashboard.json",
+        "mech1-dashboard.json",
+        "index.html",
+        "llms.txt",
+        "favicon.png",
+    }
+)
+
+
+def checkpoint_prefix(epoch: int) -> str:
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    return f"checkpoints/mech1/epoch_{epoch:04d}"
+
+
+def loras_prefix(epoch: int) -> str:
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    return f"loras/mech1/epoch_{epoch:04d}"
+
+
+def sha256_file(path: Union[str, Path], chunk_size: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_checkpoint_sha256(files: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over sorted (path, size, sha256) manifest entries."""
+    h = hashlib.sha256()
+    for entry in sorted(files, key=lambda e: e["path"]):
+        line = f"{entry['path']}:{entry['size']}:{entry['sha256']}\n"
+        h.update(line.encode("utf-8"))
+    return h.hexdigest()
+
+
+def build_checkpoint_manifest(
+    checkpoint_dir: Union[str, Path],
+    epoch: int,
+    *,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Scan a checkpoint directory and build checkpoint_manifest.json."""
+    root = Path(checkpoint_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found: {root}")
+
+    entries: list[dict[str, Any]] = []
+    total_bytes = 0
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part.startswith(".") for part in p.relative_to(root).parts):
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel == "checkpoint_manifest.json":
+            continue
+        size = p.stat().st_size
+        digest = sha256_file(p)
+        entries.append({"path": rel, "size": size, "sha256": digest})
+        total_bytes += size
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "epoch": int(epoch),
+        "prefix": checkpoint_prefix(epoch),
+        "checkpoint_sha256": canonical_checkpoint_sha256(entries),
+        "total_bytes": total_bytes,
+        "file_count": len(entries),
+        "created_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "files": entries,
+    }
+    if extra:
+        manifest.update(extra)
+    return manifest
+
+
+@dataclass(frozen=True)
+class R2Config:
+    bucket: str = DEFAULT_R2_BUCKET
+    endpoint_url: str = ""
+    public_base_url: str = DEFAULT_R2_PUBLIC_URL
+    access_key_id: str = ""
+    secret_access_key: str = ""
+    region_name: str = "auto"
+
+    @classmethod
+    def from_env(cls, env_file: Optional[Union[str, Path]] = None) -> "R2Config":
+        vals: dict[str, str] = {}
+        if env_file is not None:
+            p = Path(env_file)
+            if p.is_file():
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    vals[k.strip()] = v.strip().strip('"').strip("'")
+
+        def _get(name: str, default: str = "") -> str:
+            return os.environ.get(name) or vals.get(name) or default
+
+        acct = _get("TEUTONIC_R2_ACCOUNT_ID")
+        endpoint = _get("TEUTONIC_R2_ENDPOINT")
+        if not endpoint and acct:
+            endpoint = f"https://{acct}.r2.cloudflarestorage.com"
+
+        return cls(
+            bucket=_get("TEUTONIC_R2_BUCKET", DEFAULT_R2_BUCKET),
+            endpoint_url=endpoint,
+            public_base_url=_get("TEUTONIC_R2_PUBLIC_URL", DEFAULT_R2_PUBLIC_URL).rstrip("/"),
+            access_key_id=_get("TEUTONIC_R2_ACCESS_KEY_ID"),
+            secret_access_key=_get("TEUTONIC_R2_SECRET_ACCESS_KEY"),
+            region_name=_get("TEUTONIC_R2_REGION", "auto"),
+        )
+
+
+def _guess_content_type(path_or_key: str) -> str:
+    if path_or_key.endswith(".safetensors"):
+        return "application/octet-stream"
+    if path_or_key.endswith(".json"):
+        return "application/json; charset=utf-8"
+    if path_or_key.endswith(".enc"):
+        return "application/octet-stream"
+    ct, _ = mimetypes.guess_type(path_or_key)
+    return ct or "application/octet-stream"
+
+
+class R2ArtifactStore:
+    """S3-compatible Cloudflare R2 publisher for Mechanism 1 checkpoints, LoRAs, and pointers."""
+
+    def __init__(
+        self,
+        config: R2Config,
+        *,
+        s3_client: Any = None,
+        multipart_chunksize: int = 64 * 1024 * 1024,
+        multipart_concurrency: int = 8,
+    ) -> None:
+        self.config = config
+        self.multipart_chunksize = multipart_chunksize
+        self.multipart_concurrency = multipart_concurrency
+        if s3_client is not None:
+            self._s3 = s3_client
+        else:
+            import boto3
+            from botocore.config import Config
+
+            if not config.endpoint_url:
+                raise ValueError("R2Config.endpoint_url is required")
+            if not config.access_key_id or not config.secret_access_key:
+                raise ValueError("R2Config access_key_id and secret_access_key are required")
+            self._s3 = boto3.client(
+                "s3",
+                endpoint_url=config.endpoint_url,
+                aws_access_key_id=config.access_key_id,
+                aws_secret_access_key=config.secret_access_key,
+                region_name=config.region_name,
+                config=Config(
+                    signature_version="s3v4",
+                    retries={"max_attempts": 5, "mode": "standard"},
+                ),
+            )
+
+    def public_url(self, key: str) -> str:
+        clean = key.lstrip("/")
+        return f"{self.config.public_base_url.rstrip('/')}/{clean}"
+
+    def _guard_key(self, key: str) -> str:
+        clean = key.lstrip("/")
+        if clean in PROTECTED_SITE_KEYS:
+            raise ValueError(f"Refusing to overwrite protected site key: {clean}")
+        return clean
+
+    def head_object(self, key: str) -> Optional[dict[str, Any]]:
+        clean = key.lstrip("/")
+        try:
+            return self._s3.head_object(Bucket=self.config.bucket, Key=clean)
+        except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if code in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+
+    def upload_file(
+        self,
+        local_path: Union[str, Path],
+        key: str,
+        *,
+        content_type: Optional[str] = None,
+        cache_control: Optional[str] = None,
+        skip_if_same_size: bool = False,
+    ) -> str:
+        clean = self._guard_key(key)
+        src = Path(local_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"File not found for upload: {src}")
+
+        size = src.stat().st_size
+        if skip_if_same_size:
+            existing = self.head_object(clean)
+            if existing is not None and int(existing.get("ContentLength", -1)) == size:
+                return self.public_url(clean)
+
+        extra_args: dict[str, str] = {
+            "ContentType": content_type or _guess_content_type(clean),
+        }
+        if cache_control:
+            extra_args["CacheControl"] = cache_control
+
+        if hasattr(self._s3, "upload_file"):
+            try:
+                from boto3.s3.transfer import TransferConfig
+
+                tcfg = TransferConfig(
+                    multipart_threshold=self.multipart_chunksize,
+                    multipart_chunksize=self.multipart_chunksize,
+                    max_concurrency=self.multipart_concurrency,
+                    use_threads=True,
+                )
+                self._s3.upload_file(
+                    str(src),
+                    self.config.bucket,
+                    clean,
+                    ExtraArgs=extra_args,
+                    Config=tcfg,
+                )
+            except ImportError:
+                self._s3.put_object(
+                    Bucket=self.config.bucket,
+                    Key=clean,
+                    Body=src.read_bytes(),
+                    **extra_args,
+                )
+        else:
+            self._s3.put_object(
+                Bucket=self.config.bucket,
+                Key=clean,
+                Body=src.read_bytes(),
+                **extra_args,
+            )
+        return self.public_url(clean)
+
+    def upload_json(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        cache_control: str = "no-cache, must-revalidate",
+    ) -> str:
+        clean = self._guard_key(key)
+        body = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        self._s3.put_object(
+            Bucket=self.config.bucket,
+            Key=clean,
+            Body=body,
+            ContentType="application/json; charset=utf-8",
+            CacheControl=cache_control,
+        )
+        return self.public_url(clean)
+
+    def publish_checkpoint(
+        self,
+        checkpoint_dir: Union[str, Path],
+        epoch: int,
+        *,
+        max_workers: int = 4,
+        skip_existing: bool = True,
+        extra_manifest: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Publish all files of a checkpoint directory and its checkpoint_manifest.json to R2."""
+        root = Path(checkpoint_dir).resolve()
+        manifest = build_checkpoint_manifest(root, epoch, extra=extra_manifest)
+        prefix = checkpoint_prefix(epoch)
+
+        def _upload_one(entry: dict[str, Any]) -> None:
+            rel = entry["path"]
+            key = f"{prefix}/{rel}"
+            cache = "public, max-age=31536000, immutable" if rel.endswith(".safetensors") else "no-cache"
+            self.upload_file(
+                root / rel,
+                key,
+                cache_control=cache,
+                skip_if_same_size=skip_existing,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+            futs = [ex.submit(_upload_one, e) for e in manifest["files"]]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+        manifest_url = self.upload_json(f"{prefix}/checkpoint_manifest.json", manifest)
+        manifest["manifest_url"] = manifest_url
+        return manifest
+
+    def publish_loras(
+        self,
+        epoch_pub_dir: Union[str, Path],
+        epoch: int,
+        *,
+        max_workers: int = 4,
+    ) -> list[str]:
+        """Publish decrypted winning LoRAs for an epoch under loras/mech1/epoch_{e:04d}/."""
+        root = Path(epoch_pub_dir).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Epoch publication directory not found: {root}")
+        prefix = loras_prefix(epoch)
+        files = [p for p in sorted(root.rglob("*")) if p.is_file()]
+        urls: list[str] = []
+
+        def _up(p: Path) -> str:
+            rel = p.relative_to(root).as_posix()
+            return self.upload_file(p, f"{prefix}/{rel}", skip_if_same_size=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+            for url in ex.map(_up, files):
+                urls.append(url)
+        return urls
+
+    def publish_latest_pointer(
+        self,
+        *,
+        current_epoch: int,
+        checkpoint_sha256: str,
+        validator_x25519_pubkey: str,
+        netuid: int = 3,
+        mecid: int = 0,
+        channel: int = 1,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Write latest.json pointer at the root of the R2 model bucket."""
+        prefix = checkpoint_prefix(current_epoch)
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "netuid": int(netuid),
+            "mecid": int(mecid),
+            "channel": int(channel),
+            "current_epoch": int(current_epoch),
+            "checkpoint_prefix": prefix,
+            "checkpoint_manifest_url": self.public_url(f"{prefix}/checkpoint_manifest.json"),
+            "checkpoint_sha256": checkpoint_sha256,
+            "validator_x25519_pubkey": validator_x25519_pubkey,
+            "updated_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if extra:
+            payload.update(extra)
+        self.upload_json("latest.json", payload, cache_control="no-cache, must-revalidate")
+        return payload
+
+    # --- Presigned multipart upload helpers (for remote GPU pods without R2 credentials) ---
+
+    def create_presigned_multipart(
+        self,
+        key: str,
+        total_size: int,
+        *,
+        part_size: int = 100 * 1024 * 1024,
+        expires_in: int = 3600,
+        content_type: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean = self._guard_key(key)
+        ct = content_type or _guess_content_type(clean)
+        if total_size <= part_size:
+            url = self._s3.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": self.config.bucket, "Key": clean, "ContentType": ct},
+                ExpiresIn=expires_in,
+            )
+            return {
+                "mode": "single",
+                "key": clean,
+                "content_type": ct,
+                "url": url,
+                "total_size": total_size,
+            }
+
+        resp = self._s3.create_multipart_upload(
+            Bucket=self.config.bucket,
+            Key=clean,
+            ContentType=ct,
+        )
+        upload_id = resp["UploadId"]
+        parts = []
+        offset = 0
+        part_number = 1
+        while offset < total_size:
+            length = min(part_size, total_size - offset)
+            url = self._s3.generate_presigned_url(
+                "upload_part",
+                Params={
+                    "Bucket": self.config.bucket,
+                    "Key": clean,
+                    "UploadId": upload_id,
+                    "PartNumber": part_number,
+                },
+                ExpiresIn=expires_in,
+            )
+            parts.append(
+                {
+                    "part_number": part_number,
+                    "offset": offset,
+                    "length": length,
+                    "url": url,
+                }
+            )
+            offset += length
+            part_number += 1
+        return {
+            "mode": "multipart",
+            "key": clean,
+            "upload_id": upload_id,
+            "total_size": total_size,
+            "part_size": part_size,
+            "parts": parts,
+        }
+
+    def complete_presigned_multipart(
+        self,
+        key: str,
+        upload_id: str,
+        parts: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        clean = self._guard_key(key)
+        formatted = sorted(
+            [{"PartNumber": int(p["part_number"]), "ETag": str(p["etag"])} for p in parts],
+            key=lambda x: x["PartNumber"],
+        )
+        return self._s3.complete_multipart_upload(
+            Bucket=self.config.bucket,
+            Key=clean,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": formatted},
+        )
+
+    def abort_presigned_multipart(self, key: str, upload_id: str) -> None:
+        clean = self._guard_key(key)
+        self._s3.abort_multipart_upload(
+            Bucket=self.config.bucket,
+            Key=clean,
+            UploadId=upload_id,
+        )
+
+
+# --- Public HTTP/HTTPS miner downloader ---
+
+
+def _http_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"User-Agent": USER_AGENT})
+    return s
+
+
+def fetch_latest_manifest(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    *,
+    timeout: int = 30,
+    session: Optional[requests.Session] = None,
+) -> dict[str, Any]:
+    sess = session or _http_session()
+    url = f"{base_url.rstrip('/')}/latest.json"
+    r = sess.get(url, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def fetch_checkpoint_manifest(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    epoch: int = 0,
+    *,
+    timeout: int = 30,
+    session: Optional[requests.Session] = None,
+) -> dict[str, Any]:
+    sess = session or _http_session()
+    url = f"{base_url.rstrip('/')}/{checkpoint_prefix(epoch)}/checkpoint_manifest.json"
+    r = sess.get(url, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def download_file_with_resume(
+    url: str,
+    dest_path: Union[str, Path],
+    *,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
+    timeout: int = 120,
+    max_retries: int = 4,
+    chunk_size: int = 4 * 1024 * 1024,
+    session: Optional[requests.Session] = None,
+) -> Path:
+    """Download a file via HTTP(S) with Range-resume support and strict SHA-256 verification."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # Fast path: destination already exists and matches expected size + sha256.
+    if dest.is_file():
+        size_ok = expected_size is None or dest.stat().st_size == expected_size
+        sha_ok = expected_sha256 is None or sha256_file(dest) == expected_sha256
+        if size_ok and sha_ok:
+            return dest
+
+    part = dest.with_name(dest.name + ".part")
+    sess = session or _http_session()
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        try:
+            existing_bytes = part.stat().st_size if part.is_file() else 0
+            if expected_size is not None and existing_bytes > expected_size:
+                part.unlink(missing_ok=True)
+                existing_bytes = 0
+
+            headers: dict[str, str] = {}
+            if existing_bytes > 0:
+                headers["Range"] = f"bytes={existing_bytes}-"
+
+            with sess.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+                if resp.status_code == 416 and expected_size is not None and existing_bytes == expected_size:
+                    pass
+                else:
+                    resp.raise_for_status()
+                    mode = "ab" if (existing_bytes > 0 and resp.status_code == 206) else "wb"
+                    with open(part, mode) as f:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                f.write(chunk)
+
+            if expected_size is not None and part.stat().st_size != expected_size:
+                raise IOError(
+                    f"Size mismatch for {url}: got {part.stat().st_size}, expected {expected_size}"
+                )
+            if expected_sha256 is not None:
+                got_sha = sha256_file(part)
+                if got_sha != expected_sha256:
+                    part.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"SHA-256 mismatch for {url}: got {got_sha}, expected {expected_sha256}"
+                    )
+
+            part.replace(dest)
+            return dest
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < max_retries:
+                time.sleep(min(2.0 ** attempt, 10.0))
+
+    raise RuntimeError(f"Failed to download {url} after {max_retries} attempts: {last_err}") from last_err
+
+
+def download_checkpoint(
+    base_url: str,
+    epoch: int,
+    dest_dir: Union[str, Path],
+    *,
+    max_workers: int = 4,
+    verify_sha256: bool = True,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Download and verify a full epoch checkpoint from R2 public HTTP(S)."""
+    dest = Path(dest_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    manifest = fetch_checkpoint_manifest(base_url, epoch, timeout=timeout)
+
+    prefix = manifest.get("prefix") or checkpoint_prefix(epoch)
+    files = manifest.get("files", [])
+    if not files:
+        raise ValueError(f"Empty checkpoint manifest for epoch {epoch}")
+
+    if verify_sha256:
+        expected_canon = canonical_checkpoint_sha256(files)
+        if manifest.get("checkpoint_sha256") and manifest["checkpoint_sha256"] != expected_canon:
+            raise ValueError(
+                f"Manifest canonical checkpoint_sha256 mismatch: "
+                f"{manifest['checkpoint_sha256']} != {expected_canon}"
+            )
+
+    base = base_url.rstrip("/")
+
+    def _fetch_one(entry: dict[str, Any]) -> None:
+        rel = entry["path"]
+        target = (dest / rel).resolve()
+        target.relative_to(dest)  # guard against path traversal
+        url = f"{base}/{prefix.strip('/')}/{rel}"
+        download_file_with_resume(
+            url,
+            target,
+            expected_size=int(entry["size"]),
+            expected_sha256=entry["sha256"] if verify_sha256 else None,
+            timeout=timeout,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+        futs = [ex.submit(_fetch_one, e) for e in files]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    (dest / "checkpoint_manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def download_encrypted_lora(
+    url: str,
+    dest_path: Union[str, Path],
+    *,
+    expected_commitment: Optional[str] = None,
+    timeout: int = 120,
+) -> Path:
+    """Download an encrypted LoRA submission from a public HTTP(S) URL and verify commitment hash."""
+    return download_file_with_resume(
+        url,
+        dest_path,
+        expected_sha256=expected_commitment,
+        timeout=timeout,
+    )

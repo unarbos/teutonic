@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "teutonic-m1"
-version = "0.0.1"
-description = "Teutonic Mechanism 1 mock pipeline (looped ~35B base, LoRA submissions, Shapley scoring)"
+version = "0.1.0"
+description = "Teutonic Mechanism 1 (looped ~35B base, encrypted LoRA submissions, Pure LOO+LCB scoring, finney SN3 + R2)"
 requires-python = ">=3.10"
 dependencies = [
   "numpy",
@@ -18,7 +18,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+live = ["boto3", "substrate-interface"]
+dev = ["pytest", "boto3", "substrate-interface"]
+
+[project.scripts]
+teutonic-miner = "teutonic_m1.cli:miner_main"
+teutonic-validator = "teutonic_m1.cli:validator_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
