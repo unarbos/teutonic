@@ -232,6 +232,13 @@ def build_live_dashboard(
     state_db: Any = None,
     mode: str = "b300-35b-live",
     eval_seq_len: Optional[int] = None,
+    window_mode: str = "fixed-window",
+    epoch_duration_blocks: Optional[int] = None,
+    target_commitments: Optional[int] = None,
+    live_eval: Optional[dict[str, Any]] = None,
+    rolling_weights: Optional[dict[str, Any]] = None,
+    submissions_manifest_url: Optional[str] = None,
+    live_scores_url: Optional[str] = None,
 ) -> dict[str, Any]:
     """Assemble the live dashboard JSON (schema v1 keys + live additions)."""
     commits = list(commitments)
@@ -367,6 +374,34 @@ def build_live_dashboard(
     if status == "published":
         display_epoch = epoch + 1
 
+    # Compute rolling 10-epoch weights summary when state_db is available
+    rw_payload = rolling_weights
+    if rw_payload is None and state_db is not None:
+        try:
+            from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, should_submit_weights
+
+            rw = compute_rolling_weights(state_db, window_epochs=10)
+            last_sub = state_db.latest_weight_submission(status="submitted")
+            _, _, next_due = should_submit_weights(state_db, current_epoch=epoch)
+            rw_payload = {
+                "window_epochs": rw["window_epochs"],
+                "window_size": rw["window_size"],
+                "normalized_weights": {str(u): round(w, 6) for u, w in rw["normalized_weights"].items()},
+                "last_submitted_epoch": None if last_sub is None else int(last_sub["epoch"]),
+                "last_submitted_at_utc": None if last_sub is None else last_sub.get("submitted_at"),
+                "last_tx_hash": None if last_sub is None else last_sub.get("tx_hash"),
+                "next_weights_at_utc": next_due,
+                "interval_seconds": 3600,
+            }
+        except Exception:  # noqa: BLE001
+            rw_payload = None
+
+    eff_window_blocks = int(epoch_duration_blocks) if epoch_duration_blocks is not None else int(max_wait_blocks)
+    eff_target = int(target_commitments) if target_commitments is not None else int(k)
+    cutoff_block = None if start_block is None else int(start_block) + eff_window_blocks
+    live_coal_loss = _num((live_eval or {}).get("coalition_loss"))
+    latest_completed_loss = next((er["coalition_loss"] for er in reversed(epochs_rows) if er.get("coalition_loss") is not None), None)
+
     return {
         "schema_version": 1,
         "live_schema": SCHEMA_VERSION,
@@ -381,8 +416,12 @@ def build_live_dashboard(
             "epochs_completed": epochs_completed,
             "base_sha256": net_base,
             "initial_loss": next((er["coalition_loss"] for er in epochs_rows if er.get("coalition_loss") is not None), None),
-            "latest_loss": next((er["coalition_loss"] for er in reversed(epochs_rows) if er.get("coalition_loss") is not None), None),
-            "latest_coalition_loss": next((er["coalition_loss"] for er in reversed(epochs_rows) if er.get("coalition_loss") is not None), None),
+            "latest_loss": live_coal_loss if live_coal_loss is not None else latest_completed_loss,
+            "latest_coalition_loss": live_coal_loss if live_coal_loss is not None else latest_completed_loss,
+            "live_coalition_loss": live_coal_loss,
+            "window_mode": window_mode,
+            "epoch_duration_blocks": eff_window_blocks,
+            "target_commitments": eff_target,
             "total_delta": None,
             "merged_loras": merged_total,
             "poison_rejected": poison_total,
@@ -393,6 +432,9 @@ def build_live_dashboard(
             "epoch": epoch if status != "published" else epoch + 1,
             "k": int(k),
             "quorum": int(k),
+            "target_commitments": eff_target,
+            "window_mode": window_mode,
+            "epoch_duration_blocks": eff_window_blocks,
             "n_pending": len(pending_rows) if status != "published" else 0,
             "commitments_count": len(pending_rows) if status != "published" else 0,
             "closed_by": closed_by,
@@ -413,6 +455,10 @@ def build_live_dashboard(
             "current_label": None, "completed_labels": [], "elapsed_s": None,
             "eval_seqs": None, "eval_seq_len": None,
         },
+        "live_eval": live_eval,
+        "rolling_weights": rw_payload,
+        "submissions_manifest_url": submissions_manifest_url,
+        "live_scores_url": live_scores_url,
     }
 
 
@@ -547,15 +593,25 @@ class LiveDashboard:
         state_db: Any = None,
         min_interval_s: float = 25.0,
         log: Callable[[str], None] = print,
+        window_mode: str = "fixed-window",
+        epoch_duration_blocks: int = 150,
+        target_commitments: int = 8,
     ) -> None:
         self.publisher = publisher
         self.epoch = int(epoch)
         self.k = int(k)
         self.max_wait_blocks = int(max_wait_blocks)
+        self.window_mode = str(window_mode)
+        self.epoch_duration_blocks = int(epoch_duration_blocks)
+        self.target_commitments = int(target_commitments)
         self.base_sha256 = base_sha256
         self.state_db = state_db
         self.min_interval_s = float(min_interval_s)
         self.log = log
+        self.live_eval: Optional[dict[str, Any]] = None
+        self.rolling_weights: Optional[dict[str, Any]] = None
+        self.submissions_manifest_url: Optional[str] = None
+        self.live_scores_url: Optional[str] = None
         self.progress = EvalProgress()
         self.progress.reset(self.epoch)
         self.default_workers = 0
@@ -597,6 +653,13 @@ class LiveDashboard:
             base_sha256=self.base_sha256, eval_progress=self._progress_snapshot(),
             eval_seq_len=(self._progress_snapshot().get("eval_seq_len")),
             state_db=self.state_db,
+            window_mode=self.window_mode,
+            epoch_duration_blocks=self.epoch_duration_blocks,
+            target_commitments=self.target_commitments,
+            live_eval=self.live_eval,
+            rolling_weights=self.rolling_weights,
+            submissions_manifest_url=self.submissions_manifest_url,
+            live_scores_url=self.live_scores_url,
         )
 
     def publish(self, *, force: bool = True) -> bool:
@@ -635,6 +698,21 @@ class LiveDashboard:
                 self.commitments = list(commitments)
             if current_block is not None:
                 self.current_block = _int(current_block)
+        return self.publish(force=True)
+
+    def update_live_eval(
+        self,
+        live_eval: dict[str, Any],
+        *,
+        submissions_manifest_url: Optional[str] = None,
+        live_scores_url: Optional[str] = None,
+    ) -> bool:
+        with self._lock:
+            self.live_eval = dict(live_eval)
+            if submissions_manifest_url is not None:
+                self.submissions_manifest_url = submissions_manifest_url
+            if live_scores_url is not None:
+                self.live_scores_url = live_scores_url
         return self.publish(force=True)
 
     def set_status(self, status: str) -> bool:

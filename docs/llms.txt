@@ -30,20 +30,31 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 5. Compute the file's SHA-256 and submit an on-chain commitment on finney SN3
    (`Commitments.set_commitment_to`, `netuid=3`, `mecid=0`, `channel=1`)
    recording `(epoch, sha256, object_key)` to preserve commitment-rate mechanics.
-6. When K commitments arrive (quorum, default `K=16`) or the epoch timeout
-   elapses, the validator pulls committed adapters directly from the private
-   `teutonic-mech1-submissions` bucket with master R2 credentials, verifies
-   each file's SHA-256 against its on-chain commitment, and scores all valid
-   adapters with **Pure Leave-One-Out (VCG) marginal contribution + paired
-   document-level Lower Confidence Bound (LCB) + surplus burn to UID 0**.
-7. Winning adapters are deterministically merged in FP32 into `epoch_{e+1}`.
-   Each epoch immediately publishes only the winning LoRA deltas
-   (`published/epoch_{e:04d}/uid_{uid:04d}.safetensors`),
-   `published/epoch_{e:04d}/merge_manifest.json` (with the exact resulting
-   `merged_checkpoint_sha256`), and updated `published/chain_index.json` +
-   `latest.json`, then rewards winners on finney via `SubtensorModule.set_weights`.
-   Full 66 GB checkpoint snapshots are uploaded asynchronously in a detached
-   background process every 16 epochs (`--snapshot-every-epochs 16`).
+6. **30-minute (`150`-block) fixed pipelined epochs (target ~8 commitments):**
+   There is no quorum early-close speed race. Each 30-minute window pulls **all**
+   verified commitments submitted during the preceding 150 finney blocks
+   (targeting ~8 commitments per 30-minute window via the Channel 1 commit-burn
+   curve). While Epoch `e` is evaluating, Epoch `e+1`'s pre-signed PUT URLs are
+   already live and `latest.json` advertises `submission_epoch = e + 1` (1-epoch
+   async pipeline lag: miners train on `e-1`'s merged checkpoint or preemptively
+   merge Epoch `e`'s public LoRAs).
+7. **Immediate public release + continuous 30-minute eval with live scores:**
+   As soon as Epoch `e`'s window closes, the validator immediately publishes all
+   verified submitted LoRAs to `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors`
+   and `published/epoch_{e:04d}/submissions_manifest.json`. It then runs continuous
+   multi-round coalition + Pure Leave-One-Out (LOO) evaluations across the 30-minute
+   window (~27m eval budget + 3m merge/publish headroom), sampling fresh non-overlapping
+   eval slices each round and publishing real-time cumulative scores after every round to
+   `published/epoch_{e:04d}/live_scores.json` and `https://teutonic.ai/mech1-dashboard.json`.
+8. **Merge & hourly 10-epoch rolling weights:**
+   Every LoRA with a positive lower confidence bound (`marginal_lcb > 0`) is merged
+   deterministically in FP32 into `epoch_{e+1}`; poisoned, harmful, or non-improving
+   LoRAs (`<= 0`) are dropped automatically. Each epoch publishes winning LoRA deltas
+   (`published/epoch_{e:04d}/uid_{uid:04d}.safetensors`), `merge_manifest.json`, and
+   updated `published/chain_index.json` + `latest.json`, with full 66 GB snapshots
+   every 16 epochs in the background. On-chain `SubtensorModule.set_weights` runs
+   **every hour** (~2 epochs) using the **rolling 10-epoch average** of per-epoch
+   normalized weights (missing an epoch counts as `0`), normalized across positive UIDs.
 
 ## 1. Live Sources of Truth
 
@@ -53,6 +64,8 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **Public R2 Model & Mailbox Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
 - **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json
 - **LoRA-Chain Index:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/chain_index.json
+- **Per-Epoch Submitted LoRAs Manifest (published immediately at eval start):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/submissions_manifest.json
+- **Per-Epoch Real-Time Eval Scores (updated every round):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/live_scores.json
 - **Per-Epoch Merge Manifest & Winning Deltas:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/merge_manifest.json
 - **Per-Epoch Pre-Signed URL Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/manifest.json
 - **Per-Miner Encrypted Pre-Signed URL Mailbox:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/{hotkey}.json

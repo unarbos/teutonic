@@ -251,6 +251,44 @@ def scores_to_u16_weights(
     return dests, weights
 
 
+def weights_to_u16(
+    normalized_weights: dict[int, float],
+    *,
+    burn_uid: int = BURN_UID,
+) -> tuple[list[int], list[int]]:
+    """Convert normalized weights (summing to <= 1.0) into uint16 weights summing to 65535.
+
+    Any surplus (1.0 - sum) burns to burn_uid (UID 0). Empty or all-zero maps burn 100% to UID 0.
+    """
+    pos = {int(u): float(w) for u, w in normalized_weights.items() if float(w) > 0.0 and int(u) != int(burn_uid)}
+    total = sum(pos.values())
+    if total <= 0.0:
+        return [int(burn_uid)], [65535]
+    if total > 1.0:
+        pos = {u: w / total for u, w in pos.items()}
+        total = 1.0
+    burn_frac = max(0.0, 1.0 - total)
+
+    fracs: dict[int, float] = dict(pos)
+    if burn_frac > 0.0:
+        fracs[int(burn_uid)] = burn_frac
+
+    dests = sorted(fracs.keys())
+    raw = [fracs[u] * 65535 for u in dests]
+    floors = [int(x) for x in raw]
+    rem = 65535 - sum(floors)
+    if rem > 0:
+        order = sorted(range(len(dests)), key=lambda i: (-(raw[i] - floors[i]), dests[i]))
+        for idx in order[:rem]:
+            floors[idx] += 1
+
+    out_dests = [u for u, w in zip(dests, floors) if w > 0]
+    out_weights = [w for w in floors if w > 0]
+    if not out_dests:
+        return [int(burn_uid)], [65535]
+    return out_dests, out_weights
+
+
 @dataclass
 class _LiveEpochState:
     epoch: int
@@ -273,6 +311,8 @@ class FinneyChainLedger:
         channel: int = DEFAULT_CHANNEL,
         k: int = config.DEFAULT_QUORUM_K,
         max_wait_blocks: int = 360,
+        window_mode: str = "quorum",
+        epoch_duration_blocks: Optional[int] = None,
         download_dir: Optional[Union[str, Path]] = None,
         public_dir: Optional[Union[str, Path]] = None,
         substrate: Any = None,
@@ -287,8 +327,16 @@ class FinneyChainLedger:
         self.netuid = int(netuid)
         self.mecid = int(mecid)
         self.channel = int(channel)
+        if window_mode not in ("quorum", "fixed-window"):
+            raise ValueError(f"window_mode must be 'quorum' or 'fixed-window', got {window_mode!r}")
         self.k = int(k)
         self.max_wait_blocks = int(max_wait_blocks)
+        self.window_mode = str(window_mode)
+        self.epoch_duration_blocks = (
+            int(epoch_duration_blocks)
+            if epoch_duration_blocks is not None
+            else int(max_wait_blocks)
+        )
         self.download_dir = Path(download_dir).resolve() if download_dir else None
         self.public_dir = Path(public_dir).resolve() if public_dir else None
         if self.download_dir:
@@ -511,7 +559,19 @@ class FinneyChainLedger:
                 # Idempotent across restarts: keep the originally persisted start_block.
                 return self._epochs[epoch].start_block
             raise QuorumError(f"Epoch {epoch} is already open")
-        sb = self.current_block() if start_block is None else int(start_block)
+        if start_block is None:
+            prev_close: Optional[int] = None
+            if self.window_mode == "fixed-window" and epoch > 0:
+                prev_state = self._epochs.get(epoch - 1)
+                if prev_state is not None and prev_state.close_block is not None:
+                    prev_close = int(prev_state.close_block)
+                elif self.state_db is not None:
+                    prev_row = self.state_db.get_epoch(epoch - 1)
+                    if prev_row is not None and prev_row.get("close_block") is not None:
+                        prev_close = int(prev_row["close_block"])
+            sb = prev_close if prev_close is not None else self.current_block()
+        else:
+            sb = int(start_block)
         if self.state_db is not None:
             row = self.state_db.record_epoch_open(epoch, sb)
             if row.get("start_block") is not None:
@@ -537,30 +597,59 @@ class FinneyChainLedger:
 
         mg = metagraph or self.fetch_metagraph()
         now_block = mg.block
-        onchain = self.fetch_channel_commitments(
-            metagraph=mg,
-            epoch=epoch,
-            min_block=state.start_block,
-        )
-
-        deadline = state.start_block + self.max_wait_blocks
-        for rec in onchain:
-            if rec.block >= deadline:
-                break
-            if rec.uid in state.commitments:
-                continue
-            state.commitments[rec.uid] = rec
-            self._persist_commitment(epoch, rec)
-            if len(state.commitments) >= self.k:
+        if self.window_mode == "fixed-window":
+            window_blocks = self.epoch_duration_blocks
+            deadline = state.start_block + window_blocks
+            chained_from_prev = False
+            if epoch > 0:
+                prev_st = self._epochs.get(epoch - 1)
+                if prev_st is not None and prev_st.close_block == state.start_block:
+                    chained_from_prev = True
+                elif self.state_db is not None:
+                    prev_row = self.state_db.get_epoch(epoch - 1)
+                    if prev_row is not None and prev_row.get("close_block") == state.start_block:
+                        chained_from_prev = True
+            min_blk = state.start_block + 1 if chained_from_prev else state.start_block
+            onchain = self.fetch_channel_commitments(
+                metagraph=mg,
+                epoch=epoch,
+                min_block=min_blk,
+            )
+            for rec in onchain:
+                if rec.block > deadline:
+                    break
+                if rec.uid in state.commitments:
+                    continue
+                state.commitments[rec.uid] = rec
+                self._persist_commitment(epoch, rec)
+            if now_block >= deadline:
                 state.closed = True
-                state.close_block = rec.block
-                state.close_reason = "quorum"
-                break
+                state.close_block = deadline
+                state.close_reason = "fixed_window"
+        else:
+            onchain = self.fetch_channel_commitments(
+                metagraph=mg,
+                epoch=epoch,
+                min_block=state.start_block,
+            )
+            deadline = state.start_block + self.max_wait_blocks
+            for rec in onchain:
+                if rec.block >= deadline:
+                    break
+                if rec.uid in state.commitments:
+                    continue
+                state.commitments[rec.uid] = rec
+                self._persist_commitment(epoch, rec)
+                if len(state.commitments) >= self.k:
+                    state.closed = True
+                    state.close_block = rec.block
+                    state.close_reason = "quorum"
+                    break
 
-        if not state.closed and now_block >= deadline:
-            state.closed = True
-            state.close_block = deadline
-            state.close_reason = "timeout"
+            if not state.closed and now_block >= deadline:
+                state.closed = True
+                state.close_block = deadline
+                state.close_reason = "timeout"
 
         self._persist_close(epoch, state)
         return sorted(state.commitments.values(), key=lambda c: (c.block, c.uid))
@@ -568,10 +657,11 @@ class FinneyChainLedger:
     def is_closed(self, epoch: int, now_block: Optional[int] = None) -> bool:
         state = self._get_epoch(epoch)
         if not state.closed and now_block is not None:
-            if now_block - state.start_block >= self.max_wait_blocks:
+            window_blocks = self.epoch_duration_blocks if self.window_mode == "fixed-window" else self.max_wait_blocks
+            if now_block - state.start_block >= window_blocks:
                 state.closed = True
-                state.close_block = state.start_block + self.max_wait_blocks
-                state.close_reason = "timeout"
+                state.close_block = state.start_block + window_blocks
+                state.close_reason = "fixed_window" if self.window_mode == "fixed-window" else "timeout"
                 self._persist_close(epoch, state)
         return state.closed
 
@@ -987,6 +1077,149 @@ class FinneyChainLedger:
             "block_hash": receipt.block_hash,
             "is_success": ok,
             "error_message": err,
+        }
+
+    def set_normalized_weights(
+        self,
+        *,
+        keypair: Any,
+        normalized_weights: dict[int, float],
+        burn_uid: int = BURN_UID,
+        version_key: int = 1,
+        use_mechanism_weights: bool = False,
+        dry_run: bool = False,
+        wait_for_inclusion: bool = True,
+        wait_for_finalization: bool = False,
+        epoch: Optional[int] = None,
+        window_epochs: Optional[list[int]] = None,
+    ) -> dict[str, Any]:
+        """Submit pre-normalized (e.g. rolling 10-epoch average) weights to finney."""
+        version_key = self.effective_version_key(version_key)
+        dests, weights = weights_to_u16(normalized_weights, burn_uid=burn_uid)
+        if use_mechanism_weights:
+            call = self.substrate.compose_call(
+                call_module="SubtensorModule",
+                call_function="set_mechanism_weights",
+                call_params={
+                    "netuid": self.netuid,
+                    "mecid": self.mecid,
+                    "dests": dests,
+                    "weights": weights,
+                    "version_key": int(version_key),
+                },
+            )
+        else:
+            call = self.substrate.compose_call(
+                call_module="SubtensorModule",
+                call_function="set_weights",
+                call_params={
+                    "netuid": self.netuid,
+                    "dests": dests,
+                    "weights": weights,
+                    "version_key": int(version_key),
+                },
+            )
+        encoded_hex = call.encode().to_hex() if hasattr(call, "encode") else ""
+        w_start = int(window_epochs[0]) if window_epochs else int(epoch or 0)
+        w_end = int(window_epochs[-1]) if window_epochs else int(epoch or 0)
+        w_size = len(window_epochs) if window_epochs else 1
+
+        if dry_run:
+            if self.state_db is not None and epoch is not None:
+                self.state_db.record_weight_submission(
+                    epoch=int(epoch),
+                    window_start_epoch=w_start,
+                    window_end_epoch=w_end,
+                    window_size=w_size,
+                    normalized_weights=normalized_weights,
+                    dests=dests,
+                    weights_u16=weights,
+                    status="dry_run",
+                )
+            return {
+                "dry_run": True,
+                "pallet": "SubtensorModule",
+                "call": "set_mechanism_weights" if use_mechanism_weights else "set_weights",
+                "netuid": self.netuid,
+                "mecid": self.mecid,
+                "dests": dests,
+                "weights": weights,
+                "burn_uid": burn_uid,
+                "encoded_call_hex": encoded_hex,
+                "window_epochs": window_epochs or [],
+            }
+
+        try:
+            extrinsic = self.substrate.create_signed_extrinsic(call=call, keypair=keypair)
+            receipt = self.substrate.submit_extrinsic(
+                extrinsic,
+                wait_for_inclusion=wait_for_inclusion,
+                wait_for_finalization=wait_for_finalization,
+            )
+        except Exception as exc:
+            if self.state_db is not None and epoch is not None:
+                self.state_db.record_weight_submission(
+                    epoch=int(epoch),
+                    window_start_epoch=w_start,
+                    window_end_epoch=w_end,
+                    window_size=w_size,
+                    normalized_weights=normalized_weights,
+                    dests=dests,
+                    weights_u16=weights,
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            raise
+
+        ok = bool(receipt.is_success)
+        err = getattr(receipt, "error_message", None)
+        submitted_block: Optional[int] = None
+        block_hash = getattr(receipt, "block_hash", None)
+        if block_hash:
+            try:
+                submitted_block = int(self.substrate.get_block_number(block_hash))
+            except Exception:
+                submitted_block = None
+        if submitted_block is None:
+            try:
+                submitted_block = self.current_block()
+            except Exception:
+                submitted_block = None
+        tx_hash = None if receipt.extrinsic_hash is None else str(receipt.extrinsic_hash)
+        if self.state_db is not None and epoch is not None:
+            self.state_db.record_weight_submission(
+                epoch=int(epoch),
+                window_start_epoch=w_start,
+                window_end_epoch=w_end,
+                window_size=w_size,
+                normalized_weights=normalized_weights,
+                dests=dests,
+                weights_u16=weights,
+                status="submitted" if ok else "failed",
+                tx_hash=tx_hash,
+                submitted_block=submitted_block,
+                error=None if ok else (str(err) if err else "extrinsic failed"),
+            )
+            for uid, w in zip(dests, weights):
+                self.state_db.upsert_score(
+                    int(epoch),
+                    int(uid),
+                    weight_u16=int(w),
+                    tx_hash=tx_hash,
+                    submitted_block=submitted_block,
+                    status="submitted" if ok else "failed",
+                    error=None if ok else (str(err) if err else "extrinsic failed"),
+                    clear_error=ok,
+                )
+        return {
+            "dry_run": False,
+            "dests": dests,
+            "weights": weights,
+            "extrinsic_hash": receipt.extrinsic_hash,
+            "block_hash": receipt.block_hash,
+            "is_success": ok,
+            "error_message": err,
+            "window_epochs": window_epochs or [],
         }
 
     def _persist_weights_outcome(

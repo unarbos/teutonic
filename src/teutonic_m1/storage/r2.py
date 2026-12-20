@@ -64,6 +64,20 @@ def published_delta_key(epoch: int, uid: int) -> str:
     return f"{published_prefix(epoch)}/uid_{uid:04d}.safetensors"
 
 
+def published_submission_key(epoch: int, uid: int) -> str:
+    if uid < 0:
+        raise ValueError(f"uid must be >= 0, got {uid}")
+    return f"{published_prefix(epoch)}/submissions/uid_{uid:04d}.safetensors"
+
+
+def published_submissions_manifest_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/submissions_manifest.json"
+
+
+def published_live_scores_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/live_scores.json"
+
+
 def presigned_prefix(epoch: int) -> str:
     if epoch < 0:
         raise ValueError(f"epoch must be >= 0, got {epoch}")
@@ -657,6 +671,132 @@ class R2ArtifactStore:
             self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
 
         return idx
+
+    def publish_epoch_submissions(
+        self,
+        *,
+        epoch: int,
+        submissions: list[dict[str, Any]],
+        close_block: Optional[int] = None,
+        base_checkpoint_sha256: Optional[str] = None,
+        max_workers: int = 8,
+    ) -> dict[str, Any]:
+        """Immediately publish all verified submitted LoRAs for an epoch to public R2.
+
+        Uploads each adapter to published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors
+        and writes published/epoch_{e:04d}/submissions_manifest.json.
+        """
+        ep = int(epoch)
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ordered = sorted(submissions, key=lambda d: int(d["uid"]))
+        upload_tasks: list[tuple[Path, str]] = []
+        manifest_rows: list[dict[str, Any]] = []
+
+        for item in ordered:
+            uid = int(item["uid"])
+            obj_key = published_submission_key(ep, uid)
+            local_path = item.get("local_path")
+            sha = item.get("sha256")
+            if local_path is not None:
+                lp = Path(local_path)
+                if not lp.is_file():
+                    raise FileNotFoundError(f"Submission file not found for uid={uid}: {lp}")
+                if not sha:
+                    sha = sha256_file(lp)
+                upload_tasks.append((lp, obj_key))
+            manifest_rows.append(
+                {
+                    "uid": uid,
+                    "hotkey": str(item.get("hotkey") or ""),
+                    "object_key": obj_key,
+                    "public_url": self.public_url(obj_key),
+                    "sha256": str(sha or ""),
+                    "commit_block": None if item.get("commit_block") is None else int(item["commit_block"]),
+                }
+            )
+
+        if upload_tasks:
+            def _up(pair: tuple[Path, str]) -> str:
+                lp, key = pair
+                return self.upload_file(
+                    lp,
+                    key,
+                    content_type="application/octet-stream",
+                    cache_control="public, max-age=31536000, immutable",
+                    skip_if_same_size=True,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(upload_tasks)))) as ex:
+                list(ex.map(_up, upload_tasks))
+
+        manifest: dict[str, Any] = {
+            "schema_version": 1,
+            "epoch": ep,
+            "close_block": None if close_block is None else int(close_block),
+            "base_checkpoint_sha256": base_checkpoint_sha256,
+            "published_at_utc": now_utc,
+            "count": len(manifest_rows),
+            "submissions": manifest_rows,
+        }
+        m_key = published_submissions_manifest_key(ep)
+        m_url = self.upload_json(m_key, manifest, cache_control="no-cache, must-revalidate")
+        return {
+            "manifest": manifest,
+            "manifest_key": m_key,
+            "manifest_url": m_url,
+        }
+
+    def publish_live_scores(
+        self,
+        epoch: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Publish real-time intermediate eval scores to published/epoch_{e:04d}/live_scores.json."""
+        ep = int(epoch)
+        key = published_live_scores_key(ep)
+        url = self.upload_json(key, payload, cache_control="no-cache, must-revalidate")
+        return {"live_scores_key": key, "live_scores_url": url}
+
+    def update_active_eval_pointers(
+        self,
+        *,
+        evaluating_epoch: int,
+        submission_epoch: int,
+        submissions_manifest_url: str,
+        live_scores_url: str,
+    ) -> dict[str, Any]:
+        """Update latest.json and published/chain_index.json with active eval & next submission epoch pointers."""
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        active_eval = {
+            "epoch": int(evaluating_epoch),
+            "submission_epoch": int(submission_epoch),
+            "submissions_manifest_key": published_submissions_manifest_key(evaluating_epoch),
+            "submissions_manifest_url": str(submissions_manifest_url),
+            "live_scores_key": published_live_scores_key(evaluating_epoch),
+            "live_scores_url": str(live_scores_url),
+            "updated_at_utc": now_utc,
+        }
+        latest = self.get_json("latest.json") or {}
+        latest.update(
+            {
+                "evaluating_epoch": int(evaluating_epoch),
+                "submission_epoch": int(submission_epoch),
+                "submissions_manifest_url": str(submissions_manifest_url),
+                "live_scores_url": str(live_scores_url),
+                "active_eval": active_eval,
+                "updated_at_utc": now_utc,
+            }
+        )
+        self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
+
+        idx = self.get_json(CHAIN_INDEX_KEY)
+        if idx is not None:
+            idx["active_eval"] = active_eval
+            idx["submission_epoch"] = int(submission_epoch)
+            idx["updated_at_utc"] = now_utc
+            self.upload_json(CHAIN_INDEX_KEY, idx, cache_control="no-cache, must-revalidate")
+
+        return active_eval
 
     def publish_latest_pointer(
         self,

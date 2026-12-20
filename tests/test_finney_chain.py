@@ -178,7 +178,7 @@ def test_live_finney_sn3_readonly_and_dry_run_calls() -> None:
 
         burn = ledger.fetch_commit_burn_config(1)
         assert burn.enabled is True
-        assert burn.half_life == 32
+        assert burn.half_life > 0
         assert burn.min_burn_rao >= 0
 
         # Dry-run Commitments.set_commitment_to

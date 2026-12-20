@@ -666,3 +666,59 @@ class EpochSampler:
             os.replace(tmp_npz, cache_path)
 
         return result
+
+    def sample_eval_round(
+        self,
+        *,
+        epoch: int,
+        round_index: int,
+        eval_tokens: int,
+        seq_len: int,
+        used_docs: Optional[set] = None,
+    ) -> tuple[list[list[int]], list[str]]:
+        """Sample a deterministic, non-overlapping eval slice for continuous eval round r.
+
+        Pass a shared used_docs set across rounds 0, 1, 2, ... to guarantee zero document
+        overlap across rounds within an epoch.
+        """
+        if round_index < 0:
+            raise ValueError(f"round_index must be >= 0, got {round_index}")
+        if seq_len <= 0 or eval_tokens <= 0:
+            raise ValueError("seq_len and eval_tokens must be > 0")
+
+        rng = np.random.default_rng(_derive_seed(self.seed, int(epoch), "eval_round", int(round_index)))
+        seen: set = used_docs if used_docs is not None else set()
+
+        if self.offline:
+            docs = (
+                self._offline_texts
+                if self._offline_texts is not None
+                else build_offline_fixture_documents(n_docs=max(512, (round_index + 4) * 64))
+            )
+            n_seqs = max(1, eval_tokens // seq_len)
+            needed = n_seqs * seq_len
+            perm = rng.permutation(len(docs))
+            buf: list[int] = []
+            picked_ids: list[str] = []
+            for raw_idx in perm:
+                doc_idx = int(raw_idx)
+                if doc_idx in seen:
+                    continue
+                seen.add(doc_idx)
+                toks = self._encode_doc(docs[doc_idx])
+                if toks:
+                    buf.extend(toks)
+                    picked_ids.append(f"offline:{doc_idx}")
+                if len(buf) >= needed:
+                    break
+            if len(buf) < needed:
+                raise RuntimeError(
+                    f"Offline corpus exhausted for round {round_index} ({len(buf)}/{needed} tokens)"
+                )
+            arr = np.asarray(buf[:needed], dtype=np.int64).reshape(n_seqs, seq_len)
+            return [[int(x) for x in row] for row in arr.tolist()], picked_ids
+
+        assert self._client is not None
+        shards = self._client.load_shard_pairs()
+        arr, picked_ids = self._draw_slice_r2(rng, shards, seen, eval_tokens, seq_len)
+        return [[int(x) for x in row] for row in arr.tolist()], picked_ids

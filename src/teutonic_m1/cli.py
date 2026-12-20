@@ -27,7 +27,7 @@ from teutonic_m1.crypto.presigned import (
     encode_ss58_public_key,
     load_ed25519_signing_key,
 )
-from teutonic_m1.protocol.loo_lcb import score_epoch_loo_lcb
+from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_loo_lcb, should_submit_weights
 from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
     CHAIN_INDEX_KEY,
@@ -41,6 +41,8 @@ from teutonic_m1.storage.r2 import (
     fetch_presigned_envelope,
     publish_epoch_presigned_urls,
     published_delta_key,
+    published_live_scores_key,
+    published_submissions_manifest_key,
     sha256_file,
     submission_object_key,
     sync_checkpoint,
@@ -344,7 +346,7 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         epoch = args.epoch
         if epoch is None:
             latest = fetch_latest_manifest(args.r2_base_url)
-            epoch = int(latest["current_epoch"])
+            epoch = int(latest.get("submission_epoch", latest["current_epoch"]))
         sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
         hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
         envelope = fetch_presigned_envelope(args.r2_base_url, epoch, hotkey)
@@ -356,7 +358,7 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         epoch = args.epoch
         if epoch is None:
             latest = fetch_latest_manifest(args.r2_base_url)
-            epoch = int(latest["current_epoch"])
+            epoch = int(latest.get("submission_epoch", latest["current_epoch"]))
         sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
         hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
         adapter_file = _resolve_adapter_safetensors(args.adapter)
@@ -444,18 +446,19 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         from teutonic_m1.trainer.train_lora import train_full_layer
 
         latest = fetch_latest_manifest(args.r2_base_url)
-        epoch = int(latest["current_epoch"])
+        ckpt_epoch = int(latest["current_epoch"])
+        epoch = int(latest.get("submission_epoch", ckpt_epoch))
         sk = _load_miner_ed25519_key(args.key_uri, args.keyfile)
         hotkey = args.hotkey or encode_ss58_public_key(bytes(sk.verify_key))
 
         work = args.work_dir.resolve()
-        ckpt_dir = work / "checkpoints" / f"epoch_{epoch:04d}"
+        ckpt_dir = work / "checkpoints" / f"epoch_{ckpt_epoch:04d}"
         lora_dir = work / "loras" / f"epoch_{epoch:04d}_uid_{args.uid}"
 
         sync_checkpoint(
             args.r2_base_url,
             ckpt_dir,
-            target_epoch=epoch,
+            target_epoch=ckpt_epoch,
             search_dirs=[work / "checkpoints"],
             verify_sha256=True,
         )
@@ -600,7 +603,14 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         "publish-presigned",
         help="Publish Ed25519-encrypted per-epoch pre-signed R2 PUT URLs for registered SN3 miners",
     )
-    p_pre.add_argument("--epoch", type=int, required=True)
+    p_pre.add_argument(
+        "--epoch", type=int, default=None,
+        help="Epoch to publish pre-signed URLs for (omit to auto-detect active + next epoch from --state-db)",
+    )
+    p_pre.add_argument(
+        "--also-next", action="store_true",
+        help="Also publish pre-signed PUT URLs for epoch + 1 (async 1-epoch pipeline)",
+    )
     p_pre.add_argument("--expires-in", type=int, default=3600, help="Pre-signed PUT URL TTL in seconds")
     p_pre.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
     p_pre.add_argument("--cutoff-utc", default=None, help="Optional ISO-8601 UTC cutoff recorded in manifest.json")
@@ -651,6 +661,54 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     )
     p_ep.add_argument("--k", type=int, default=config.DEFAULT_QUORUM_K)
     p_ep.add_argument("--max-wait-blocks", type=int, default=360)
+    p_ep.add_argument(
+        "--window-mode",
+        choices=("fixed-window", "quorum"),
+        default=config.DEFAULT_WINDOW_MODE,
+        help="Epoch collection mode: fixed-window (30m/150-block pipelined) or legacy quorum",
+    )
+    p_ep.add_argument(
+        "--epoch-duration-blocks",
+        type=int,
+        default=config.DEFAULT_EPOCH_DURATION_BLOCKS,
+        help="Fixed window duration in finney blocks (default 150 = ~30m at 12s/block)",
+    )
+    p_ep.add_argument(
+        "--epoch-duration-seconds",
+        type=int,
+        default=config.DEFAULT_EPOCH_DURATION_SECONDS,
+        help="Target wall-clock epoch duration in seconds (default 1800 = 30m)",
+    )
+    p_ep.add_argument(
+        "--eval-budget-seconds",
+        type=float,
+        default=None,
+        help="Continuous multi-round eval time budget in seconds (default 1620 = ~27m live, 0 in --dry-run)",
+    )
+    p_ep.add_argument(
+        "--target-commitments",
+        type=int,
+        default=config.DEFAULT_TARGET_COMMITMENTS,
+        help="Target commitments per 30m window via Channel 1 burn curve (default 8)",
+    )
+    p_ep.add_argument(
+        "--weights-window-epochs",
+        type=int,
+        default=config.DEFAULT_WEIGHTS_WINDOW_EPOCHS,
+        help="Rolling epoch window for set_weights averaging (default 10)",
+    )
+    p_ep.add_argument(
+        "--weights-interval-seconds",
+        type=float,
+        default=float(config.DEFAULT_WEIGHTS_INTERVAL_SECONDS),
+        help="Minimum interval in seconds between set_weights calls (default 3600 = 1h; 0 = every epoch)",
+    )
+    p_ep.add_argument(
+        "--weights-interval-epochs",
+        type=int,
+        default=config.DEFAULT_WEIGHTS_INTERVAL_EPOCHS,
+        help="Submit weights if at least this many epochs elapsed since last submission (default 2 = 1h)",
+    )
     p_ep.add_argument("--poll-seconds", type=float, default=12.0)
     p_ep.add_argument("--presigned-expires-in", type=int, default=3600)
     p_ep.add_argument("--max-submission-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
@@ -896,6 +954,153 @@ def run_eval_passes_parallel(
     return results
 
 
+def run_continuous_eval_rounds(
+    *,
+    pool: Any,
+    valid_refs: list[Any],
+    sample_round_fn: Any,
+    eval_budget_seconds: float,
+    lcb_z: float,
+    gain_scale: float,
+    eval_seq_len: int,
+    epoch: int,
+    hotkeys_by_uid: Optional[dict[int, str]] = None,
+    on_round_complete: Optional[Any] = None,
+    state_db: Any = None,
+    max_attempts: int = 3,
+    progress: Any = None,
+    on_progress: Optional[Any] = None,
+    max_rounds: Optional[int] = None,
+    clock: Any = time.monotonic,
+) -> tuple[Any, dict[str, Any], list[float], dict[int, list[float]]]:
+    """Run continuous multi-round coalition + LOO eval passes until the time budget is reached.
+
+    Always completes at least round 0. After each round r, appends per-doc losses, recomputes
+    cumulative LCB + provisional weights, and invokes on_round_complete(live_scores, epoch_res).
+    Stops before round r + 1 when remaining_s < max(round_elapsed_s * 1.15, 60.0).
+    """
+    import datetime as _dt
+
+    hk_map = hotkeys_by_uid or {}
+    uids = [int(r.uid) for r in valid_refs]
+    n_coal = len(valid_refs)
+    full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
+    full_key = coalition_key_for(r.uid for r in valid_refs)
+
+    cum_coal_losses: list[float] = []
+    cum_loo_losses: dict[int, list[float]] = {u: [] for u in uids}
+    t_start = float(clock())
+    round_idx = 0
+    epoch_res: Any = None
+    live_scores: dict[str, Any] = {}
+
+    while True:
+        t_round = float(clock())
+        eval_seqs = sample_round_fn(round_idx)
+        key_prefix = "" if round_idx == 0 else f"round={round_idx}|"
+        jobs: list[tuple[Any, str, str, Any]] = [
+            ("coalition", "coalition", f"{key_prefix}{full_key}", full_weighted)
+        ]
+        for r in valid_refs:
+            others = [o for o in valid_refs if o.uid != r.uid]
+            loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
+            jobs.append((
+                r.uid,
+                "loo",
+                f"{key_prefix}left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
+                loo_weighted,
+            ))
+
+        if progress is not None:
+            progress.start(
+                epoch,
+                len(jobs),
+                total_workers=len(pool),
+                eval_seqs=len(eval_seqs),
+                eval_seq_len=eval_seq_len,
+            )
+            if on_progress is not None:
+                on_progress()
+
+        pass_results = run_eval_passes_parallel(
+            pool,
+            jobs,
+            eval_seqs,
+            epoch=epoch,
+            state_db=state_db,
+            max_attempts=max_attempts,
+            progress=progress,
+            on_progress=on_progress,
+        )
+
+        cum_coal_losses.extend(float(x) for x in pass_results["coalition"])
+        for u in uids:
+            cum_loo_losses[u].extend(float(x) for x in pass_results[u])
+
+        epoch_res = score_epoch_loo_lcb(
+            uids,
+            cum_coal_losses,
+            cum_loo_losses,
+            z=lcb_z,
+            gain_scale=gain_scale,
+        )
+
+        now = float(clock())
+        round_elapsed_s = max(0.0, now - t_round)
+        elapsed_s = max(0.0, now - t_start)
+        budget_s = max(0.0, float(eval_budget_seconds))
+        remaining_s = max(0.0, budget_s - elapsed_s)
+        n_docs = len(cum_coal_losses)
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        miners_rows = []
+        for u in sorted(uids):
+            mr = epoch_res.results[u]
+            miners_rows.append(
+                {
+                    "uid": int(u),
+                    "hotkey": str(hk_map.get(int(u), "")),
+                    "loo_loss": float(mr.loo_mean_loss),
+                    "raw_delta": float(mr.mean_delta),
+                    "se": float(mr.se),
+                    "t_stat": float(mr.t_stat),
+                    "marginal_lcb": float(mr.lcb),
+                    "provisional_weight": float(mr.reward_weight),
+                    "projected_merge": bool(mr.lcb > 0.0),
+                }
+            )
+
+        live_scores = {
+            "schema_version": 1,
+            "epoch": int(epoch),
+            "round": int(round_idx),
+            "rounds_completed": int(round_idx + 1),
+            "round_elapsed_s": round(round_elapsed_s, 1),
+            "elapsed_s": round(elapsed_s, 1),
+            "budget_s": round(budget_s, 1),
+            "remaining_s": round(remaining_s, 1),
+            "coalition_loss": float(epoch_res.coalition_mean_loss),
+            "n_docs": int(n_docs),
+            "n_tokens": int(n_docs * int(eval_seq_len)),
+            "updated_at_utc": now_utc,
+            "miners": miners_rows,
+        }
+
+        if on_round_complete is not None:
+            on_round_complete(live_scores, epoch_res)
+
+        round_idx += 1
+        if max_rounds is not None and round_idx >= int(max_rounds):
+            break
+        if budget_s <= 0.0:
+            break
+        est_next_s = max(round_elapsed_s * 1.15, 60.0)
+        if remaining_s < est_next_s:
+            break
+
+    return epoch_res, live_scores, cum_coal_losses, cum_loo_losses
+
+
 def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: int) -> Optional[Any]:
     """Create the live teutonic.ai dashboard publisher for run-epoch (None when disabled)."""
     env = getattr(args, 'site_r2_env', None)
@@ -909,9 +1114,20 @@ def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: i
         if pub is None:
             return None
         base_sha = base_checkpoint_sha256(args.base_checkpoint)
+        window_mode = getattr(args, "window_mode", config.DEFAULT_WINDOW_MODE)
+        epoch_dur = getattr(args, "epoch_duration_blocks", config.DEFAULT_EPOCH_DURATION_BLOCKS)
+        target_n = getattr(args, "target_commitments", config.DEFAULT_TARGET_COMMITMENTS)
         dash = LiveDashboard(
-            pub, epoch=args.epoch, k=args.k, max_wait_blocks=args.max_wait_blocks,
-            base_sha256=base_sha, state_db=state_db, log=log,
+            pub,
+            epoch=args.epoch,
+            k=target_n if window_mode == "fixed-window" else args.k,
+            max_wait_blocks=epoch_dur if window_mode == "fixed-window" else args.max_wait_blocks,
+            base_sha256=base_sha,
+            state_db=state_db,
+            log=log,
+            window_mode=window_mode,
+            epoch_duration_blocks=epoch_dur,
+            target_commitments=target_n,
         )
         try:
             from teutonic_m1.eval_server.client import parse_eval_server_urls
@@ -1102,49 +1318,67 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
         submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
         state_db = _open_state_db(args)
-        if state_db is not None:
-            state_db.ensure_epoch(args.epoch)
+
+        def _target_epochs() -> list[int]:
+            if args.epoch is not None:
+                return [args.epoch, args.epoch + 1] if args.also_next else [args.epoch]
+            active = 0
+            if state_db is not None:
+                rows = state_db.list_epochs()
+                if rows:
+                    last_row = max(rows, key=lambda r: int(r["epoch"]))
+                    active = int(last_row["epoch"])
+                    if last_row.get("status") == "published":
+                        active += 1
+            return [active, active + 1]
 
         last_hotkeys: dict[int, str] = {}
+        last_epochs: list[int] = []
         last_publish_ts = 0.0
         refresh_threshold = max(60.0, args.expires_in * (2.0 / 3.0))
 
         while True:
             hotkeys = _fetch_hotkeys_by_uid(args)
+            epochs_to_pub = _target_epochs()
             now = time.monotonic()
             needs_publish = (
                 last_publish_ts == 0.0
                 or hotkeys != last_hotkeys
+                or epochs_to_pub != last_epochs
                 or (now - last_publish_ts) >= refresh_threshold
             )
             if needs_publish:
-                manifest = publish_epoch_presigned_urls(
-                    public_store,
-                    submissions_store,
-                    epoch=args.epoch,
-                    hotkeys_by_uid=hotkeys,
-                    expires_in=args.expires_in,
-                    cutoff_utc=args.cutoff_utc,
-                    max_bytes=args.max_bytes,
-                    max_workers=args.workers,
-                    state_db=state_db,
-                )
+                for ep_num in epochs_to_pub:
+                    if state_db is not None:
+                        state_db.ensure_epoch(ep_num)
+                    manifest = publish_epoch_presigned_urls(
+                        public_store,
+                        submissions_store,
+                        epoch=ep_num,
+                        hotkeys_by_uid=hotkeys,
+                        expires_in=args.expires_in,
+                        cutoff_utc=args.cutoff_utc,
+                        max_bytes=args.max_bytes,
+                        max_workers=args.workers,
+                        state_db=state_db,
+                    )
+                    print(
+                        json.dumps(
+                            {
+                                "epoch": manifest["epoch"],
+                                "manifest_url": manifest["manifest_url"],
+                                "available_count": manifest["available_count"],
+                                "skipped_count": manifest["skipped_count"],
+                                "expires_at_utc": manifest["expires_at_utc"],
+                            },
+                            indent=2,
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
                 last_hotkeys = dict(hotkeys)
+                last_epochs = list(epochs_to_pub)
                 last_publish_ts = now
-                print(
-                    json.dumps(
-                        {
-                            "epoch": manifest["epoch"],
-                            "manifest_url": manifest["manifest_url"],
-                            "available_count": manifest["available_count"],
-                            "skipped_count": manifest["skipped_count"],
-                            "expires_at_utc": manifest["expires_at_utc"],
-                        },
-                        indent=2,
-                        sort_keys=True,
-                    ),
-                    flush=True,
-                )
             if args.refresh_interval <= 0.0:
                 break
             time.sleep(args.refresh_interval)
@@ -1207,6 +1441,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             channel=args.channel,
             k=args.k,
             max_wait_blocks=args.max_wait_blocks,
+            window_mode=args.window_mode,
+            epoch_duration_blocks=args.epoch_duration_blocks,
             download_dir=work / "downloads",
             public_dir=work / "published",
             state_db=state_db,
@@ -1273,7 +1509,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 commits = ledger.poll_commitments(args.epoch, metagraph=mg)
                 if ledger.is_closed(args.epoch):
                     break
-                print(f"[validator] Epoch {args.epoch}: {len(commits)}/{args.k} commitments...", flush=True)
+                _target_disp = args.target_commitments if args.window_mode == "fixed-window" else args.k
+                print(f"[validator] Epoch {args.epoch}: {len(commits)}/~{_target_disp} commitments (mode={args.window_mode})...", flush=True)
                 if dash is not None:
                     dash.collecting(start_block=sb, current_block=mg.block, commitments=commits)
                 time.sleep(args.poll_seconds)
@@ -1306,6 +1543,80 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 dash.set_status("evaluating")
 
+            # Immediately publish pre-signed PUT URLs for epoch + 1 (1-epoch async pipeline)
+            # and immediately release all verified submitted LoRAs for this epoch to public R2!
+            commit_by_uid = {int(c.uid): c for c in ledger.get_commitments(args.epoch)}
+            submissions_manifest_url: Optional[str] = None
+            live_scores_url: Optional[str] = (
+                public_store.public_url(published_live_scores_key(args.epoch))
+                if hasattr(public_store, "public_url")
+                else None
+            )
+            if not args.dry_run:
+                try:
+                    sub_payload = [
+                        {
+                            "uid": int(r.uid),
+                            "hotkey": str(commit_by_uid[int(r.uid)].hotkey) if int(r.uid) in commit_by_uid else "",
+                            "local_path": str(_resolve_adapter_safetensors(Path(r.path))),
+                            "sha256": str(r.sha256),
+                            "commit_block": (
+                                int(commit_by_uid[int(r.uid)].block) if int(r.uid) in commit_by_uid else None
+                            ),
+                        }
+                        for r in refs
+                    ]
+                    sub_pub = public_store.publish_epoch_submissions(
+                        epoch=args.epoch,
+                        submissions=sub_payload,
+                        close_block=ledger.close_block(args.epoch),
+                        base_checkpoint_sha256=base_sha,
+                        max_workers=min(8, max(1, args.download_workers)),
+                    )
+                    submissions_manifest_url = sub_pub["manifest_url"]
+                    print(
+                        f"[validator] Immediately published {len(sub_payload)} verified LoRA(s) for epoch {args.epoch}: "
+                        f"{submissions_manifest_url}",
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[validator] WARNING: failed to publish epoch submissions manifest: {exc}", flush=True)
+
+                try:
+                    mg_next = ledger.fetch_metagraph()
+                    pm_next = publish_epoch_presigned_urls(
+                        public_store,
+                        submissions_store,
+                        epoch=args.epoch + 1,
+                        hotkeys_by_uid=mg_next.hotkeys,
+                        expires_in=args.presigned_expires_in,
+                        max_bytes=args.max_submission_bytes,
+                        state_db=state_db,
+                    )
+                    print(
+                        f"[validator] Published async pre-signed PUT URLs for next epoch {args.epoch + 1}: "
+                        f"{pm_next['available_count']} available, {pm_next['skipped_count']} skipped",
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[validator] WARNING: failed to publish next-epoch presigned URLs: {exc}", flush=True)
+
+                try:
+                    public_store.update_active_eval_pointers(
+                        evaluating_epoch=args.epoch,
+                        submission_epoch=args.epoch + 1,
+                        submissions_manifest_url=submissions_manifest_url or public_store.public_url(
+                            published_submissions_manifest_key(args.epoch)
+                        ),
+                        live_scores_url=live_scores_url,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[validator] WARNING: failed to update active eval pointers: {exc}", flush=True)
+
+            if dash is not None:
+                dash.submissions_manifest_url = submissions_manifest_url
+                dash.live_scores_url = live_scores_url
+
             # Eval seed from the finney block hash at/after the commit cutoff (close_block).
             seed_info = _resolve_eval_seed(args, ledger, state_db)
             eval_seed = int(seed_info["eval_seed"])
@@ -1313,24 +1624,46 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"[validator] Epoch {args.epoch} eval seed {eval_seed} "
                 f"(source={seed_info.get('eval_seed_source')}, seed_block={seed_info.get('eval_seed_block')}, "
-                f"block_hash={seed_info.get('eval_seed_block_hash')}); eval set "
-                f"{args.eval_seqs}x{args.eval_seq_len}={args.eval_seqs * args.eval_seq_len} tokens; audit={audit_path}",
+                f"block_hash={seed_info.get('eval_seed_block_hash')}); eval slice "
+                f"{args.eval_seqs}x{args.eval_seq_len}={args.eval_seqs * args.eval_seq_len} tokens/round "
+                f"(budget={(0.0 if (args.eval_budget_seconds is None and args.dry_run) else (float(config.DEFAULT_EVAL_BUDGET_SECONDS) if args.eval_budget_seconds is None else float(args.eval_budget_seconds))):.0f}s); audit={audit_path}",
                 flush=True,
             )
 
+            lcb_scores: dict[int, float] = {}
+            live_scores_final: Optional[dict[str, Any]] = None
             if not refs:
-                lcb_scores: dict[int, float] = {}
+                print(
+                    f"[validator] Epoch {args.epoch} closed with 0 verified submissions; advancing cleanly.",
+                    flush=True,
+                )
+                if state_db is not None and base_sha:
+                    state_db.update_epoch(args.epoch, next_checkpoint_sha256=base_sha)
             else:
                 tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint), trust_remote_code=True)
                 sampler = EpochSampler(seed=eval_seed, cache_dir=str(work / "r2_cache"), tokenizer=tok)
-                ep_data = sampler.sample_epoch(
-                    epoch=args.epoch,
-                    n_miners=0,
-                    train_tokens_per_miner=0,
-                    eval_tokens=args.eval_seqs * args.eval_seq_len,
-                    seq_len=args.eval_seq_len,
-                )
-                eval_seqs = ep_data.eval_token_lists()
+                used_eval_docs: set = set()
+
+                def _sample_round(round_idx: int) -> list[list[int]]:
+                    if hasattr(sampler, "sample_eval_round"):
+                        seqs, _ = sampler.sample_eval_round(
+                            epoch=args.epoch,
+                            round_index=round_idx,
+                            eval_tokens=args.eval_seqs * args.eval_seq_len,
+                            seq_len=args.eval_seq_len,
+                            used_docs=used_eval_docs,
+                        )
+                        return seqs
+                    ep_data = sampler.sample_epoch(
+                        epoch=args.epoch,
+                        n_miners=0,
+                        train_tokens_per_miner=0,
+                        eval_tokens=args.eval_seqs * args.eval_seq_len,
+                        seq_len=args.eval_seq_len,
+                    )
+                    eval_seqs = ep_data.eval_token_lists()
+                    return eval_seqs
+
                 # Strict full-layer adapter schema & numerical validation before scoring
                 valid_refs = []
                 if len(refs) > 1 and args.download_workers > 1:
@@ -1346,8 +1679,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
+                hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
-                    hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                     for uid, reason in rejected.items():
                         if str(reason).startswith("invalid_adapter"):
                             state_db.upsert_submission(
@@ -1356,7 +1689,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             )
 
                 if not valid_refs:
-                    lcb_scores = {}
+                    print(f"[validator] Epoch {args.epoch}: 0 valid adapters after schema check.", flush=True)
                 else:
                     pool = EvalClientPool(eval_urls, weight_swap=True)
                     try:
@@ -1366,39 +1699,45 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             f"(shadow_ready={[bool(v.get('shadow_ready') or v.get('snapshotted')) for v in worker_status.values()]})",
                             flush=True,
                         )
-                        n_coal = len(valid_refs)
-                        full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
-                        full_key = coalition_key_for(r.uid for r in valid_refs)
-                        jobs: list[tuple[Any, str, str, Any]] = [("coalition", "coalition", full_key, full_weighted)]
-                        for r in valid_refs:
-                            others = [o for o in valid_refs if o.uid != r.uid]
-                            loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
-                            jobs.append((
-                                r.uid, "loo",
-                                f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
-                                loo_weighted,
-                            ))
                         t_eval = time.monotonic()
-                        if dash is not None:
-                            done_labels = []
-                            if state_db is not None:
-                                try:
-                                    done = state_db.completed_eval_jobs(args.epoch)
-                                    done_labels = [
-                                        ("coalition" if j[1] == "coalition" else f"loo:uid={j[0]}")
-                                        for j in jobs if (j[1], j[2]) in done
-                                    ]
-                                except Exception:  # noqa: BLE001
-                                    done_labels = []
-                            dash.progress.start(
-                                args.epoch, len(jobs), total_workers=len(pool),
-                                already_completed=done_labels,
-                                eval_seqs=args.eval_seqs, eval_seq_len=args.eval_seq_len,
+
+                        def _on_round_complete(live_payload: dict[str, Any], _res: Any) -> None:
+                            print(
+                                f"[validator] Epoch {args.epoch} round {live_payload['round']} done "
+                                f"({live_payload['n_docs']} docs, {live_payload['n_tokens']} tok, "
+                                f"coalition_loss={live_payload['coalition_loss']:.6f}, "
+                                f"elapsed={live_payload['elapsed_s']:.1f}s/{live_payload['budget_s']:.0f}s)",
+                                flush=True,
                             )
-                            dash.publish(force=True)
-                        pass_results = run_eval_passes_parallel(
-                            pool, jobs, eval_seqs,
-                            epoch=args.epoch, state_db=state_db, max_attempts=args.eval_max_attempts,
+                            if not args.dry_run:
+                                try:
+                                    public_store.publish_live_scores(args.epoch, live_payload)
+                                except Exception as exc:  # noqa: BLE001
+                                    print(f"[validator] WARNING: live_scores.json upload failed: {exc}", flush=True)
+                            if dash is not None:
+                                dash.update_live_eval(
+                                    live_payload,
+                                    submissions_manifest_url=submissions_manifest_url,
+                                    live_scores_url=live_scores_url,
+                                )
+
+                        epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_continuous_eval_rounds(
+                            pool=pool,
+                            valid_refs=valid_refs,
+                            sample_round_fn=_sample_round,
+                            eval_budget_seconds=(
+                                (0.0 if args.dry_run else float(config.DEFAULT_EVAL_BUDGET_SECONDS))
+                                if args.eval_budget_seconds is None
+                                else (float(args.eval_budget_seconds) if args.window_mode == "fixed-window" else 0.0)
+                            ),
+                            lcb_z=args.lcb_z,
+                            gain_scale=args.gain_scale,
+                            eval_seq_len=args.eval_seq_len,
+                            epoch=args.epoch,
+                            hotkeys_by_uid=hk_by_uid,
+                            on_round_complete=_on_round_complete,
+                            state_db=state_db,
+                            max_attempts=args.eval_max_attempts,
                             progress=None if dash is None else dash.progress,
                             on_progress=None if dash is None else (lambda: dash.publish(force=True)),
                         )
@@ -1406,25 +1745,30 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             dash.progress.finish("scoring")
                             dash.publish(force=True)
                         print(
-                            f"[validator] Scored {len(jobs)} eval passes (coalition + {n_coal} LOO) on "
-                            f"{len(pool)} GPU worker(s) in {time.monotonic() - t_eval:.1f}s",
+                            f"[validator] Finished {live_scores_final['rounds_completed']} eval round(s) "
+                            f"({live_scores_final['n_docs']} docs) on {len(pool)} GPU worker(s) "
+                            f"in {time.monotonic() - t_eval:.1f}s",
                             flush=True,
                         )
                     finally:
                         pool.close()
-                    coal_per_doc = pass_results["coalition"]
-                    loo_by_uid = {r.uid: pass_results[r.uid] for r in valid_refs}
 
-                    epoch_res = score_epoch_loo_lcb(
-                        [r.uid for r in valid_refs],
-                        coal_per_doc,
-                        loo_by_uid,
-                        z=args.lcb_z,
-                        gain_scale=args.gain_scale,
-                    )
                     lcb_scores = epoch_res.lcb_scores
                     if state_db is not None:
-                        hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
+                        full_key = coalition_key_for(r.uid for r in valid_refs)
+                        state_db.complete_eval_job(
+                            args.epoch, "coalition", full_key,
+                            mean_loss=float(epoch_res.coalition_mean_loss),
+                            per_doc_losses=cum_coal_losses,
+                        )
+                        for r in valid_refs:
+                            others = [o for o in valid_refs if o.uid != r.uid]
+                            loo_key = f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}"
+                            state_db.complete_eval_job(
+                                args.epoch, "loo", loo_key,
+                                mean_loss=float(epoch_res.results[r.uid].loo_mean_loss),
+                                per_doc_losses=cum_loo_losses[r.uid],
+                            )
                         for uid, mr in epoch_res.results.items():
                             state_db.upsert_score(
                                 args.epoch, uid, hotkey=hk_by_uid.get(int(uid)),
@@ -1468,7 +1812,6 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 base_sha256_before=cached_base_sha,
                             )
                         if not args.dry_run:
-                            hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                             winning_deltas_payload = [
                                 {
                                     "uid": int(r.uid),
@@ -1503,6 +1846,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 channel=args.channel,
                                 extra={
                                     "sync_mode": "lora-chain",
+                                    "submission_epoch": next_epoch,
                                     "merged_checkpoint_sha256": merged_manifest.base_sha256_after,
                                     "parent_checkpoint_sha256": merged_manifest.base_sha256_before,
                                     "chain_index_key": CHAIN_INDEX_KEY,
@@ -1511,16 +1855,6 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "latest_full_snapshot_epoch": chain_pub["chain_index"]["latest_full_snapshot_epoch"],
                                     "full_snapshot_available": False,
                                 },
-                            )
-                            mg_next = ledger.fetch_metagraph()
-                            publish_epoch_presigned_urls(
-                                public_store,
-                                submissions_store,
-                                epoch=next_epoch,
-                                hotkeys_by_uid=mg_next.hotkeys,
-                                expires_in=args.presigned_expires_in,
-                                max_bytes=args.max_submission_bytes,
-                                state_db=state_db,
                             )
                             if should_trigger_snapshot(next_epoch, args.snapshot_every_epochs):
                                 snap_info = spawn_background_snapshot(
@@ -1539,28 +1873,84 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     flush=True,
                                 )
 
-            kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
-            if kp is not None:
-                _wait_for_weights_rate_limit(ledger, kp)
-            wres = ledger.set_epoch_weights(
-                keypair=kp,
-                lcb_scores=lcb_scores,
-                gain_scale=args.gain_scale,
-                burn_uid=BURN_UID,
-                dry_run=args.dry_run,
-                epoch=args.epoch,
-                hotkeys_by_uid={c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)},
+            # Rolling 10-epoch weights & hourly set_weights cadence
+            rolling_info: Optional[dict[str, Any]] = None
+            if state_db is not None:
+                rolling_info = compute_rolling_weights(
+                    state_db,
+                    current_epoch=args.epoch,
+                    window_epochs=args.weights_window_epochs,
+                )
+            weights_due, weights_reason, next_weights_utc = should_submit_weights(
+                state_db,
+                current_epoch=args.epoch,
+                interval_seconds=args.weights_interval_seconds,
+                interval_epochs=args.weights_interval_epochs,
             )
-            if state_db is not None and args.dry_run:
-                dests, ws = wres["dests"], wres["weights"]
-                for uid, w in zip(dests, ws):
-                    state_db.upsert_score(args.epoch, int(uid), weight_u16=int(w))
+
+            wres: dict[str, Any]
+            if not refs and (not rolling_info or not rolling_info["normalized_weights"]):
+                wres = {
+                    "skipped": True,
+                    "reason": "empty_epoch_no_rolling_weights",
+                    "next_due_utc": next_weights_utc,
+                }
+                print(f"[validator] Skipping set_weights for empty epoch {args.epoch}", flush=True)
+            elif not weights_due and not args.dry_run:
+                wres = {
+                    "skipped": True,
+                    "reason": weights_reason,
+                    "next_due_utc": next_weights_utc,
+                    "rolling_window_epochs": rolling_info["window_epochs"] if rolling_info else [],
+                    "rolling_weights": rolling_info["normalized_weights"] if rolling_info else {},
+                }
+                print(
+                    f"[validator] Skipping hourly set_weights for epoch {args.epoch}: {weights_reason} "
+                    f"(next due {next_weights_utc})",
+                    flush=True,
+                )
+            else:
+                kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
+                if kp is not None:
+                    _wait_for_weights_rate_limit(ledger, kp)
+                if rolling_info is not None and rolling_info["window_size"] > 0 and hasattr(ledger, "set_normalized_weights"):
+                    wres = ledger.set_normalized_weights(
+                        keypair=kp,
+                        normalized_weights=rolling_info["normalized_weights"],
+                        burn_uid=BURN_UID,
+                        dry_run=args.dry_run,
+                        epoch=args.epoch,
+                        window_epochs=rolling_info["window_epochs"],
+                    )
+                else:
+                    wres = ledger.set_epoch_weights(
+                        keypair=kp,
+                        lcb_scores=lcb_scores,
+                        gain_scale=args.gain_scale,
+                        burn_uid=BURN_UID,
+                        dry_run=args.dry_run,
+                        epoch=args.epoch,
+                        hotkeys_by_uid={c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)},
+                    )
+                if state_db is not None and args.dry_run:
+                    dests, ws = wres["dests"], wres["weights"]
+                    for uid, w in zip(dests, ws):
+                        state_db.upsert_score(args.epoch, int(uid), weight_u16=int(w))
+
+            if state_db is not None and not args.dry_run:
+                state_db.update_epoch(args.epoch, status="published")
+
             print(
                 json.dumps(
                     {
                         "epoch": args.epoch,
+                        "window_mode": args.window_mode,
                         "lcb_scores": lcb_scores,
+                        "rolling_weights": rolling_info,
                         "weights_tx": wres,
+                        "submissions_manifest_url": submissions_manifest_url,
+                        "live_scores_url": live_scores_url,
+                        "rounds_completed": None if live_scores_final is None else live_scores_final["rounds_completed"],
                         "eval_audit": {
                             k: seed_info.get(k)
                             for k in ("eval_seed", "eval_seed_block", "eval_seed_block_hash", "eval_seed_source")
@@ -1570,9 +1960,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
             if dash is not None:
-                if dash.progress.snapshot()["status"] in ("idle", "preparing"):
-                    dash.progress.finish("done")
-                elif dash.progress.snapshot()["status"] != "done":
+                if dash.progress.snapshot()["status"] != "done":
                     dash.progress.finish("done")
                 dash.set_status("published" if state_db is None or not args.dry_run else "scored")
         except BaseException:

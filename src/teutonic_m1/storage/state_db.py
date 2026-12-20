@@ -42,6 +42,7 @@ TABLES = (
     "upload_authorizations",
     "eval_jobs",
     "scores_and_weights",
+    "weight_submissions",
 )
 
 _SCHEMA = """
@@ -130,6 +131,23 @@ CREATE TABLE IF NOT EXISTS scores_and_weights (
     PRIMARY KEY (epoch, uid)
 );
 CREATE INDEX IF NOT EXISTS idx_scores_epoch_status ON scores_and_weights (epoch, status);
+
+CREATE TABLE IF NOT EXISTS weight_submissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    epoch INTEGER NOT NULL,
+    window_start_epoch INTEGER NOT NULL,
+    window_end_epoch INTEGER NOT NULL,
+    window_size INTEGER NOT NULL,
+    weights_json TEXT NOT NULL,
+    dests_json TEXT NOT NULL,
+    weights_u16_json TEXT NOT NULL,
+    tx_hash TEXT,
+    submitted_block INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('submitted','failed','dry_run')),
+    error TEXT,
+    submitted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_weight_submissions_status_id ON weight_submissions (status, id);
 """
 
 
@@ -742,6 +760,89 @@ class ValidatorStateStore:
 
     def list_scores(self, epoch: int) -> list[dict[str, Any]]:
         return self._query("SELECT * FROM scores_and_weights WHERE epoch=? ORDER BY uid", (int(epoch),))
+
+    def list_scored_epochs(self, *, max_epoch: Optional[int] = None) -> list[int]:
+        """Return epochs with published status or computed scores, sorted ascending."""
+        if max_epoch is not None:
+            rows = self._query(
+                """SELECT DISTINCT epoch FROM (
+                       SELECT epoch FROM epochs WHERE status='published' AND epoch <= ?
+                       UNION
+                       SELECT epoch FROM scores_and_weights WHERE normalized_weight IS NOT NULL AND epoch <= ?
+                   ) ORDER BY epoch ASC""",
+                (int(max_epoch), int(max_epoch)),
+            )
+        else:
+            rows = self._query(
+                """SELECT DISTINCT epoch FROM (
+                       SELECT epoch FROM epochs WHERE status='published'
+                       UNION
+                       SELECT epoch FROM scores_and_weights WHERE normalized_weight IS NOT NULL
+                   ) ORDER BY epoch ASC"""
+            )
+        return [int(r["epoch"]) for r in rows]
+
+    def record_weight_submission(
+        self,
+        *,
+        epoch: int,
+        window_start_epoch: int,
+        window_end_epoch: int,
+        window_size: int,
+        normalized_weights: dict[int, float],
+        dests: list[int],
+        weights_u16: list[int],
+        status: str,
+        tx_hash: Optional[str] = None,
+        submitted_block: Optional[int] = None,
+        error: Optional[str] = None,
+        submitted_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        _check(status, ("submitted", "failed", "dry_run"), "weight submission status")
+        ts = submitted_at or utc_now_iso()
+        w_json = json.dumps({str(int(k)): float(v) for k, v in sorted(normalized_weights.items())}, sort_keys=True)
+        d_json = json.dumps([int(x) for x in dests])
+        u_json = json.dumps([int(x) for x in weights_u16])
+        with self.transaction() as c:
+            cur = c.execute(
+                """INSERT INTO weight_submissions
+                   (epoch, window_start_epoch, window_end_epoch, window_size,
+                    weights_json, dests_json, weights_u16_json,
+                    tx_hash, submitted_block, status, error, submitted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    int(epoch), int(window_start_epoch), int(window_end_epoch), int(window_size),
+                    w_json, d_json, u_json, tx_hash,
+                    None if submitted_block is None else int(submitted_block),
+                    status, error, ts,
+                ),
+            )
+            row_id = cur.lastrowid
+        row = self._query_one("SELECT * FROM weight_submissions WHERE id=?", (int(row_id),))
+        assert row is not None
+        return row
+
+    def latest_weight_submission(self, *, status: Optional[str] = "submitted") -> Optional[dict[str, Any]]:
+        if status is not None:
+            return self._query_one(
+                "SELECT * FROM weight_submissions WHERE status=? ORDER BY id DESC LIMIT 1",
+                (status,),
+            )
+        return self._query_one("SELECT * FROM weight_submissions ORDER BY id DESC LIMIT 1")
+
+    def list_weight_submissions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        return self._query("SELECT * FROM weight_submissions ORDER BY id DESC LIMIT ?", (int(limit),))
+
+    def latest_submitted_score_info(self) -> Optional[dict[str, Any]]:
+        """Fallback for DBs created before weight_submissions existed."""
+        return self._query_one(
+            """SELECT epoch, tx_hash, submitted_block, MAX(updated_at) AS updated_at
+               FROM scores_and_weights
+               WHERE status='submitted' AND tx_hash IS NOT NULL
+               GROUP BY epoch
+               ORDER BY epoch DESC
+               LIMIT 1"""
+        )
 
 
 def coalition_key_for(uids: Any) -> str:

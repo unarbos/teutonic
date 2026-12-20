@@ -64,3 +64,13 @@ VLLM_WEIGHT_SWAP_EXTENSION_CLS = (
 
 ADAPTER_CONFIG_FILE = "adapter_config.json"
 ADAPTER_WEIGHTS_FILE = "adapter_model.safetensors"
+
+# 30-minute pipelined epoch defaults (Mechanism 1)
+DEFAULT_WINDOW_MODE = "fixed-window"  # "fixed-window" or legacy "quorum"
+DEFAULT_EPOCH_DURATION_BLOCKS = 150   # ~30 minutes at 12s/block
+DEFAULT_EPOCH_DURATION_SECONDS = 1800
+DEFAULT_EVAL_BUDGET_SECONDS = 1620    # ~27 minutes (3m headroom for merge + LoRA-chain publish)
+DEFAULT_TARGET_COMMITMENTS = 8        # target ~8 verified commitments per 30m via Channel 1 burn curve
+DEFAULT_WEIGHTS_WINDOW_EPOCHS = 10    # rolling 10-epoch average for set_weights
+DEFAULT_WEIGHTS_INTERVAL_SECONDS = 3600
+DEFAULT_WEIGHTS_INTERVAL_EPOCHS = 2
