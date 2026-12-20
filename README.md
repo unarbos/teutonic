@@ -43,3 +43,15 @@ teutonic-validator \
 ## Durable Validator State (SQLite WAL)
 
 Validator epoch boundaries, miner submission verification, pre-signed upload authorization history, eval jobs/retries, and scores/weight publication history are persisted in a local SQLite database in WAL mode (`teutonic_m1.storage.ValidatorStateStore`). Configure it with the validator `--state-db PATH` flag or `TEUTONIC_STATE_DB` (default `/root/state/validator_state.db` as root, otherwise `~/.teutonic_m1/validator_state.db`). After a restart the validator rehydrates epoch state (keeping the original `start_block`) and resumes completed coalition/LOO evals without recomputing them.
+
+## Eval Set Seed & Size
+
+`run-epoch` no longer uses the predictable `seed=9000 + epoch`. After the epoch closes (at `close_block`, after the commit cutoff), the validator reads the finney hash of `close_block` and derives
+
+```
+eval_seed = int.from_bytes(sha256(f"teutonic-m1-eval:{netuid}:{epoch}:{block_number}:{block_hash.lower()}")[:8], "big")
+```
+
+so the eval set cannot be known before miners lock their commitments, yet anyone can recompute it after close. `--eval-seed-block N` pins a later block (`N >= close_block`); `--eval-seed` exists only for offline testing and requires `--dry-run`. The seed, seed block, and block hash are persisted in the SQLite `epochs` table (reused on restart) and published in `loras/mech1/epoch_XXXX/eval_audit.json` and `published_manifest.json`.
+
+The default eval set is `--eval-seqs 256` x `--eval-seq-len 512` = 131,072 tokens (previously 64 x 512 = 32,768).

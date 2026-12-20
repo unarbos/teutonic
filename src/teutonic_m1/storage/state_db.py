@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS epochs (
     close_reason TEXT,
     base_checkpoint_sha256 TEXT,
     next_checkpoint_sha256 TEXT,
+    eval_seed_block INTEGER,
+    eval_seed_block_hash TEXT,
+    eval_seed TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -187,6 +190,22 @@ class ValidatorStateStore:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(_SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations for DBs created by earlier schema versions."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(epochs)").fetchall()}
+        for name, decl in (
+            ("eval_seed_block", "INTEGER"),
+            ("eval_seed_block_hash", "TEXT"),
+            ("eval_seed", "TEXT"),  # decimal string: seeds are uint64 and exceed SQLite's signed INTEGER
+        ):
+            if name not in cols:
+                try:
+                    self._conn.execute(f"ALTER TABLE epochs ADD COLUMN {name} {decl}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     @classmethod
     def open_optional(
@@ -359,6 +378,32 @@ class ValidatorStateStore:
         # Do not regress a later lifecycle status (evaluating/published) back to closed.
         status = None if cur and cur["status"] in ("evaluating", "published") else "closed"
         return self.update_epoch(epoch, status=status, close_block=close_block, close_reason=close_reason)
+
+    def record_eval_seed(
+        self,
+        epoch: int,
+        *,
+        eval_seed_block: Optional[int],
+        eval_seed_block_hash: Optional[str],
+        eval_seed: int,
+    ) -> dict[str, Any]:
+        """Persist the epoch's eval seed once. An already-persisted seed is never overwritten."""
+        self.ensure_epoch(epoch)
+        with self.transaction() as c:
+            c.execute(
+                """UPDATE epochs SET eval_seed_block=?, eval_seed_block_hash=?, eval_seed=?, updated_at=?
+                   WHERE epoch=? AND eval_seed IS NULL""",
+                (
+                    None if eval_seed_block is None else int(eval_seed_block),
+                    eval_seed_block_hash,
+                    str(int(eval_seed)),
+                    utc_now_iso(),
+                    int(epoch),
+                ),
+            )
+        row = self.get_epoch(epoch)
+        assert row is not None
+        return row
 
     def get_epoch(self, epoch: int) -> Optional[dict[str, Any]]:
         return self._query_one("SELECT * FROM epochs WHERE epoch=?", (int(epoch),))

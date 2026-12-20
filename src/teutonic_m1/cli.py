@@ -16,6 +16,7 @@ from teutonic_m1.chain.finney import (
     DEFAULT_NETUID,
     FINNEY_WS_URL,
     FinneyChainLedger,
+    derive_eval_seed,
 )
 from teutonic_m1.crypto.presigned import (
     decrypt_presigned_url,
@@ -517,6 +518,22 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--key-uri", default=None)
     p_ep.add_argument("--keyfile", default=None)
     p_ep.add_argument("--dry-run", action="store_true", help="Dry-run set_weights & skip R2 upload")
+    p_ep.add_argument(
+        "--eval-seqs", type=int, default=256,
+        help="Number of eval sequences (default 256; with --eval-seq-len 512 = 131,072 tokens)",
+    )
+    p_ep.add_argument("--eval-seq-len", type=int, default=512, help="Eval sequence length (default 512)")
+    p_ep.add_argument(
+        "--eval-seed-block", type=int, default=None,
+        help=(
+            "Pin the finney block whose hash seeds the eval set (default: the epoch close_block, "
+            "after the commit cutoff). Must be >= close_block."
+        ),
+    )
+    p_ep.add_argument(
+        "--eval-seed", type=int, default=None,
+        help="Explicit eval seed for OFFLINE/DRY-RUN testing only (requires --dry-run; never used on live runs)",
+    )
     return p
 
 
@@ -541,6 +558,116 @@ def _open_state_db(args: argparse.Namespace) -> Optional[ValidatorStateStore]:
     if getattr(args, "no_state_db", False):
         return None
     return ValidatorStateStore(getattr(args, "state_db", None))
+
+
+def _resolve_eval_seed(
+    args: argparse.Namespace,
+    ledger: FinneyChainLedger,
+    state_db: Optional[ValidatorStateStore],
+) -> dict[str, Any]:
+    """Resolve the epoch eval seed from the post-cutoff finney block hash, persisting it for restarts.
+
+    Precedence: a seed already persisted in the SQLite ``epochs`` row (restart) > explicit
+    ``--eval-seed`` (dry-run only) > ``derive_eval_seed`` from the hash of ``--eval-seed-block``
+    (if pinned) or the epoch ``close_block``.
+    """
+    epoch = int(args.epoch)
+    if state_db is not None:
+        row = state_db.get_epoch(epoch)
+        if row is not None and row.get("eval_seed") is not None:
+            return {
+                "eval_seed": int(row["eval_seed"]),
+                "eval_seed_block": row.get("eval_seed_block"),
+                "eval_seed_block_hash": row.get("eval_seed_block_hash"),
+                "eval_seed_source": "persisted",
+            }
+    close_block = ledger.close_block(epoch)
+    if close_block is None:
+        raise RuntimeError(f"epoch {epoch} has no close_block; cannot derive eval seed")
+    close_block = int(close_block)
+
+    if getattr(args, "eval_seed", None) is not None:
+        if not args.dry_run:
+            raise SystemExit("--eval-seed is only allowed with --dry-run (offline testing)")
+        info = {
+            "eval_seed": int(args.eval_seed),
+            "eval_seed_block": None,
+            "eval_seed_block_hash": None,
+            "eval_seed_source": "explicit_dry_run",
+        }
+    else:
+        seed_block = close_block
+        if getattr(args, "eval_seed_block", None) is not None:
+            seed_block = int(args.eval_seed_block)
+            if seed_block < close_block:
+                raise SystemExit(
+                    f"--eval-seed-block {seed_block} is before the epoch close_block {close_block} "
+                    "(commit cutoff); refusing a seed miners could have known before committing"
+                )
+        now = ledger.current_block()
+        if seed_block > now:
+            raise RuntimeError(f"eval seed block {seed_block} is not produced yet (current block {now})")
+        block_hash = ledger.get_block_hash(seed_block)
+        info = {
+            "eval_seed": derive_eval_seed(ledger.netuid, epoch, seed_block, block_hash),
+            "eval_seed_block": seed_block,
+            "eval_seed_block_hash": block_hash,
+            "eval_seed_source": "close_block_hash" if seed_block == close_block else "pinned_block_hash",
+        }
+    info["close_block"] = close_block
+    if state_db is not None:
+        row = state_db.record_eval_seed(
+            epoch,
+            eval_seed_block=info["eval_seed_block"],
+            eval_seed_block_hash=info["eval_seed_block_hash"],
+            eval_seed=info["eval_seed"],
+        )
+        info["eval_seed"] = int(row["eval_seed"])
+    return info
+
+
+def _write_eval_audit(
+    args: argparse.Namespace,
+    ledger: FinneyChainLedger,
+    public_store: Any,
+    seed_info: dict[str, Any],
+) -> Path:
+    """Record eval seed provenance in the epoch's published_manifest.json and eval_audit.json."""
+    pub_epoch_dir = ledger.public_dir / f"epoch_{args.epoch:04d}"
+    pub_epoch_dir.mkdir(parents=True, exist_ok=True)
+    audit = {
+        "epoch": int(args.epoch),
+        "netuid": int(ledger.netuid),
+        "close_block": ledger.close_block(args.epoch),
+        "close_reason": ledger.close_reason(args.epoch),
+        "eval_seed_block": seed_info.get("eval_seed_block"),
+        "eval_seed_block_hash": seed_info.get("eval_seed_block_hash"),
+        "eval_seed": int(seed_info["eval_seed"]),
+        "eval_seed_source": seed_info.get("eval_seed_source"),
+        "eval_seed_formula": (
+            'int.from_bytes(sha256("teutonic-m1-eval:{netuid}:{epoch}:{eval_seed_block}:"'
+            ' + eval_seed_block_hash.lower())[:8], "big")'
+        ),
+        "eval_seqs": int(args.eval_seqs),
+        "eval_seq_len": int(args.eval_seq_len),
+        "eval_tokens": int(args.eval_seqs) * int(args.eval_seq_len),
+    }
+    (pub_epoch_dir / "eval_audit.json").write_text(
+        json.dumps(audit, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    manifest_path = pub_epoch_dir / "published_manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["eval_audit"] = audit
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    if not args.dry_run:
+        from teutonic_m1.storage.r2 import loras_prefix
+
+        prefix = loras_prefix(args.epoch)
+        public_store.upload_json(f"{prefix}/eval_audit.json", audit, cache_control="no-cache")
+        public_store.upload_json(f"{prefix}/published_manifest.json", manifest, cache_control="no-cache")
+    return pub_epoch_dir / "eval_audit.json"
 
 
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
@@ -686,6 +813,10 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         from teutonic_m1.protocol.adapter import validate_adapter
         from teutonic_m1.protocol.merge import merge_loras
 
+        if args.eval_seqs < 1 or args.eval_seq_len < 2:
+            raise SystemExit("--eval-seqs must be >= 1 and --eval-seq-len must be >= 2")
+        if args.eval_seed is not None and not args.dry_run:
+            raise SystemExit("--eval-seed is only allowed with --dry-run (offline testing)")
         work = args.work_dir.resolve()
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
         submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
@@ -771,19 +902,31 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             if state_db is not None:
                 state_db.update_epoch(args.epoch, status="evaluating")
 
+            # Eval seed from the finney block hash at/after the commit cutoff (close_block).
+            seed_info = _resolve_eval_seed(args, ledger, state_db)
+            eval_seed = int(seed_info["eval_seed"])
+            audit_path = _write_eval_audit(args, ledger, public_store, seed_info)
+            print(
+                f"[validator] Epoch {args.epoch} eval seed {eval_seed} "
+                f"(source={seed_info.get('eval_seed_source')}, seed_block={seed_info.get('eval_seed_block')}, "
+                f"block_hash={seed_info.get('eval_seed_block_hash')}); eval set "
+                f"{args.eval_seqs}x{args.eval_seq_len}={args.eval_seqs * args.eval_seq_len} tokens; audit={audit_path}",
+                flush=True,
+            )
+
             if not refs:
                 lcb_scores: dict[int, float] = {}
             else:
                 tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint), trust_remote_code=True)
-                sampler = EpochSampler(seed=9000 + args.epoch, cache_dir=str(work / "r2_cache"), tokenizer=tok)
+                sampler = EpochSampler(seed=eval_seed, cache_dir=str(work / "r2_cache"), tokenizer=tok)
                 ep_data = sampler.sample_epoch(
                     epoch=args.epoch,
                     n_miners=0,
                     train_tokens_per_miner=0,
-                    eval_tokens=64 * 512,
-                    seq_len=512,
+                    eval_tokens=args.eval_seqs * args.eval_seq_len,
+                    seq_len=args.eval_seq_len,
                 )
-                eval_seqs = ep_data.eval_slice
+                eval_seqs = ep_data.eval_token_lists()
                 # Strict full-layer adapter schema & numerical validation before scoring
                 valid_refs = []
                 for r in refs:
@@ -838,7 +981,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
                     epoch_res = score_epoch_loo_lcb(
                         [r.uid for r in valid_refs],
-                        coal_loss.per_seq_nll,
+                        coal_per_doc,
                         loo_by_uid,
                         z=args.lcb_z,
                         gain_scale=args.gain_scale,
@@ -903,7 +1046,20 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 dests, ws = wres["dests"], wres["weights"]
                 for uid, w in zip(dests, ws):
                     state_db.upsert_score(args.epoch, int(uid), weight_u16=int(w))
-            print(json.dumps({"epoch": args.epoch, "lcb_scores": lcb_scores, "weights_tx": wres}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "epoch": args.epoch,
+                        "lcb_scores": lcb_scores,
+                        "weights_tx": wres,
+                        "eval_audit": {
+                            k: seed_info.get(k)
+                            for k in ("eval_seed", "eval_seed_block", "eval_seed_block_hash", "eval_seed_source")
+                        },
+                    },
+                    indent=2,
+                )
+            )
         except BaseException:
             if state_db is not None:
                 cur = state_db.get_epoch(args.epoch)

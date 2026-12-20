@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import json
 import logging
 import shutil
@@ -401,6 +403,16 @@ class FinneyChainLedger:
         if self._substrate is not None and hasattr(self._substrate, "close"):
             self._substrate.close()
             self._substrate = None
+
+    def get_block_hash(self, block_number: int) -> str:
+        """Return the finney block hash (0x-prefixed hex) for ``block_number``."""
+        h = self.substrate.get_block_hash(int(block_number))
+        if h is None:
+            raise RuntimeError(f"finney block {int(block_number)} has no hash yet (not produced?)")
+        if isinstance(h, (bytes, bytearray)):
+            h = "0x" + bytes(h).hex()
+        h = str(h).strip().lower()
+        return h if h.startswith("0x") else "0x" + h
 
     def current_block(self) -> int:
         return int(self.substrate.get_block_number(None))
@@ -922,3 +934,16 @@ class FinneyChainLedger:
             )
         if status == "submitted":
             self.state_db.update_epoch(int(epoch), status="published")
+
+
+def derive_eval_seed(netuid: int, epoch: int, block_number: int, block_hash: str) -> int:
+    """Chain-anchored eval-set seed.
+
+    ``int.from_bytes(sha256(f"teutonic-m1-eval:{netuid}:{epoch}:{block_number}:{block_hash.lower()}")[:8], "big")``.
+
+    ``block_number`` is normally the epoch ``close_block`` (after the commit cutoff), so no miner
+    can know the eval set before locking their commitment on-chain.
+    """
+    bh = str(block_hash).strip().lower()
+    msg = f"teutonic-m1-eval:{int(netuid)}:{int(epoch)}:{int(block_number)}:{bh}"
+    return int.from_bytes(hashlib.sha256(msg.encode("utf-8")).digest()[:8], "big")

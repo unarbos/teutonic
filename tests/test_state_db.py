@@ -439,3 +439,51 @@ class _PresignS3(_FakeS3):
 def test_coalition_key_canonical() -> None:
     assert coalition_key_for([3, 1, 2, 1]) == "1,2,3"
     assert coalition_key_for([]) == ""
+
+
+def test_migration_adds_eval_seed_columns_without_data_loss(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    con = sqlite3.connect(str(db))
+    con.executescript(
+        """CREATE TABLE epochs (
+            epoch INTEGER PRIMARY KEY,
+            status TEXT NOT NULL CHECK (status IN ('open','closed','evaluating','published','failed')),
+            start_block INTEGER, close_block INTEGER, close_reason TEXT,
+            base_checkpoint_sha256 TEXT, next_checkpoint_sha256 TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO epochs VALUES (0, 'open', 100, NULL, NULL, NULL, NULL, 'x', 'x');
+        CREATE TABLE upload_authorizations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, epoch INTEGER NOT NULL, uid INTEGER NOT NULL,
+            hotkey TEXT NOT NULL, object_key TEXT, status TEXT NOT NULL, detail TEXT,
+            expires_in INTEGER, issued_at TEXT NOT NULL);"""
+    )
+    for i in range(252):
+        con.execute("INSERT INTO upload_authorizations (epoch, uid, hotkey, status, issued_at) VALUES (0, ?, ?, 'issued', 'x')", (i, f"hk{i}"))
+    for i in range(4):
+        con.execute("INSERT INTO upload_authorizations (epoch, uid, hotkey, status, issued_at) VALUES (0, ?, ?, 'skipped', 'x')", (300 + i, f"sr{i}"))
+    con.commit()
+    con.close()
+
+    store = ValidatorStateStore(db)
+    try:
+        cols = {r["name"] for r in store._query("PRAGMA table_info(epochs)")}
+        assert {"eval_seed_block", "eval_seed_block_hash", "eval_seed"} <= cols
+        assert store.get_epoch(0)["start_block"] == 100
+        assert store.count("upload_authorizations", "status='issued'") == 252
+        assert store.count("upload_authorizations", "status='skipped'") == 4
+        big = 2**64 - 12345
+        row = store.record_eval_seed(0, eval_seed_block=1100, eval_seed_block_hash="0x" + "ab" * 32, eval_seed=big)
+        assert row["eval_seed_block"] == 1100 and int(row["eval_seed"]) == big
+        # never overwritten once persisted
+        row = store.record_eval_seed(0, eval_seed_block=5, eval_seed_block_hash="0x00", eval_seed=7)
+        assert row["eval_seed_block"] == 1100 and int(row["eval_seed"]) == big
+    finally:
+        store.close()
+    # reopening (restart) is idempotent and keeps the persisted seed
+    store2 = ValidatorStateStore(db)
+    try:
+        row = store2.get_epoch(0)
+        assert int(row["eval_seed"]) == 2**64 - 12345 and row["eval_seed_block"] == 1100
+        assert store2.count("upload_authorizations") == 256
+    finally:
+        store2.close()

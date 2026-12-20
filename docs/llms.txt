@@ -206,3 +206,26 @@ teutonic-validator --state-db /root/state/validator_state.db \
 
 sqlite3 /root/state/validator_state.db 'PRAGMA journal_mode; SELECT status, COUNT(*) FROM upload_authorizations GROUP BY status;'
 ```
+
+## Eval Set Seed (Post-Cutoff Block Hash) & Size
+
+The validator's `run-epoch` samples the eval set only after the epoch closes at
+`close_block` (K-quorum reached or `start_block + max_wait_blocks` timeout), i.e. after
+the commit cutoff. The seed is derived from the finney block hash of `close_block`:
+
+    eval_seed = int.from_bytes(
+        sha256("teutonic-m1-eval:{netuid}:{epoch}:{eval_seed_block}:{eval_seed_block_hash.lower()}")[:8],
+        "big")
+
+where `eval_seed_block` = `close_block` by default. Because that block does not exist
+until the cutoff has passed, no miner can compute the eval set in advance and train on it
+(the old `seed=9000 + epoch` was public and predictable). After close, anyone can verify
+the eval set from the published `loras/mech1/epoch_XXXX/eval_audit.json` (also embedded as
+`eval_audit` in `published_manifest.json`), which records `close_block`, `eval_seed_block`,
+`eval_seed_block_hash`, `eval_seed`, `eval_seqs`, and `eval_seq_len`. The same values are
+persisted in the SQLite `epochs` table and reused unchanged after a validator restart.
+
+Default eval set: 256 sequences x 512 tokens = 131,072 tokens (was 64 x 512 = 32,768).
+Configurable with `run-epoch --eval-seqs N --eval-seq-len L`.
+Operator overrides: `--eval-seed-block N` (must be >= close_block); `--eval-seed S` is for
+offline/dry-run testing only and requires `--dry-run`.
