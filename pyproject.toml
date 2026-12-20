@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "teutonic-m1"
+version = "0.0.1"
+description = "Teutonic Mechanism 1 mock pipeline (looped ~35B base, LoRA submissions, Shapley scoring)"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "torch",
+  "transformers",
+  "safetensors",
+  "peft",
+  "cryptography",
+  "requests",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
