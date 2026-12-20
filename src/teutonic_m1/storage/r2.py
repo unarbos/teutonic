@@ -755,6 +755,9 @@ class R2SubmissionsStore:
                 region_name=config.region_name,
                 config=BotoConfig(
                     signature_version="s3v4",
+                    # botocore clients are thread-safe once created; size the urllib3 pool for
+                    # concurrent close_and_publish downloads (default download_workers=16).
+                    max_pool_connections=32,
                     retries={"max_attempts": 5, "mode": "standard"},
                 ),
             )

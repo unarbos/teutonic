@@ -503,7 +503,19 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--epoch", type=int, required=True)
     p_ep.add_argument("--base-checkpoint", type=Path, required=True)
     p_ep.add_argument("--work-dir", type=Path, default=Path("./validator_work"))
-    p_ep.add_argument("--eval-server-url", required=True, help="vLLM eval server URL")
+    p_ep.add_argument(
+        "--eval-server-url", "--eval-server-urls", dest="eval_server_url", action="append", required=True,
+        metavar="URL[,URL...]",
+        help=(
+            "vLLM eval server URL(s): a single URL, a comma-separated list "
+            "(http://127.0.0.1:8000,http://127.0.0.1:8001,...), and/or repeated flags. "
+            "Coalition + leave-one-out passes are dispatched in parallel across all listed GPU workers."
+        ),
+    )
+    p_ep.add_argument(
+        "--download-workers", type=int, default=16,
+        help="Parallel R2 adapter download/verify threads in close_and_publish (default 16)",
+    )
     p_ep.add_argument("--k", type=int, default=config.DEFAULT_QUORUM_K)
     p_ep.add_argument("--max-wait-blocks", type=int, default=360)
     p_ep.add_argument("--poll-seconds", type=float, default=12.0)
@@ -519,10 +531,10 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--keyfile", default=None)
     p_ep.add_argument("--dry-run", action="store_true", help="Dry-run set_weights & skip R2 upload")
     p_ep.add_argument(
-        "--eval-seqs", type=int, default=256,
-        help="Number of eval sequences (default 256; with --eval-seq-len 512 = 131,072 tokens)",
+        "--eval-seqs", type=int, default=1024,
+        help="Number of eval sequences (default 1024; with --eval-seq-len 1024 = 1,048,576 tokens)",
     )
-    p_ep.add_argument("--eval-seq-len", type=int, default=512, help="Eval sequence length (default 512)")
+    p_ep.add_argument("--eval-seq-len", type=int, default=1024, help="Eval sequence length (default 1024)")
     p_ep.add_argument(
         "--eval-seed-block", type=int, default=None,
         help=(
@@ -670,6 +682,63 @@ def _write_eval_audit(
     return pub_epoch_dir / "eval_audit.json"
 
 
+def run_eval_passes_parallel(
+    pool: Any,
+    jobs: Sequence[tuple[Any, str, str, Any]],
+    eval_seqs: list[list[int]],
+    *,
+    epoch: int,
+    state_db: Optional[ValidatorStateStore],
+    max_attempts: int = 3,
+) -> dict[Any, list[float]]:
+    """Run independent eval passes ``(job_id, job_type, coalition_key, weighted_adapters)`` across a pool.
+
+    All passes (full coalition + every leave-one-out) are submitted at once to a
+    ``ThreadPoolExecutor`` with one thread per pool worker; the pool guarantees each GPU
+    worker runs at most one pass at a time. Results are collected on the calling thread keyed
+    by ``job_id``. With ``state_db`` each pass goes through ``run_eval_job`` (crash-resume skips
+    completed jobs, failures are persisted and retried up to ``max_attempts``). If any pass
+    fails, in-flight passes finish (and persist) before the first error is re-raised.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def _one(job: tuple[Any, str, str, Any]) -> tuple[Any, list[float]]:
+        job_id, job_type, key, weighted = job
+        if state_db is not None:
+            _, per_doc, resumed = state_db.run_eval_job(
+                epoch, job_type, key,
+                lambda: pool.loss_coalition(eval_seqs, weighted),
+                max_attempts=max_attempts,
+            )
+            if resumed:
+                if job_type == "coalition":
+                    print(f"[validator] Resumed completed coalition eval {key} from state_db", flush=True)
+                else:
+                    print(f"[validator] Resumed completed LOO eval for uid={job_id} from state_db", flush=True)
+            return job_id, per_doc
+        return job_id, pool.loss_coalition(eval_seqs, weighted).per_seq_nll
+
+    results: dict[Any, list[float]] = {}
+    errors: list[tuple[Any, BaseException]] = []
+    n_threads = max(1, min(len(pool), len(jobs)))
+    with ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="eval-pass") as ex:
+        futs = {ex.submit(_one, job): job for job in jobs}
+        for fut in as_completed(futs):
+            job = futs[fut]
+            try:
+                job_id, per_doc = fut.result()
+                results[job_id] = per_doc
+            except BaseException as exc:  # noqa: BLE001 - surfaced after all passes settle
+                errors.append((job, exc))
+                print(
+                    f"[validator] ERROR: eval pass {job[1]}:{job[2]} failed: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+    if errors:
+        raise errors[0][1]
+    return results
+
+
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_validator_parser()
     args = parser.parse_args(argv)
@@ -809,12 +878,18 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "run-epoch":
         from transformers import AutoTokenizer
         from teutonic_m1.data.teutonic_dataset import EpochSampler
-        from teutonic_m1.eval_server.client import EvalClient
+        from teutonic_m1.eval_server.client import EvalClientPool, parse_eval_server_urls
         from teutonic_m1.protocol.adapter import validate_adapter
         from teutonic_m1.protocol.merge import merge_loras
 
         if args.eval_seqs < 1 or args.eval_seq_len < 2:
             raise SystemExit("--eval-seqs must be >= 1 and --eval-seq-len must be >= 2")
+        try:
+            eval_urls = parse_eval_server_urls(args.eval_server_url)
+        except ValueError as exc:
+            raise SystemExit(f"--eval-server-url: {exc}") from exc
+        if args.download_workers < 1:
+            raise SystemExit("--download-workers must be >= 1")
         if args.eval_seed is not None and not args.dry_run:
             raise SystemExit("--eval-seed is only allowed with --dry-run (offline testing)")
         work = args.work_dir.resolve()
@@ -892,6 +967,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 submissions_store=submissions_store,
                 rejected=rejected,
                 max_bytes=args.max_submission_bytes,
+                download_workers=args.download_workers,
             )
             print(
                 f"[validator] Epoch {args.epoch} closed ({ledger.close_reason(args.epoch)}): "
@@ -929,8 +1005,14 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 eval_seqs = ep_data.eval_token_lists()
                 # Strict full-layer adapter schema & numerical validation before scoring
                 valid_refs = []
-                for r in refs:
-                    vres = validate_adapter(r.path)
+                if len(refs) > 1 and args.download_workers > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=max(1, min(args.download_workers, len(refs)))) as _vex:
+                        validation_results = list(_vex.map(lambda rr: validate_adapter(rr.path), refs))
+                else:
+                    validation_results = [validate_adapter(r.path) for r in refs]
+                for r, vres in zip(refs, validation_results):
                     if not vres.valid:
                         rejected[r.uid] = f"invalid_adapter: {'; '.join(vres.errors[:3])}"
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
@@ -948,36 +1030,40 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 if not valid_refs:
                     lcb_scores = {}
                 else:
-                    client = EvalClient(args.eval_server_url, weight_swap=True)
-                    n_coal = len(valid_refs)
-                    full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
-                    full_key = coalition_key_for(r.uid for r in valid_refs)
-                    if state_db is not None:
-                        _, coal_per_doc, resumed_job = state_db.run_eval_job(
-                            args.epoch, "coalition", full_key,
-                            lambda: client.loss_coalition(eval_seqs, full_weighted),
-                            max_attempts=args.eval_max_attempts,
+                    pool = EvalClientPool(eval_urls, weight_swap=True)
+                    try:
+                        worker_status = pool.prepare_workers()
+                        print(
+                            f"[validator] Eval pool: {len(pool)} worker(s) {', '.join(pool.urls)} "
+                            f"(shadow_ready={[bool(v.get('shadow_ready') or v.get('snapshotted')) for v in worker_status.values()]})",
+                            flush=True,
                         )
-                        if resumed_job:
-                            print(f"[validator] Resumed completed coalition eval {full_key} from state_db", flush=True)
-                    else:
-                        coal_per_doc = client.loss_coalition(eval_seqs, full_weighted).per_seq_nll
-
-                    loo_by_uid: dict[int, list[float]] = {}
-                    for r in valid_refs:
-                        others = [o for o in valid_refs if o.uid != r.uid]
-                        loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
-                        if state_db is not None:
-                            _, loo_per_doc, resumed_job = state_db.run_eval_job(
-                                args.epoch, "loo", f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
-                                lambda lw=loo_weighted: client.loss_coalition(eval_seqs, lw),
-                                max_attempts=args.eval_max_attempts,
-                            )
-                            if resumed_job:
-                                print(f"[validator] Resumed completed LOO eval for uid={r.uid} from state_db", flush=True)
-                            loo_by_uid[r.uid] = loo_per_doc
-                        else:
-                            loo_by_uid[r.uid] = client.loss_coalition(eval_seqs, loo_weighted).per_seq_nll
+                        n_coal = len(valid_refs)
+                        full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
+                        full_key = coalition_key_for(r.uid for r in valid_refs)
+                        jobs: list[tuple[Any, str, str, Any]] = [("coalition", "coalition", full_key, full_weighted)]
+                        for r in valid_refs:
+                            others = [o for o in valid_refs if o.uid != r.uid]
+                            loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
+                            jobs.append((
+                                r.uid, "loo",
+                                f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
+                                loo_weighted,
+                            ))
+                        t_eval = time.monotonic()
+                        pass_results = run_eval_passes_parallel(
+                            pool, jobs, eval_seqs,
+                            epoch=args.epoch, state_db=state_db, max_attempts=args.eval_max_attempts,
+                        )
+                        print(
+                            f"[validator] Scored {len(jobs)} eval passes (coalition + {n_coal} LOO) on "
+                            f"{len(pool)} GPU worker(s) in {time.monotonic() - t_eval:.1f}s",
+                            flush=True,
+                        )
+                    finally:
+                        pool.close()
+                    coal_per_doc = pass_results["coalition"]
+                    loo_by_uid = {r.uid: pass_results[r.uid] for r in valid_refs}
 
                     epoch_res = score_epoch_loo_lcb(
                         [r.uid for r in valid_refs],

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import queue
 import hashlib
 import json
 import os
@@ -419,6 +420,183 @@ class EvalClient:
         finally:
             if should_unload:
                 self.unload_lora(model_name)
+
+
+def parse_eval_server_urls(values: Any) -> list[str]:
+    """Normalize ``--eval-server-url`` input into an ordered, de-duplicated list of worker URLs.
+
+    Accepts a single URL, a comma-separated string, or a (possibly repeated) sequence of either.
+    Trailing slashes are stripped; first occurrence wins.
+    """
+    if values is None:
+        items: list[Any] = []
+    elif isinstance(values, (str, os.PathLike)):
+        items = [values]
+    else:
+        items = list(values)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            url = part.strip().rstrip("/")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            out.append(url)
+    if not out:
+        raise ValueError("at least one eval server URL is required")
+    return out
+
+
+class EvalPoolError(RuntimeError):
+    """Raised when one or more eval pool workers are unusable."""
+
+
+class EvalClientPool:
+    """Thread-safe pool of weight-swap ``EvalClient`` workers (one per GPU / vLLM server URL).
+
+    A ``queue.Queue`` hands out worker clients so **each worker executes at most one
+    weight-swap + loss pass at a time** (two concurrent ``apply_coalition`` /
+    ``reset_to_base`` calls on the same GPU would corrupt scoring). After every pass the
+    worker is reset to base weights, and the client is always returned to the queue.
+    """
+
+    def __init__(
+        self,
+        urls: Any,
+        *,
+        weight_swap: bool = True,
+        reset_after_pass: bool = True,
+        client_factory: Optional[Any] = None,
+        **client_kwargs: Any,
+    ) -> None:
+        self.urls = parse_eval_server_urls(urls)
+        self.weight_swap = bool(weight_swap)
+        self.reset_after_pass = bool(reset_after_pass)
+        factory = client_factory or (lambda u: EvalClient(u, weight_swap=self.weight_swap, **client_kwargs))
+        self.clients: list[Any] = [factory(u) for u in self.urls]
+        self._available: "queue.Queue[Any]" = queue.Queue()
+        for c in self.clients:
+            self._available.put(c)
+        self._stats_lock = threading.Lock()
+        self._active_by_url: dict[str, int] = {}
+        self.max_active_by_url: dict[str, int] = {}
+
+    def __len__(self) -> int:
+        return len(self.clients)
+
+    @property
+    def size(self) -> int:
+        return len(self.clients)
+
+    def close(self) -> None:
+        for c in self.clients:
+            close = getattr(c, "close", None)
+            if callable(close):
+                close()
+
+    def __enter__(self) -> "EvalClientPool":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def _url_of(self, client: Any) -> str:
+        return str(getattr(client, "base_url", id(client)))
+
+    @contextlib.contextmanager
+    def acquire(self, timeout: Optional[float] = None) -> Iterator[Any]:
+        """Borrow an idle worker client exclusively; always returned to the pool."""
+        client = self._available.get() if timeout is None else self._available.get(timeout=timeout)
+        url = self._url_of(client)
+        with self._stats_lock:
+            n = self._active_by_url.get(url, 0) + 1
+            self._active_by_url[url] = n
+            self.max_active_by_url[url] = max(self.max_active_by_url.get(url, 0), n)
+        try:
+            yield client
+        finally:
+            with self._stats_lock:
+                self._active_by_url[url] -= 1
+            self._available.put(client)
+
+    def prepare_workers(self) -> dict[str, dict[str, Any]]:
+        """Check every worker: reuse an existing base shadow (``shadow_ready``) or snapshot it.
+
+        Never re-snapshots a worker whose shadow is already ready (its live weights may hold a
+        coalition mid-pass from another process otherwise, and re-cloning is wasteful). A worker
+        that reports an active coalition is reset to base. Raises ``EvalPoolError`` if any worker
+        is unreachable or unhealthy.
+        """
+        status: dict[str, dict[str, Any]] = {}
+        errors: list[str] = []
+
+        def check(client: Any) -> tuple[str, dict[str, Any], Optional[str]]:
+            url = self._url_of(client)
+            info: dict[str, Any] = {}
+            try:
+                if not client.health():
+                    return url, info, f"{url}: /health not OK"
+                if not self.weight_swap:
+                    return url, info, None
+                try:
+                    res = client.collective_rpc("get_weight_swap_status")
+                    info = dict(res[0]) if res and isinstance(res[0], dict) else {}
+                except Exception as exc:  # noqa: BLE001 - older servers may not expose status
+                    info = {"status_error": f"{type(exc).__name__}: {exc}"}
+                if not info.get("shadow_ready", False):
+                    client.snapshot_base_weights()
+                    info["snapshotted"] = True
+                elif str(info.get("active_coalition_sha256", "base")) != "base":
+                    client.reset_to_base()
+                    info["reset_to_base"] = True
+                return url, info, None
+            except Exception as exc:  # noqa: BLE001
+                return url, info, f"{url}: {type(exc).__name__}: {exc}"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.clients)) as ex:
+            for url, info, err in ex.map(check, self.clients):
+                status[url] = info
+                if err:
+                    errors.append(err)
+        if errors:
+            raise EvalPoolError("eval pool worker check failed: " + "; ".join(errors))
+        return status
+
+    def loss_coalition(
+        self,
+        token_ids: list[list[int]],
+        weighted_adapters: Sequence[tuple[str | os.PathLike[str], float]],
+    ) -> LossResult:
+        """Score one coalition pass on an exclusively-held worker, then reset it to base."""
+        with self.acquire() as client:
+            try:
+                return client.loss_coalition(token_ids, weighted_adapters)
+            finally:
+                if self.weight_swap and self.reset_after_pass:
+                    try:
+                        client.reset_to_base()
+                    except Exception as exc:  # noqa: BLE001 - best effort cleanup
+                        import sys
+
+                        print(
+                            f"[eval-pool] WARNING: reset_to_base failed on {self._url_of(client)}: "
+                            f"{type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+    def loss(self, token_ids: list[list[int]], lora_path: Optional[str] = None) -> LossResult:
+        weighted = [(lora_path, 1.0)] if lora_path is not None else []
+        return self.loss_coalition(token_ids, weighted)
+
+    def worker_statuses(self) -> dict[str, Any]:
+        """Return ``get_weight_swap_status`` for each worker URL."""
+        out: dict[str, Any] = {}
+        for c in self.clients:
+            res = c.collective_rpc("get_weight_swap_status")
+            out[self._url_of(c)] = res[0] if res else None
+        return out
 
 
 def _strip_peft_prefix(key: str) -> tuple[str, str] | None:

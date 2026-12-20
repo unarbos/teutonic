@@ -54,4 +54,4 @@ eval_seed = int.from_bytes(sha256(f"teutonic-m1-eval:{netuid}:{epoch}:{block_num
 
 so the eval set cannot be known before miners lock their commitments, yet anyone can recompute it after close. `--eval-seed-block N` pins a later block (`N >= close_block`); `--eval-seed` exists only for offline testing and requires `--dry-run`. The seed, seed block, and block hash are persisted in the SQLite `epochs` table (reused on restart) and published in `loras/mech1/epoch_XXXX/eval_audit.json` and `published_manifest.json`.
 
-The default eval set is `--eval-seqs 256` x `--eval-seq-len 512` = 131,072 tokens (previously 64 x 512 = 32,768).
+The default eval set is `--eval-seqs 1024` x `--eval-seq-len 1024` = 1,048,576 tokens (previously 256 x 512 = 131,072). `run-epoch --eval-server-url` accepts a comma-separated or repeated list of vLLM eval worker URLs and scores the coalition and leave-one-out passes in parallel across them; `--download-workers` (default 16) parallelizes R2 adapter downloads.

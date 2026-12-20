@@ -593,8 +593,13 @@ class FinneyChainLedger:
         strict: bool = False,
         rejected: Optional[dict[int, str]] = None,
         max_bytes: Optional[int] = DEFAULT_MAX_SUBMISSION_BYTES,
+        download_workers: int = 16,
     ) -> list[LoraRef]:
-        """Download committed unencrypted adapters from private R2 submissions store and verify SHA-256."""
+        """Download committed unencrypted adapters from private R2 submissions store and verify SHA-256.
+
+        Downloads run concurrently on up to ``download_workers`` threads (clamped to
+        ``max(1, min(download_workers, len(commitments)))``); results are applied in commitment order.
+        """
         state = self._get_epoch(epoch)
         if not self.is_closed(epoch, now_block=now_block):
             raise QuorumError(
@@ -612,18 +617,17 @@ class FinneyChainLedger:
         published: list[LoraRef] = []
         local_rejected: dict[int, str] = {}
 
-        for rec in self.get_commitments(epoch):
+        commitments = self.get_commitments(epoch)
+        workers = max(1, min(int(download_workers), len(commitments))) if commitments else 1
+
+        def _fetch_one(rec: OnChainCommitment) -> dict[str, Any]:
+            """Download + SHA-256 verify + stage one commitment (no state_db / shared-dict writes)."""
             expected_key = submission_object_key(epoch, rec.uid, rec.hotkey)
             if rec.object_key != expected_key:
-                reason = (
-                    f"invalid_object_key: expected {expected_key}, got {rec.object_key}"
-                )
-                if strict:
-                    raise QuorumError(f"uid={rec.uid} {reason}")
-                local_rejected[rec.uid] = reason
-                self._persist_verification(epoch, rec, status="rejected", reason=reason)
-                continue
-
+                return {
+                    "kind": "invalid_object_key",
+                    "reason": f"invalid_object_key: expected {expected_key}, got {rec.object_key}",
+                }
             raw_path = dl_epoch_dir / f"uid_{rec.uid}_{rec.hotkey}.safetensors"
             try:
                 submissions_store.download_submission(
@@ -632,28 +636,19 @@ class FinneyChainLedger:
                     expected_sha256=None,
                     max_bytes=max_bytes,
                 )
-            except Exception as exc:
-                if strict:
-                    raise
-                local_rejected[rec.uid] = f"download_failed: {exc}"
-                self._persist_verification(
-                    epoch, rec, status="download_failed", reason=local_rejected[rec.uid]
-                )
-                continue
+            except Exception as exc:  # noqa: BLE001 - classified on the main thread
+                return {"kind": "download_failed", "exc": exc, "reason": f"download_failed: {exc}"}
 
             actual_sha = sha256_file(raw_path)
             if not actual_sha.startswith(rec.sha256_prefix):
-                reason = (
-                    f"commitment_mismatch: expected prefix {rec.sha256_prefix}, got {actual_sha}"
-                )
-                if strict:
-                    raise QuorumError(f"uid={rec.uid} {reason}")
-                local_rejected[rec.uid] = reason
-                self._persist_verification(
-                    epoch, rec, status="rejected", reason=reason, actual_sha256=actual_sha,
-                    local_path=raw_path,
-                )
-                continue
+                return {
+                    "kind": "mismatch",
+                    "actual_sha": actual_sha,
+                    "raw_path": raw_path,
+                    "reason": (
+                        f"commitment_mismatch: expected prefix {rec.sha256_prefix}, got {actual_sha}"
+                    ),
+                }
 
             dest_dir = pub_epoch_dir / f"uid_{rec.uid}"
             if dest_dir.exists():
@@ -661,18 +656,70 @@ class FinneyChainLedger:
             dest_dir.mkdir(parents=True, exist_ok=True)
             staged_weights = dest_dir / "adapter_model.safetensors"
             shutil.copy2(raw_path, staged_weights)
-
-            published.append(
-                LoraRef(uid=rec.uid, epoch=epoch, path=str(dest_dir), sha256=actual_sha)
-            )
             try:
                 size_bytes: Optional[int] = staged_weights.stat().st_size
             except OSError:
                 size_bytes = None
-            self._persist_verification(
-                epoch, rec, status="verified", actual_sha256=actual_sha,
-                local_path=dest_dir, size_bytes=size_bytes,
-            )
+            return {
+                "kind": "verified",
+                "actual_sha": actual_sha,
+                "dest_dir": dest_dir,
+                "size_bytes": size_bytes,
+            }
+
+        if workers == 1:
+            outcomes = [_fetch_one(rec) for rec in commitments]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="r2-download") as ex:
+                futures = [ex.submit(_fetch_one, rec) for rec in commitments]
+                outcomes = []
+                first_worker_exc: Optional[BaseException] = None
+                for fut in futures:
+                    try:
+                        outcomes.append(fut.result())
+                    except BaseException as exc:  # noqa: BLE001 - unexpected worker crash
+                        outcomes.append({"kind": "worker_error", "exc": exc})
+                        if first_worker_exc is None:
+                            first_worker_exc = exc
+                if first_worker_exc is not None:
+                    raise first_worker_exc
+
+        # Apply outcomes on the main thread in exact commitment order so `published`,
+        # `local_rejected`, strict-mode errors and SQLite persistence stay deterministic.
+        for rec, out in zip(commitments, outcomes):
+            kind = out["kind"]
+            if kind == "invalid_object_key":
+                reason = out["reason"]
+                if strict:
+                    raise QuorumError(f"uid={rec.uid} {reason}")
+                local_rejected[rec.uid] = reason
+                self._persist_verification(epoch, rec, status="rejected", reason=reason)
+            elif kind == "download_failed":
+                if strict:
+                    raise out["exc"]
+                local_rejected[rec.uid] = out["reason"]
+                self._persist_verification(
+                    epoch, rec, status="download_failed", reason=local_rejected[rec.uid]
+                )
+            elif kind == "mismatch":
+                reason = out["reason"]
+                if strict:
+                    raise QuorumError(f"uid={rec.uid} {reason}")
+                local_rejected[rec.uid] = reason
+                self._persist_verification(
+                    epoch, rec, status="rejected", reason=reason, actual_sha256=out["actual_sha"],
+                    local_path=out["raw_path"],
+                )
+            else:
+                published.append(
+                    LoraRef(uid=rec.uid, epoch=epoch, path=str(out["dest_dir"]), sha256=out["actual_sha"])
+                )
+                self._persist_verification(
+                    epoch, rec, status="verified", actual_sha256=out["actual_sha"],
+                    local_path=out["dest_dir"], size_bytes=out["size_bytes"],
+                )
 
         if rejected is not None:
             rejected.update(local_rejected)

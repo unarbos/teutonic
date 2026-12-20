@@ -225,7 +225,31 @@ the eval set from the published `loras/mech1/epoch_XXXX/eval_audit.json` (also e
 `eval_seed_block_hash`, `eval_seed`, `eval_seqs`, and `eval_seq_len`. The same values are
 persisted in the SQLite `epochs` table and reused unchanged after a validator restart.
 
-Default eval set: 256 sequences x 512 tokens = 131,072 tokens (was 64 x 512 = 32,768).
+Default eval set: 1024 sequences x 1024 tokens = 1,048,576 tokens (was 256 x 512 = 131,072).
 Configurable with `run-epoch --eval-seqs N --eval-seq-len L`.
+
+## Parallel Evaluation (8x B300) & Parallel R2 Downloads
+
+`run-epoch --eval-server-url` accepts one vLLM weight-swap eval worker URL, a
+comma-separated list, and/or repeated flags (alias `--eval-server-urls`); duplicates are
+dropped, order kept. The full-coalition pass and every leave-one-out pass (1 + N passes)
+are independent once the eval slice is chosen and are dispatched in parallel across all
+listed GPU workers through a thread-safe `EvalClientPool`: each worker runs at most one
+weight-swap + loss pass at a time and is reset to base weights after every pass. Results,
+SQLite WAL `eval_jobs` records (crash-resume skips completed jobs) and scores are identical
+to single-worker mode. On startup each worker is health-checked; an existing base snapshot
+(`shadow_ready: true`) is reused, otherwise `snapshot_base_weights` is taken.
+
+`run-epoch --download-workers N` (default 16) sets the number of parallel threads used to
+download, SHA-256 verify and stage miner adapters from the private submissions bucket in
+`close_and_publish`, and to validate adapters before scoring. Published refs, rejections
+and SQLite verification records keep exact commitment order.
+
+```
+teutonic-validator --state-db /root/state/validator_state.db run-epoch --epoch 0 \
+  --base-checkpoint /root/m1/checkpoints/epoch_0000 \
+  --eval-server-url http://127.0.0.1:8000,http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003,http://127.0.0.1:8004,http://127.0.0.1:8005,http://127.0.0.1:8006,http://127.0.0.1:8007 \
+  --download-workers 16
+```
 Operator overrides: `--eval-seed-block N` (must be >= close_block); `--eval-seed S` is for
 offline/dry-run testing only and requires `--dry-run`.
