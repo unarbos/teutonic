@@ -1,0 +1,1 @@
+"""Static mechanism dashboard generator."""

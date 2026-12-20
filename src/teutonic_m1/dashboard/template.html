@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Teutonic Mechanism {{MECH_ID}} Dashboard</title>
+  <link rel="icon" type="image/jpeg" href="favicon.png">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
+:root{--paper:#fff;--ink:#070707;--muted:#7e7e7e;--faint:rgba(0,0,0,.13);--wash:#f5f5f2;--detail-bg:#fcfcfc;--good:#16814b;--warn:#b76f00;--bad:#bd3030;--border:1px dashed var(--ink);--font:Inter,system-ui,sans-serif;--mono:"Space Mono",monospace}
+[data-theme="dark"]{--paper:#101010;--ink:#e8e8e3;--muted:#8b8b86;--faint:rgba(255,255,255,.14);--wash:#181818;--detail-bg:#181818;--good:#50ba7b;--warn:#e8a13b;--bad:#e46868}
+*{box-sizing:border-box;margin:0;padding:0}html{background:var(--paper);color:var(--ink)}body{background:var(--paper);color:var(--ink);min-width:320px;min-height:100vh;font:13px/1.5 var(--font);display:flex;justify-content:center;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}button{font:inherit}.page{width:100%;max-width:1400px;margin:0 auto;padding:32px 48px;display:flex;flex-direction:column;gap:24px}
+.utility-bar{position:relative;display:flex;justify-content:space-between;align-items:center;border-bottom:var(--border);padding:6px 0;font-size:12px;text-transform:uppercase}.utility-bar b{font-weight:700}.utility-bar #tao-change{font-size:10px}#llms-link{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:none;border:var(--border);color:var(--ink);font:600 11px/1 var(--font);text-transform:uppercase;text-decoration:none;padding:3px 8px;cursor:pointer;letter-spacing:.05em}#llms-link:hover{background:var(--ink);color:var(--paper)}#theme-toggle{background:none;border:var(--border);color:var(--ink);font:600 11px/1 var(--font);text-transform:uppercase;padding:3px 8px;cursor:pointer;letter-spacing:.05em}#theme-toggle:hover{background:var(--ink);color:var(--paper)}
+.hero{text-align:center;margin-bottom:8px}.logo{width:80px;height:80px;object-fit:contain;margin-bottom:8px}[data-theme="dark"] .logo{filter:invert(1)}h1{font:700 20px/1.15 var(--font);letter-spacing:.1em;text-transform:uppercase}.hero-links{margin-top:4px;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;text-transform:uppercase}.hero-links>span{max-width:100%;overflow-wrap:anywhere}.hero-links a{color:var(--ink);text-decoration:none;border-bottom:var(--border)}.model-revision{opacity:.6}
+.section-heading{font-weight:700;font-size:11px;padding-bottom:4px;margin-bottom:8px;border-bottom:var(--border);display:flex;align-items:flex-end;justify-content:space-between;gap:16px;text-transform:uppercase}.section-heading h2{font-size:11px}.section-heading>span{color:var(--muted);font-size:11px;text-align:right}
+.mono{font-family:var(--mono)}.muted{color:var(--muted)}dt{color:var(--muted);font:9px var(--mono);letter-spacing:.05em;text-transform:uppercase}dd{margin:3px 0 0;overflow-wrap:anywhere}
+.table-wrap{max-height:380px;overflow:auto;scrollbar-width:thin}.reigns-wrap{max-height:240px}.history-wrap{max-height:60vh}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th{position:sticky;top:0;z-index:1;background:var(--paper);font-weight:600;font-size:11px;letter-spacing:.04em;text-align:left;text-transform:uppercase;padding:4px 0;border-bottom:var(--border);white-space:nowrap}td{padding:3px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}tr{border-bottom:1px dotted var(--faint)}td a{color:var(--ink);text-decoration:none;border-bottom:var(--border)}tbody tr:hover td{color:var(--paper);background:var(--ink);cursor:crosshair}tbody tr:where(:not(.history-shards-row)):hover td a{color:var(--paper)}th:last-child,td:last-child{text-align:right}.empty-cell{padding:16px;color:var(--muted);text-align:center;font-size:11px}.verdict{font-weight:700;text-transform:uppercase}.verdict.accepted{color:var(--good)}.verdict.error{color:var(--bad)}
+.weight-grid{display:grid;grid-template-columns:repeat(4,1fr);border:var(--border)}.weight-grid div{min-height:78px;padding:14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;justify-content:space-between}.weight-grid div:last-child{border-right:0}.weight-grid dd{font:700 16px var(--mono)}.error-banner{padding:9px 12px;color:var(--bad);border:1px solid currentColor;font:10px var(--mono);text-transform:uppercase}footer{padding-top:10px;border-top:var(--border);display:flex;justify-content:space-between;color:var(--muted);font:9px var(--mono);text-transform:uppercase}
+.history-heading-bar{align-items:center;flex-wrap:wrap;gap:8px 16px}
+.history-heading-main{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.history-filters{display:flex;flex-wrap:wrap;gap:6px}
+.history-filters button{border:var(--border);background:var(--paper);color:var(--ink);padding:3px 8px;font:600 10px/1 var(--font);letter-spacing:.05em;cursor:pointer}
+.history-filters button:hover,.history-filters button[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
+.history-filters button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.bench-history-table th button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+.bench-history-table th button:hover { color: var(--ink); }
+.bench-history-table th button:focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+.bench-history-table th button::after { content: "↕" / ""; color: var(--muted); }
+.bench-history-table th[aria-sort="ascending"] button::after { content: "↑" / ""; color: var(--ink); }
+.bench-history-table th[aria-sort="descending"] button::after { content: "↓" / ""; color: var(--ink); }
+#mini-loss {
+  --mini1:#285bd7; --mini2:#ae5800; --mini3:#008370; --mini4:#9746ba;
+  --axis:color-mix(in srgb,var(--ink) 66%,var(--paper));
+  scroll-margin-top:16px;
+}
+[data-theme="dark"] #mini-loss {
+  --mini1:#78a6ff; --mini2:#ffad55; --mini3:#52d6b3; --mini4:#dc96ff;
+}
+#mini-loss-legend {display:flex;flex-wrap:wrap;margin:12px 0 6px;gap:6px clamp(16px,3vw,54px)}
+#mini-loss-legend button {
+  position:relative;display:flex;align-items:center;gap:9px;
+  background:none;color:var(--ink);border:0;border-bottom:2px solid transparent;
+  cursor:pointer;padding:4px 0 5px;text-align:left;
+}
+#mini-loss-legend button:hover, #mini-loss-legend button[aria-pressed=true] {border-color:var(--series)}
+#mini-loss-legend strong {display:flex;align-items:center;gap:8px;font:700 12px var(--font);color:var(--series)}
+#mini-loss-legend strong::before {content:"";background:currentColor;width:22px;height:2px}
+#mini-loss-legend strong::after {content:"";position:absolute;left:8px;border-radius:50%;width:7px;height:7px;background:currentColor}
+#mini-loss-legend span {font:600 11px var(--mono)}
+#mini-loss-legend small {font:10px var(--mono);color:var(--axis)}
+#mini-loss-frame {position:relative}
+#mini-loss-chart {display:block;width:100%;height:345px;overflow:visible;font:10px var(--mono);color:var(--axis);touch-action:pan-y}
+#mini-loss-chart text {fill:currentColor}
+#mini-loss-chart .grid {stroke:var(--faint)}
+#mini-loss-chart .vertical {stroke-dasharray:2 5}
+#mini-loss-chart .day {font-weight:700;color:var(--ink)}
+#mini-loss-chart .latest {font:700 11px var(--font)}
+#mini-loss-chart .latest-value {font:700 13px var(--mono);letter-spacing:-.02em}
+#mini-loss-chart .track {fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+#mini-loss-tip {
+  position:absolute;z-index:2;pointer-events:none;background:var(--paper);border:1px solid var(--ink);
+  padding:10px 12px;font:11px/1.65 var(--mono);white-space:pre-line;max-width:100%;
+  box-shadow:3px 3px 0 var(--faint);
+}
+.weight-grid{grid-template-columns:repeat(6,1fr)}
+table{table-layout:auto;min-width:700px}
+th:not(:first-child),td:not(:first-child){padding-left:8px}
+th:not(:last-child),td:not(:last-child){padding-right:8px}
+td{font-family:var(--mono)}
+td.empty-cell{text-align:center;font-family:var(--font)}
+.history-wrap table{min-width:1100px}
+.history-filters select{border:var(--border);background:var(--paper);color:var(--ink);font:600 10px var(--font);border-radius:0}
+.verdict{font:700 11px var(--font)}
+.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+td small{text-transform:none;display:block;white-space:normal;overflow-wrap:anywhere;max-width:315px;color:var(--muted);font:10px var(--mono)}
+tr:hover small{color:inherit}
+#epochs{max-height:154px}
+#progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
+#progress div{height:100%;background:var(--ink);width:0}
+#cutoff{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;font:10px var(--mono);text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+#cutoff b{color:var(--ink);text-transform:none}
+#mini-loss-chart{cursor:crosshair}
+#mini-loss-legend button[aria-pressed=false]{opacity:.45}
+#mini-loss-legend button[aria-pressed=true]:not(:hover){border-color:transparent}
+@media(max-width:900px){
+  .weight-grid{grid-template-columns:repeat(3,1fr)}
+  .weight-grid div:nth-child(-n+3){border-bottom:1px dotted var(--faint)}
+}
+@media(max-width:640px){
+  .page{padding:16px 12px;gap:16px}
+  .utility-bar{flex-wrap:wrap;gap:4px 0;font-size:11px}
+  .utility-bar>span,.utility-bar>button{width:50%}
+  .utility-bar>span:nth-child(even),.utility-bar>button{text-align:right}
+  #llms-link{position:static;transform:none;order:9;width:auto;margin:4px auto 0}
+  .logo{width:56px;height:56px}.hero h1{font-size:16px}
+  .weight-grid{grid-template-columns:1fr 1fr}
+  .weight-grid div:nth-child(-n+4){border-bottom:1px dotted var(--faint)}
+  .weight-grid div{min-height:60px;padding:9px}
+  #mini-loss-chart{height:310px;font-size:9px}
+  #mini-loss-legend strong{font-size:11px}
+  td.empty-cell{text-align:left;padding-left:12px}
+  footer{flex-direction:column;gap:4px}
+}
+</style>
+</head>
+<body>
+  <main class="page">
+    <header id="top-bar" class="utility-bar" aria-label="Network summary">
+      <span>TAO <b id="tao-price">--</b> <span id="tao-change"></span></span>
+      <span>SN3 ALPHA <b id="sn3-alpha">--</b></span>
+      <span>SN3 REG <b id="sn3-reg">--</b></span>
+      <button id="theme-toggle" type="button">DARK</button>
+      <a id="llms-link" href="https://teutonic.ai/llms.txt" title="Agent-readable guide: zero to mining on SN3">LLMS.TXT</a>
+    </header>
+
+    <section class="hero">
+      <img src="favicon.png" alt="Teuton" class="logo">
+      <h1>Teutonic</h1>
+      <div class="hero-links">
+        <span>MECHANISM {{MECH_ID}} / PARALLEL LORA PRE-TRAINING</span>
+        <span>BASE CHECKPOINT <span class="model-revision">@ <a id="base" href="./dashboard.json">--</a></span></span>
+        <span id="current">EPOCH -- / K --</span>
+      </div>
+    </section>
+    <div id="error" class="error-banner" role="alert" hidden>Dashboard refresh failed</div>
+    <dl class="weight-grid">
+      <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
+      <div><dt>QUORUM</dt><dd id="quorum">--</dd></div>
+      <div><dt>BASE LOSS</dt><dd id="loss">--</dd></div>
+      <div><dt>TOTAL Δ</dt><dd id="delta">--</dd></div>
+      <div><dt>MERGED LORAS</dt><dd id="merged">--</dd></div>
+      <div><dt>POISON REJECTED</dt><dd id="poison">--</dd></div>
+    </dl>
+    <section id="mini-loss">
+      <div class="section-heading"><h2>EPOCH-BY-EPOCH LOSS CURVE</h2><span id="mode"></span></div>
+      <div id="mini-loss-legend"></div>
+      <div id="mini-loss-frame">
+        <svg id="mini-loss-chart" role="img" aria-label="Evaluation loss by epoch"></svg>
+        <div id="mini-loss-tip" hidden></div>
+      </div>
+      <div class="table-wrap" id="epochs">
+        <table><thead><tr><th>Epoch</th><th>Pre-merge</th><th>Post-merge</th><th>Δ</th><th>Next fresh</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th></tr></thead>
+        <tbody id="series"></tbody></table>
+      </div>
+    </section>
+    <section>
+      <div class="section-heading"><h2>PENDING COMMITMENTS</h2><span id="progress-label"></span></div>
+      <div id="progress"><div></div></div>
+      <div id="cutoff"></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>UID</th><th>Commitment</th><th>Block</th><th>Submitted</th><th>Status</th></tr></thead>
+        <tbody id="pending"></tbody></table>
+      </div>
+    </section>
+    <section>
+      <div class="section-heading history-heading-bar">
+        <div class="history-heading-main">
+          <h2>COMMITMENT HISTORY</h2>
+          <div class="history-filters" id="filters">
+            <button aria-pressed="true" value="">ALL</button>
+            <button aria-pressed="false" value="merged">MERGED</button>
+            <button aria-pressed="false" value="screened_out">SCREENED OUT</button>
+            <button aria-pressed="false" value="poison">POISON</button>
+            <button aria-pressed="false" value="zero_reward">ZERO REWARD</button>
+            <button aria-pressed="false" value="rejected_late">REJECTED LATE</button>
+            <select id="filter-epoch" aria-label="Filter epoch"><option value="">ALL EPOCHS</option></select>
+          </div>
+        </div>
+        <span id="count" aria-live="polite"></span>
+      </div>
+      <div class="table-wrap history-wrap">
+        <table class="bench-history-table">
+          <thead><tr id="columns">
+            <th data-key="epoch"><button>EPOCH</button></th>
+            <th data-key="uid"><button>UID</button></th>
+            <th data-key="commitment"><button>COMMITMENT</button></th>
+            <th data-key="status"><button>STATUS</button></th>
+            <th data-key="individual_loss"><button>INDIVIDUAL LOSS</button></th>
+            <th data-key="delta_vs_base"><button>Δ VS BASE</button></th>
+            <th data-key="shapley"><button>SHAPLEY φ</button></th>
+            <th data-key="reward_pct"><button>REWARD w (% OF M{{MECH_ID}} EMISSION)</button></th>
+          </tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </section>
+    <footer><span>TEUTONIC / MECHANISM {{MECH_ID}} DASHBOARD</span><span id="refresh">LAST REFRESH --</span></footer>
+  </main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const show = value => value ?? "--";
+const fixed = value => value == null ? "--" : value.toFixed(6);
+const signed = value => (value > 0 ? "+" : "") + fixed(value);
+const tone = value => value < 0 ? "good" : value > 0 ? "bad" : "";
+const label = value => String(show(value)).replaceAll("_"," ").toUpperCase();
+function theme(value) {
+  document.documentElement.dataset.theme = value;
+  el("theme-toggle").textContent = value === "dark" ? "LIGHT" : "DARK";
+}
+theme(localStorage.getItem("dashboard-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+el("theme-toggle").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  theme(next);
+  localStorage.setItem("dashboard-theme", next);
+};
+
+function hash(node, value) {
+  node.textContent = value ? value.slice(0,12) + (value.length > 12 ? "…" : "") : "--";
+  node.title = show(value);
+}
+function cell(row, value, cls="") {
+  const td = row.insertCell();
+  td.textContent = show(value);
+  td.className = cls;
+  return td;
+}
+function table(id, rows, draw, empty="NO RESULTS") {
+  const body = el(id);
+  body.replaceChildren();
+  if (!rows.length) cell(body.insertRow(), empty, "empty-cell").colSpan = body.parentNode.tHead.rows[0].cells.length;
+  for (const row of rows) draw(body.insertRow(), row);
+}
+
+let data, filter = "", key = "epoch", direction = -1;
+const epochFilter = el("filter-epoch");
+function historyTable() {
+  if (!data) return;
+  const rows = data.history.filter(r => (!filter || r.status === filter) &&
+    (!epochFilter.value || String(r.epoch) === epochFilter.value));
+  rows.sort((a,b) => {
+    if (a[key] == null || b[key] == null) return (a[key] == null) - (b[key] == null);
+    return direction * (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0);
+  });
+  for (const th of el("columns").cells) {
+    th.setAttribute("aria-sort", th.dataset.key !== key ? "none" : direction > 0 ? "ascending" : "descending");
+  }
+  el("count").textContent = rows.length + " RESULTS";
+  table("history", rows, (tr,r) => {
+    cell(tr,r.epoch);
+    cell(tr,r.uid);
+    hash(cell(tr),r.commitment);
+    const color = {merged:"good",poison:"bad",screened_out:"bad",zero_reward:"warn",rejected_late:"muted"};
+    const status = cell(tr,label(r.status), "verdict " + (color[r.status] || ""));
+    if (r.reject_reason) {
+      const reason = document.createElement("small");
+      reason.className = "mono";
+      reason.textContent = r.reject_reason;
+      status.append(reason);
+    }
+    cell(tr,fixed(r.individual_loss));
+    cell(tr,signed(r.delta_vs_base),tone(r.delta_vs_base));
+    cell(tr,fixed(r.shapley));
+    cell(tr,r.reward_pct == null ? "--" : r.reward_pct.toFixed(2) + "%");
+  });
+}
+epochFilter.onchange = historyTable;
+for (const button of el("filters").querySelectorAll("button")) {
+  button.onclick = () => {
+    filter = button.value;
+    for (const b of el("filters").querySelectorAll("button")) b.setAttribute("aria-pressed",b === button);
+    historyTable();
+  };
+}
+for (const th of el("columns").cells) {
+  th.firstElementChild.onclick = () => {
+    direction = key === th.dataset.key ? -direction : 1;
+    key = th.dataset.key;
+    historyTable();
+  };
+}
+
+function renderPending(p) {
+  const quorum = p.n_pending + " / " + show(p.k);
+  el("quorum").textContent = quorum;
+  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : " · Quorum ") + quorum;
+  el("progress").firstElementChild.style.width = (p.k ? Math.min(100,100*p.n_pending/p.k) : 0) + "%";
+  el("cutoff").replaceChildren();
+  for (const [name,value] of [["Cutoff",label(p.closed_by)],["Start block",p.start_block],
+      ["Close block",p.close_block],["Max wait (blocks)",p.max_wait_blocks],["Base @",p.base_sha256]]) {
+    const item = document.createElement("span"), b = document.createElement("b");
+    if (name === "Base @") hash(b,value);
+    else b.textContent = show(value);
+    item.append(name+" ",b);
+    el("cutoff").append(item);
+  }
+  table("pending",p.commitments,(tr,r) => {
+    cell(tr,r.uid);
+    hash(cell(tr),r.commitment);
+    cell(tr,r.block);
+    cell(tr,r.submitted_at);
+    cell(tr,label(r.status),"verdict");
+  },"NO PENDING COMMITMENTS");
+}
+
+const chart = el("mini-loss-chart"), tip = el("mini-loss-tip");
+const tracks = [
+  ["eval_loss_before","PRE-MERGE","Fresh slice","var(--mini1)"],
+  ["eval_loss_after_same_slice","POST-MERGE","Same slice","var(--mini2)"],
+  ["next_eval_loss","NEXT EPOCH","Fresh slice","var(--mini3)"]
+];
+const hidden = new Set();
+function svg(tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [name,value] of Object.entries(attributes)) node.setAttribute(name,value);
+  if (text != null) node.textContent = text;
+  chart.append(node);
+  return node;
+}
+function drawChart() {
+  if (!data) return;
+  const rows = data.epochs, width = chart.clientWidth, height = chart.clientHeight;
+  const left = 68, right = width - (width > 740 ? 198 : 18), bottom = height-32;
+  chart.replaceChildren();
+  chart.onpointermove = null;
+  tip.hidden = true;
+  el("mini-loss-legend").replaceChildren();
+  const active = [];
+  let min = Infinity, max = -Infinity;
+  for (const track of tracks) {
+    const [field,name,info,color] = track;
+    const values = rows.map(r => r[field]).filter(Number.isFinite);
+    if (!values.length) continue;
+    const button = document.createElement("button");
+    button.style.setProperty("--series",color);
+    button.setAttribute("aria-pressed",!hidden.has(field));
+    for (const [tag,text] of [["strong",name],["span",fixed(values.at(-1))],["small",info]]) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      button.append(node);
+    }
+    button.onclick = () => {
+      if (hidden.has(field)) hidden.delete(field);
+      else if (active.length > 1) hidden.add(field);
+      drawChart();
+    };
+    el("mini-loss-legend").append(button);
+    if (hidden.has(field)) continue;
+    active.push(track);
+    for (const value of values) {
+      min = Math.min(min,value);
+      max = Math.max(max,value);
+    }
+  }
+  if (!active.length) {
+    if (hidden.size) { hidden.clear(); return drawChart(); }
+    svg("text",{x:width/2,y:height/2,"text-anchor":"middle"},"NO EVALUATIONS YET");
+    return;
+  }
+  const pad = Math.max((max-min)*0.08,0.000005);
+  min -= pad;
+  max += pad;
+  const step = (right-left)/Math.max(1,rows.length-1);
+  const x = i => rows.length === 1 ? (right+left)/2 : left+i*step;
+  const y = v => bottom-(v-min)/(max-min)*(bottom-14);
+  for (let i=0;i<=6;i++) {
+    const v = min+(max-min)*i/6;
+    svg("line",{x1:left,x2:right,y1:y(v),y2:y(v),class:"grid"});
+    svg("text",{x:left-9,y:y(v)+3,"text-anchor":"end"},v.toFixed(max-min<0.01?6:4));
+  }
+  const stride = Math.max(1,Math.ceil(85/step));
+  rows.forEach((r,i) => {
+    if (i%stride) return;
+    svg("line",{x1:x(i),x2:x(i),y1:14,y2:bottom,class:"grid vertical"});
+    svg("text",{x:x(i),y:bottom+19,"text-anchor":"middle"},"E"+r.epoch);
+  });
+  const ends = [];
+  for (const [field,name,,color] of active) {
+    let path = "", move = true;
+    rows.forEach((r,i) => {
+      const v = r[field];
+      if (v == null) { move = true; return; }
+      path += (move ? "M" : "L")+x(i)+" "+y(v);
+      move = false;
+    });
+    svg("path",{d:path,stroke:color,class:"track"});
+    rows.forEach((r,i) => {
+      const v = r[field];
+      if (v == null) return;
+      svg("circle",{cx:x(i),cy:y(v),r:rows.length>150?2:4,fill:color,stroke:"var(--paper)"});
+      if (i === rows.length-1) ends.push({name,color,v});
+    });
+  }
+  if (width > 740) {
+    let previous = 0;
+    ends.sort((a,b) => b.v-a.v).forEach(({name,color,v},i) => {
+      const pos = Math.min(bottom-22*(ends.length-i-1),Math.max(previous+22,y(v)));
+      previous = pos;
+      svg("path",{d:"M"+(right+5)+" "+y(v)+" L"+(right+23)+" "+pos,stroke:color});
+      svg("text",{x:right+28,y:pos+4,color,class:"latest"},name);
+      svg("text",{x:width-1,y:pos+4,color,class:"latest-value","text-anchor":"end"},fixed(v));
+    });
+  }
+  const cursor = svg("line",{y1:14,y2:bottom,stroke:"var(--muted)","stroke-dasharray":"3 4",opacity:0});
+  chart.onpointermove = event => {
+    const px = event.clientX-chart.getBoundingClientRect().left;
+    const i = Math.max(0,Math.min(rows.length-1,Math.round((px-left)/step)));
+    const r = rows[i];
+    cursor.setAttribute("x1",x(i));
+    cursor.setAttribute("x2",x(i));
+    cursor.setAttribute("opacity",1);
+    tip.textContent = ["EPOCH "+r.epoch,"PRE-MERGE  "+fixed(r.eval_loss_before),
+      "POST-MERGE "+fixed(r.eval_loss_after_same_slice),"Δ "+signed(r.delta),
+      "NEXT FRESH "+fixed(r.next_eval_loss),"MERGED "+r.n_merged].join("\n");
+    tip.hidden = false;
+    tip.style.left = Math.max(0,px+tip.offsetWidth+15>width ? px-tip.offsetWidth-12 : px+12)+"px";
+    tip.style.top = "20px";
+  };
+  chart.onpointerleave = () => { tip.hidden = true; cursor.setAttribute("opacity",0); };
+}
+new ResizeObserver(drawChart).observe(chart);
+
+function render() {
+  const n = data.network;
+  hash(el("base"),n.base_sha256);
+  el("current").textContent = "EPOCH "+show(n.current_epoch)+" / K "+show(n.k);
+  el("epoch").textContent = show(n.current_epoch);
+  el("loss").textContent = fixed(n.latest_loss);
+  el("delta").textContent = signed(n.total_delta);
+  el("delta").className = tone(n.total_delta);
+  el("merged").textContent = show(n.merged_loras);
+  el("poison").textContent = show(n.poison_rejected);
+  el("mode").textContent = show(n.mode)+" · "+n.epochs_completed+" EPOCHS";
+  drawChart();
+  table("series",data.epochs,(tr,r) => {
+    cell(tr,r.epoch);
+    cell(tr,fixed(r.eval_loss_before));
+    cell(tr,fixed(r.eval_loss_after_same_slice));
+    cell(tr,signed(r.delta),tone(r.delta));
+    cell(tr,fixed(r.next_eval_loss));
+    cell(tr,r.n_committed);
+    cell(tr,r.n_merged);
+    cell(tr,r.n_rejected);
+    cell(tr,label(r.closed_by));
+  });
+  renderPending(data.pending);
+  const selected = epochFilter.value;
+  epochFilter.replaceChildren(new Option("ALL EPOCHS",""));
+  for (const r of data.epochs) epochFilter.add(new Option("EPOCH "+r.epoch,r.epoch));
+  epochFilter.value = selected;
+  if (epochFilter.selectedIndex < 0) epochFilter.selectedIndex = 0;
+  historyTable();
+}
+async function refresh() {
+  try {
+    const response = await fetch("./dashboard.json",{cache:"no-store"});
+    if (!response.ok) throw Error(response.status);
+    const snapshot = await response.json();
+    if (!data || snapshot.generated_at !== data.generated_at) {
+      data = snapshot;
+      render();
+    }
+    el("refresh").textContent = "LAST REFRESH "+new Date().toISOString().slice(0,19).replace("T"," ")+" UTC";
+    el("error").hidden = true;
+  } catch (error) {
+    console.error(error);
+    el("error").hidden = false;
+  } finally {
+    setTimeout(refresh,{{POLL_MS}});
+  }
+}
+refresh();
+</script>
+</body>
+</html>
