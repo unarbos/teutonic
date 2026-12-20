@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -355,7 +356,7 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
             eval_tokens=args.seq_len,
             seq_len=args.seq_len,
         )
-        batch = ep_data.miner_slices[0]
+        batch = ep_data.miner_train[0]
 
         print(f"[miner] Training rank-{config.DEFAULT_LORA_RANK} full-layer adapter ({args.steps} steps)...", flush=True)
         train_full_layer(
@@ -439,6 +440,16 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Private submissions R2 .env file (TEUTONIC_R2_SUBMISSIONS_*)",
+    )
+    p.add_argument(
+        "--site-r2-env",
+        type=Path,
+        default=os.environ.get("TEUTONIC_SITE_R2_ENV") or None,
+        help=(
+            "teutonic.ai site R2 .env file (TEUTONIC_SITE_R2_*). When set, run-epoch publishes the live "
+            "/mech1-dashboard.json (pending commitments + LOO eval progress) to the site bucket. "
+            "Default: $TEUTONIC_SITE_R2_ENV. Upload failures are warnings and never fail the epoch."
+        ),
     )
     p.add_argument(
         "--state-db",
@@ -690,6 +701,8 @@ def run_eval_passes_parallel(
     epoch: int,
     state_db: Optional[ValidatorStateStore],
     max_attempts: int = 3,
+    progress: Any = None,
+    on_progress: Optional[Any] = None,
 ) -> dict[Any, list[float]]:
     """Run independent eval passes ``(job_id, job_type, coalition_key, weighted_adapters)`` across a pool.
 
@@ -702,14 +715,21 @@ def run_eval_passes_parallel(
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    def _label(job: tuple[Any, str, str, Any]) -> str:
+        return "coalition" if job[1] == "coalition" else f"loo:uid={job[0]}"
+
     def _one(job: tuple[Any, str, str, Any]) -> tuple[Any, list[float]]:
         job_id, job_type, key, weighted = job
+        if progress is not None:
+            progress.job_started(_label(job))
         if state_db is not None:
             _, per_doc, resumed = state_db.run_eval_job(
                 epoch, job_type, key,
                 lambda: pool.loss_coalition(eval_seqs, weighted),
                 max_attempts=max_attempts,
             )
+            if resumed and progress is not None:
+                progress.job_resumed(_label(job))
             if resumed:
                 if job_type == "coalition":
                     print(f"[validator] Resumed completed coalition eval {key} from state_db", flush=True)
@@ -728,6 +748,13 @@ def run_eval_passes_parallel(
             try:
                 job_id, per_doc = fut.result()
                 results[job_id] = per_doc
+                if progress is not None:
+                    progress.job_finished(_label(job))
+                if on_progress is not None:
+                    try:
+                        on_progress()
+                    except Exception as exc:  # noqa: BLE001 - progress reporting never fails eval
+                        print(f"[dashboard] WARNING: progress publish failed: {exc}", flush=True)
             except BaseException as exc:  # noqa: BLE001 - surfaced after all passes settle
                 errors.append((job, exc))
                 print(
@@ -737,6 +764,39 @@ def run_eval_passes_parallel(
     if errors:
         raise errors[0][1]
     return results
+
+
+def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: int) -> Optional[Any]:
+    """Create the live teutonic.ai dashboard publisher for run-epoch (None when disabled)."""
+    env = getattr(args, 'site_r2_env', None)
+    if env is None:
+        return None
+    try:
+        from teutonic_m1.dashboard.live import LiveDashboard, SiteDashboardPublisher, base_checkpoint_sha256
+
+        log = lambda msg: print(msg, flush=True)  # noqa: E731
+        pub = SiteDashboardPublisher.from_env(env, log=log, local_copy=args.work_dir / 'mech1-dashboard.json')
+        if pub is None:
+            return None
+        base_sha = base_checkpoint_sha256(args.base_checkpoint)
+        dash = LiveDashboard(
+            pub, epoch=args.epoch, k=args.k, max_wait_blocks=args.max_wait_blocks,
+            base_sha256=base_sha, state_db=state_db, log=log,
+        )
+        try:
+            from teutonic_m1.eval_server.client import parse_eval_server_urls
+
+            dash.set_eval_defaults(
+                workers=len(parse_eval_server_urls(args.eval_server_url)),
+                eval_seqs=args.eval_seqs, eval_seq_len=args.eval_seq_len,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        print(f'[dashboard] Live /mech1-dashboard.json publishing enabled (site bucket {pub.bucket})', flush=True)
+        return dash
+    except Exception as exc:  # noqa: BLE001 - dashboard must never fail the epoch
+        print(f'[dashboard] WARNING: live dashboard disabled: {type(exc).__name__}: {exc}', flush=True)
+        return None
 
 
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
@@ -908,6 +968,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             state_db=state_db,
         )
         base_sha: Optional[str] = None
+        dash = None
         try:
             resumed = args.epoch in ledger._epochs
             sb = ledger.open_epoch(args.epoch)
@@ -922,6 +983,16 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 + (f" [state_db={state_db.path}, journal_mode={state_db.journal_mode()}]" if state_db else ""),
                 flush=True,
             )
+
+            dash = _make_live_dashboard(args, state_db, sb)
+            if dash is not None:
+                try:
+                    dash.collecting(
+                        start_block=sb, current_block=ledger.current_block(),
+                        commitments=ledger.get_commitments(args.epoch), force=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[dashboard] WARNING: initial publish failed: {exc}", flush=True)
 
             last_hotkeys: dict[int, str] = {}
             last_presigned_ts = 0.0
@@ -959,6 +1030,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 if ledger.is_closed(args.epoch):
                     break
                 print(f"[validator] Epoch {args.epoch}: {len(commits)}/{args.k} commitments...", flush=True)
+                if dash is not None:
+                    dash.collecting(start_block=sb, current_block=mg.block, commitments=commits)
                 time.sleep(args.poll_seconds)
 
             rejected: dict[int, str] = {}
@@ -977,6 +1050,17 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
             if state_db is not None:
                 state_db.update_epoch(args.epoch, status="evaluating")
+            if dash is not None:
+                dash.closed(
+                    close_block=ledger.close_block(args.epoch),
+                    closed_by=ledger.close_reason(args.epoch),
+                    commitments=ledger.get_commitments(args.epoch),
+                )
+                dash.progress.preparing(
+                    args.epoch, total_workers=len(eval_urls),
+                    eval_seqs=args.eval_seqs, eval_seq_len=args.eval_seq_len,
+                )
+                dash.set_status("evaluating")
 
             # Eval seed from the finney block hash at/after the commit cutoff (close_block).
             seed_info = _resolve_eval_seed(args, ledger, state_db)
@@ -1051,10 +1135,32 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 loo_weighted,
                             ))
                         t_eval = time.monotonic()
+                        if dash is not None:
+                            done_labels = []
+                            if state_db is not None:
+                                try:
+                                    done = state_db.completed_eval_jobs(args.epoch)
+                                    done_labels = [
+                                        ("coalition" if j[1] == "coalition" else f"loo:uid={j[0]}")
+                                        for j in jobs if (j[1], j[2]) in done
+                                    ]
+                                except Exception:  # noqa: BLE001
+                                    done_labels = []
+                            dash.progress.start(
+                                args.epoch, len(jobs), total_workers=len(pool),
+                                already_completed=done_labels,
+                                eval_seqs=args.eval_seqs, eval_seq_len=args.eval_seq_len,
+                            )
+                            dash.publish(force=True)
                         pass_results = run_eval_passes_parallel(
                             pool, jobs, eval_seqs,
                             epoch=args.epoch, state_db=state_db, max_attempts=args.eval_max_attempts,
+                            progress=None if dash is None else dash.progress,
+                            on_progress=None if dash is None else (lambda: dash.publish(force=True)),
                         )
+                        if dash is not None:
+                            dash.progress.finish("scoring")
+                            dash.publish(force=True)
                         print(
                             f"[validator] Scored {len(jobs)} eval passes (coalition + {n_coal} LOO) on "
                             f"{len(pool)} GPU worker(s) in {time.monotonic() - t_eval:.1f}s",
@@ -1146,7 +1252,19 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     indent=2,
                 )
             )
+            if dash is not None:
+                if dash.progress.snapshot()["status"] in ("idle", "preparing"):
+                    dash.progress.finish("done")
+                elif dash.progress.snapshot()["status"] != "done":
+                    dash.progress.finish("done")
+                dash.set_status("published" if state_db is None or not args.dry_run else "scored")
         except BaseException:
+            if dash is not None:
+                try:
+                    dash.progress.finish("failed")
+                    dash.set_status("failed" if ledger.is_closed(args.epoch) else "collecting")
+                except Exception:  # noqa: BLE001
+                    pass
             if state_db is not None:
                 cur = state_db.get_epoch(args.epoch)
                 if (

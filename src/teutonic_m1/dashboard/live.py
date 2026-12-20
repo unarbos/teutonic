@@ -1,0 +1,606 @@
+"""Live teutonic.ai dashboard publisher (`/mech1-dashboard.json`).
+
+Builds the schema-v1 dashboard JSON that teutonic.ai renders from the validator's
+SQLite state DB plus the in-memory live epoch (pending commitments, current block)
+and an eval-progress tracker, and uploads it to the site R2 bucket.
+
+Only the key `mech1-dashboard.json` is ever written; `dashboard.json` (the live
+market feed) and every other site object are refused. Publishing failures are
+logged as warnings and never propagate into the epoch.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import math
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional, Union
+
+SITE_DASHBOARD_KEY = "mech1-dashboard.json"
+SITE_CACHE_CONTROL = "no-cache, must-revalidate"
+SITE_CONTENT_TYPE = "application/json; charset=utf-8"
+SCHEMA_VERSION = 2
+
+
+def _utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+
+def _num(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def base_checkpoint_sha256(base_dir: Union[str, Path]) -> Optional[str]:
+    """Canonical checkpoint hash: `checkpoint_sha256` from checkpoint_manifest.json (genesis
+    layout) or manifest.json, else the sha256 of manifest.json."""
+    base = Path(base_dir)
+    for name in ("checkpoint_manifest.json", "manifest.json"):
+        p = base / name
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                sha = data.get("checkpoint_sha256") if isinstance(data, dict) else None
+                if isinstance(sha, str) and sha:
+                    return sha
+            except Exception:  # noqa: BLE001 - fall through to file hash
+                pass
+    p = base / "manifest.json"
+    if p.is_file():
+        import hashlib
+
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    return None
+
+
+class EvalProgress:
+    """Thread-safe tracker for coalition + leave-one-out eval passes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self, epoch: Optional[int] = None) -> None:
+        with self._lock:
+            self.epoch = epoch
+            self.status = "idle"
+            self.completed = 0
+            self.total = 0
+            self.total_workers = 0
+            self.running: list[str] = []
+            self.completed_labels: list[str] = []
+            self.t0: Optional[float] = None
+            self.elapsed_final: Optional[float] = None
+            self._resumed: set = set()
+            self.eval_seqs: Optional[int] = None
+            self.eval_seq_len: Optional[int] = None
+
+    def start(
+        self,
+        epoch: int,
+        total: int,
+        *,
+        total_workers: int,
+        already_completed: Iterable[str] = (),
+        eval_seqs: Optional[int] = None,
+        eval_seq_len: Optional[int] = None,
+        status: str = "evaluating",
+    ) -> None:
+        with self._lock:
+            self.epoch = int(epoch)
+            self.status = status
+            self.total = int(total)
+            done = list(already_completed)
+            self.completed = len(done)
+            self.completed_labels = done
+            self.total_workers = int(total_workers)
+            self.running = []
+            self.t0 = time.monotonic()
+            self.elapsed_final = None
+            self._resumed = set()
+            self.eval_seqs = eval_seqs
+            self.eval_seq_len = eval_seq_len
+
+    def preparing(self, epoch: int, *, total_workers: int, eval_seqs=None, eval_seq_len=None) -> None:
+        self.start(epoch, 0, total_workers=total_workers, eval_seqs=eval_seqs,
+                   eval_seq_len=eval_seq_len, status="preparing")
+
+    def job_started(self, label: str) -> None:
+        with self._lock:
+            if label not in self.running:
+                self.running.append(label)
+
+    def job_finished(self, label: str) -> None:
+        with self._lock:
+            if label in self.running:
+                self.running.remove(label)
+            if label in self._resumed:
+                self._resumed.discard(label)
+                return
+            self.completed += 1
+            self.completed_labels.append(label)
+
+    def job_resumed(self, label: str) -> None:
+        """A pass restored from the state DB: it was already counted in already_completed."""
+        with self._lock:
+            if label in self.running:
+                self.running.remove(label)
+            self._resumed.add(label)
+
+    def finish(self, status: str = "done") -> None:
+        with self._lock:
+            if self.t0 is not None and self.elapsed_final is None:
+                self.elapsed_final = time.monotonic() - self.t0
+            if status == "done" and self.total:
+                self.completed = max(self.completed, self.total)
+            self.status = status
+            self.running = []
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if self.elapsed_final is not None:
+                elapsed = self.elapsed_final
+            elif self.t0 is not None:
+                elapsed = time.monotonic() - self.t0
+            else:
+                elapsed = None
+            running = list(self.running)
+            return {
+                "epoch": self.epoch,
+                "status": self.status,
+                "completed": int(self.completed),
+                "total": int(self.total),
+                "active_workers": len(running),
+                "total_workers": int(self.total_workers),
+                "running_labels": running,
+                "current_label": running[0] if running else None,
+                "completed_labels": list(self.completed_labels),
+                "elapsed_s": None if elapsed is None else round(elapsed, 1),
+                "eval_seqs": self.eval_seqs,
+                "eval_seq_len": self.eval_seq_len,
+            }
+
+
+def _commitment_row(c: Any, status: str = "pending") -> dict[str, Any]:
+    sha = getattr(c, "sha256_prefix", None)
+    return {
+        "uid": int(c.uid),
+        "hotkey": getattr(c, "hotkey", None),
+        "commitment": sha,
+        "sha256": sha,
+        "block": _int(getattr(c, "block", None)),
+        "submitted_at": None,
+        "status": status,
+        "payload": getattr(c, "raw_payload", None),
+        "object_key": getattr(c, "url", None),
+    }
+
+
+def _submission_row(s: dict[str, Any]) -> dict[str, Any]:
+    sha = s.get("committed_sha256")
+    vs = s.get("verification_status") or "pending"
+    return {
+        "uid": int(s["uid"]),
+        "hotkey": s.get("hotkey"),
+        "commitment": sha,
+        "sha256": sha,
+        "block": _int(s.get("commit_block")),
+        "submitted_at": None,
+        "status": "rejected" if vs in ("rejected", "download_failed") else "pending",
+        "payload": s.get("raw_payload"),
+        "object_key": s.get("object_key"),
+    }
+
+
+def build_live_dashboard(
+    *,
+    epoch: int,
+    k: int,
+    max_wait_blocks: int,
+    start_block: Optional[int],
+    current_block: Optional[int],
+    commitments: Iterable[Any] = (),
+    status: str = "collecting",
+    close_block: Optional[int] = None,
+    closed_by: Optional[str] = None,
+    base_sha256: Optional[str] = None,
+    eval_progress: Optional[dict[str, Any]] = None,
+    state_db: Any = None,
+    mode: str = "b300-35b-live",
+) -> dict[str, Any]:
+    """Assemble the live dashboard JSON (schema v1 keys + live additions)."""
+    commits = list(commitments)
+    epoch = int(epoch)
+    epochs_rows: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+    db_epochs: dict[int, dict[str, Any]] = {}
+    if state_db is not None:
+        try:
+            db_epochs = {int(r["epoch"]): r for r in state_db.list_epochs()}
+        except Exception:  # noqa: BLE001
+            db_epochs = {}
+
+    for e in sorted(db_epochs):
+        row = db_epochs[e]
+        if e >= epoch and row.get("status") != "published":
+            continue
+        if row.get("status") != "published":
+            continue
+        subs = state_db.list_submissions(e)
+        scores = {int(s["uid"]): s for s in state_db.list_scores(e)}
+        n_rej = sum(1 for s in subs if s.get("verification_status") in ("rejected", "download_failed"))
+        n_merged = sum(1 for s in scores.values() if (_num(s.get("normalized_weight")) or 0.0) > 0)
+        epochs_rows.append({
+            "epoch": e,
+            "eval_tokens_count": None,
+            "eval_loss_before": None,
+            "eval_loss_after_same_slice": None,
+            "delta": None,
+            "next_eval_loss": None,
+            "n_committed": len(subs),
+            "n_merged": n_merged,
+            "n_rejected": n_rej,
+            "closed_by": row.get("close_reason"),
+            "close_block": _int(row.get("close_block")),
+            "base_sha256_before": row.get("base_checkpoint_sha256"),
+            "base_sha256_after": row.get("next_checkpoint_sha256") or row.get("base_checkpoint_sha256"),
+            "merged_lora_sha256": None,
+        })
+        for s in sorted(subs, key=lambda r: int(r["uid"])):
+            uid = int(s["uid"])
+            sc = scores.get(uid, {})
+            w = _num(sc.get("normalized_weight")) or 0.0
+            rejected = s.get("verification_status") in ("rejected", "download_failed")
+            reason = s.get("rejection_reason")
+            if rejected:
+                st = "poison" if reason and ("norm" in reason or "non_finite" in reason) else "screened_out"
+            elif w > 0:
+                st = "merged"
+            else:
+                st = "zero_reward"
+            history.append({
+                "epoch": e,
+                "uid": uid,
+                "hotkey": s.get("hotkey"),
+                "commitment": s.get("committed_sha256"),
+                "block": _int(s.get("commit_block")),
+                "status": st,
+                "reject_reason": reason,
+                "individual_loss": None,
+                "base_loss": None,
+                "delta_vs_base": _num(sc.get("raw_delta")),
+                "shapley": None,
+                "marginal_lcb": _num(sc.get("marginal_lcb")),
+                "reward_weight": w,
+                "reward_pct": 100.0 * w,
+                "merged": (not rejected) and w > 0,
+                "rejected": rejected,
+                "merge_weight": w,
+                "lora_sha256": s.get("actual_sha256") or s.get("committed_sha256"),
+                "weight_u16": _int(sc.get("weight_u16")),
+            })
+
+    # Pending commitments: live in-memory list while collecting; state DB once closed.
+    if commits:
+        pending_rows = [_commitment_row(c) for c in commits]
+    elif state_db is not None and status != "collecting":
+        try:
+            pending_rows = [_submission_row(s) for s in state_db.list_submissions(epoch)]
+        except Exception:  # noqa: BLE001
+            pending_rows = []
+    else:
+        pending_rows = []
+    pending_rows.sort(key=lambda r: ((r["block"] if r["block"] is not None else 1 << 62), r["uid"]))
+
+    cur_row = db_epochs.get(epoch, {})
+    if start_block is None:
+        start_block = _int(cur_row.get("start_block"))
+    if close_block is None:
+        close_block = _int(cur_row.get("close_block"))
+    if closed_by is None:
+        closed_by = cur_row.get("close_reason")
+    cutoff_block = None if start_block is None else int(start_block) + int(max_wait_blocks)
+
+    # Current base = newest merged checkpoint of an earlier published epoch, else this epoch's base.
+    net_base = base_sha256
+    for er in epochs_rows:
+        if er.get("base_sha256_after"):
+            net_base = er["base_sha256_after"]
+    epochs_completed = len(epochs_rows)
+    merged_total = sum(er["n_merged"] for er in epochs_rows)
+    poison_total = sum(er["n_rejected"] for er in epochs_rows)
+
+    display_epoch = epoch
+    if status == "published":
+        display_epoch = epoch + 1
+
+    return {
+        "schema_version": 1,
+        "live_schema": SCHEMA_VERSION,
+        "mech_id": 1,
+        "generated_at": _utc_now_iso(),
+        "network": {
+            "mode": mode,
+            "started_at": None,
+            "finished_at": None,
+            "current_epoch": display_epoch,
+            "k": int(k),
+            "epochs_completed": epochs_completed,
+            "base_sha256": net_base,
+            "initial_loss": None,
+            "latest_loss": None,
+            "total_delta": None,
+            "merged_loras": merged_total,
+            "poison_rejected": poison_total,
+        },
+        "epochs": epochs_rows,
+        "history": history,
+        "pending": {
+            "epoch": epoch if status != "published" else epoch + 1,
+            "k": int(k),
+            "quorum": int(k),
+            "n_pending": len(pending_rows) if status != "published" else 0,
+            "commitments_count": len(pending_rows) if status != "published" else 0,
+            "closed_by": closed_by,
+            "close_block": close_block,
+            "start_block": _int(start_block),
+            "current_block": _int(current_block),
+            "max_wait_blocks": int(max_wait_blocks),
+            "cutoff_block": cutoff_block,
+            "base_sha256": base_sha256,
+            "base_checkpoint_sha256": base_sha256,
+            "bucket_only": False,
+            "status": status,
+            "commitments": pending_rows if status != "published" else [],
+        },
+        "eval_progress": eval_progress or {
+            "epoch": epoch, "status": "idle", "completed": 0, "total": 0,
+            "active_workers": 0, "total_workers": 0, "running_labels": [],
+            "current_label": None, "completed_labels": [], "elapsed_s": None,
+            "eval_seqs": None, "eval_seq_len": None,
+        },
+    }
+
+
+def _read_env_file(path: Optional[Union[str, Path]]) -> dict[str, str]:
+    vals: dict[str, str] = {}
+    if path is None:
+        return vals
+    p = Path(path)
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            kk, v = line.split("=", 1)
+            vals[kk.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+class SiteDashboardPublisher:
+    """Uploads `mech1-dashboard.json` to the teutonic-site R2 bucket. Never raises."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        endpoint_url: str,
+        access_key_id: str,
+        secret_access_key: str,
+        region_name: str = "auto",
+        s3_client: Any = None,
+        key: str = SITE_DASHBOARD_KEY,
+        local_copy: Optional[Union[str, Path]] = None,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        if key.lstrip("/") != SITE_DASHBOARD_KEY:
+            raise ValueError(f"site dashboard publisher may only write {SITE_DASHBOARD_KEY!r}, got {key!r}")
+        self.bucket = bucket
+        self.key = SITE_DASHBOARD_KEY
+        self.local_copy = Path(local_copy) if local_copy else None
+        self._log = log
+        self._lock = threading.Lock()
+        self.uploads_ok = 0
+        self.uploads_failed = 0
+        if s3_client is not None:
+            self._s3 = s3_client
+        else:
+            import boto3
+            from botocore.config import Config
+
+            self._s3 = boto3.client(
+                "s3",
+                endpoint_url=endpoint_url,
+                aws_access_key_id=access_key_id,
+                aws_secret_access_key=secret_access_key,
+                region_name=region_name,
+                config=Config(
+                    signature_version="s3v4",
+                    retries={"max_attempts": 2, "mode": "standard"},
+                    connect_timeout=10,
+                    read_timeout=20,
+                ),
+            )
+
+    @classmethod
+    def from_env(
+        cls, env_file: Optional[Union[str, Path]] = None, **kw: Any
+    ) -> Optional["SiteDashboardPublisher"]:
+        vals = _read_env_file(env_file)
+
+        def g(name: str, default: str = "") -> str:
+            # Prefer the env file so unrelated process env (e.g. the model R2 bucket) can't leak in.
+            return vals.get(name) or os.environ.get(name) or default
+
+        bucket = g("TEUTONIC_SITE_R2_BUCKET")
+        endpoint = g("TEUTONIC_SITE_R2_ENDPOINT")
+        acct = g("TEUTONIC_SITE_R2_ACCOUNT_ID")
+        if not endpoint and acct:
+            endpoint = f"https://{acct}.r2.cloudflarestorage.com"
+        ak, sk = g("TEUTONIC_SITE_R2_ACCESS_KEY_ID"), g("TEUTONIC_SITE_R2_SECRET_ACCESS_KEY")
+        if not (bucket and endpoint and ak and sk) and "s3_client" not in kw:
+            kw.get("log", print)(
+                "[dashboard] WARNING: site R2 config incomplete "
+                f"(bucket={'set' if bucket else 'missing'}, endpoint={'set' if endpoint else 'missing'}, "
+                f"credentials={'set' if ak and sk else 'missing'}); live dashboard publishing disabled"
+            )
+            return None
+        try:
+            return cls(bucket=bucket, endpoint_url=endpoint, access_key_id=ak, secret_access_key=sk,
+                       region_name=g("TEUTONIC_SITE_R2_REGION", "auto"), **kw)
+        except Exception as exc:  # noqa: BLE001
+            kw.get("log", print)(f"[dashboard] WARNING: cannot init site publisher: {type(exc).__name__}: {exc}")
+            return None
+
+    def publish(self, payload: dict[str, Any]) -> bool:
+        body = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        with self._lock:
+            if self.local_copy is not None:
+                try:
+                    self.local_copy.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = self.local_copy.with_suffix(".tmp")
+                    tmp.write_bytes(body)
+                    tmp.replace(self.local_copy)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._s3.put_object(
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    Body=body,
+                    ContentType=SITE_CONTENT_TYPE,
+                    CacheControl=SITE_CACHE_CONTROL,
+                )
+                self.uploads_ok += 1
+                return True
+            except Exception as exc:  # noqa: BLE001 - dashboard must never fail the epoch
+                self.uploads_failed += 1
+                self._log(f"[dashboard] WARNING: mech1-dashboard.json upload failed: {type(exc).__name__}: {exc}")
+                return False
+
+
+class LiveDashboard:
+    """Holds live epoch context and publishes snapshots at lifecycle events."""
+
+    def __init__(
+        self,
+        publisher: Optional[SiteDashboardPublisher],
+        *,
+        epoch: int,
+        k: int,
+        max_wait_blocks: int,
+        base_sha256: Optional[str],
+        state_db: Any = None,
+        min_interval_s: float = 25.0,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self.publisher = publisher
+        self.epoch = int(epoch)
+        self.k = int(k)
+        self.max_wait_blocks = int(max_wait_blocks)
+        self.base_sha256 = base_sha256
+        self.state_db = state_db
+        self.min_interval_s = float(min_interval_s)
+        self.log = log
+        self.progress = EvalProgress()
+        self.progress.reset(self.epoch)
+        self.default_workers = 0
+        self.default_eval: tuple = (None, None)
+
+        self.status = "collecting"
+        self.start_block: Optional[int] = None
+        self.current_block: Optional[int] = None
+        self.close_block: Optional[int] = None
+        self.closed_by: Optional[str] = None
+        self.commitments: list[Any] = []
+        self._last_pub = 0.0
+        self._last_count: Optional[int] = None
+        self._lock = threading.RLock()
+
+    def set_eval_defaults(self, *, workers: int, eval_seqs, eval_seq_len) -> None:
+        """Show configured workers / eval-set size while eval is idle."""
+        self.default_workers = int(workers)
+        self.default_eval = (eval_seqs, eval_seq_len)
+
+    @property
+    def enabled(self) -> bool:
+        return self.publisher is not None
+
+    def _progress_snapshot(self) -> dict[str, Any]:
+        snap = self.progress.snapshot()
+        if not snap.get("total_workers") and self.default_workers:
+            snap["total_workers"] = self.default_workers
+        if snap.get("eval_seqs") is None and self.default_eval[0] is not None:
+            snap["eval_seqs"], snap["eval_seq_len"] = self.default_eval
+        return snap
+
+    def snapshot(self) -> dict[str, Any]:
+        return build_live_dashboard(
+            epoch=self.epoch, k=self.k, max_wait_blocks=self.max_wait_blocks,
+            start_block=self.start_block, current_block=self.current_block,
+            commitments=self.commitments, status=self.status,
+            close_block=self.close_block, closed_by=self.closed_by,
+            base_sha256=self.base_sha256, eval_progress=self._progress_snapshot(),
+            state_db=self.state_db,
+        )
+
+    def publish(self, *, force: bool = True) -> bool:
+        if self.publisher is None:
+            return False
+        try:
+            with self._lock:
+                now = time.monotonic()
+                count = len(self.commitments)
+                if not force and self._last_count == count and (now - self._last_pub) < self.min_interval_s:
+                    return False
+                ok = self.publisher.publish(self.snapshot())
+                self._last_pub = now
+                self._last_count = count
+                return ok
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[dashboard] WARNING: dashboard build failed: {type(exc).__name__}: {exc}")
+            return False
+
+    # lifecycle ------------------------------------------------------------
+    def collecting(self, *, start_block, current_block, commitments, force=False) -> bool:
+        with self._lock:
+            self.status = "collecting"
+            self.start_block = _int(start_block)
+            if current_block is not None:
+                self.current_block = _int(current_block)
+            self.commitments = list(commitments)
+        return self.publish(force=force)
+
+    def closed(self, *, close_block, closed_by, commitments=None, current_block=None) -> bool:
+        with self._lock:
+            self.status = "closed"
+            self.close_block = _int(close_block)
+            self.closed_by = closed_by
+            if commitments is not None:
+                self.commitments = list(commitments)
+            if current_block is not None:
+                self.current_block = _int(current_block)
+        return self.publish(force=True)
+
+    def set_status(self, status: str) -> bool:
+        with self._lock:
+            self.status = status
+        return self.publish(force=True)

@@ -111,8 +111,10 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
   `submissions/epoch_{epoch:04d}/uid_{uid:04d}_{hotkey}.safetensors`
 - **On-chain SHA-256 commitment (finney spec 600):**
   - Pallet / call: `Commitments.set_commitment_to`
-  - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channels 1–4 have
-    `min_burn = 0.20 TAO`, `half_life = 32` targeting ~16 commits/hour;
+  - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channel 1 commit-burn curve:
+    `min_burn = 0.01 TAO`, `max_burn = 10 TAO`, `increase_mult = 1.01`,
+    `half_life = 1300` blocks, so the price drifts smoothly across epochs;
+    channels 2–4 have `min_burn = 0.20 TAO`, `half_life = 32`;
     channel 0 has `min_burn = 0.95 TAO`)
   - Compact payload format: `m1:<epoch>:<sha256_hex_64>:<object_key>`
     (automatically split across up to 3 `Raw128` fields)

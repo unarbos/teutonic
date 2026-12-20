@@ -88,7 +88,10 @@ td small{text-transform:none;display:block;white-space:normal;overflow-wrap:anyw
 tr:hover small{color:inherit}
 #epochs{max-height:154px}
 #progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
-#progress div{height:100%;background:var(--ink);width:0}
+#progress div,#eval-progress div{height:100%;background:var(--ink);width:0;transition:width .6s ease}
+#eval-progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
+#eval-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;font:10px var(--mono);text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+#eval-meta b{color:var(--ink);text-transform:none}
 #cutoff{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;font:10px var(--mono);text-transform:uppercase;color:var(--muted);margin-bottom:8px}
 #cutoff b{color:var(--ink);text-transform:none}
 #mini-loss-chart{cursor:crosshair}
@@ -164,6 +167,11 @@ tr:hover small{color:inherit}
         <table><thead><tr><th>UID</th><th>Commitment</th><th>Block</th><th>Submitted</th><th>Status</th></tr></thead>
         <tbody id="pending"></tbody></table>
       </div>
+    </section>
+    <section id="eval-section">
+      <div class="section-heading"><h2>LOO EVALUATIONS</h2><span id="eval-label"></span></div>
+      <div id="eval-progress" role="progressbar" aria-label="Leave-one-out evaluation progress"><div></div></div>
+      <div id="eval-meta"></div>
     </section>
     <section>
       <div class="section-heading history-heading-bar">
@@ -284,26 +292,67 @@ for (const th of el("columns").cells) {
 }
 
 function renderPending(p) {
-  const quorum = p.n_pending + " / " + show(p.k);
+  const n = p.commitments_count ?? p.n_pending ?? 0;
+  const quorum = n + " / " + show(p.k);
   el("quorum").textContent = quorum;
-  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : " · Quorum ") + quorum;
-  el("progress").firstElementChild.style.width = (p.k ? Math.min(100,100*p.n_pending/p.k) : 0) + "%";
+  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : " · Quorum ") + quorum
+    + (p.status && p.status !== "collecting" ? " · " + label(p.status) : "");
+  el("progress").firstElementChild.style.width = (p.k ? Math.min(100,100*n/p.k) : 0) + "%";
   el("cutoff").replaceChildren();
-  for (const [name,value] of [["Cutoff",label(p.closed_by)],["Start block",p.start_block],
-      ["Close block",p.close_block],["Max wait (blocks)",p.max_wait_blocks],["Base @",p.base_sha256]]) {
+  const cutoffBlock = p.cutoff_block ?? (p.start_block != null && p.max_wait_blocks != null ? p.start_block + p.max_wait_blocks : null);
+  const items = [["Cutoff",label(p.closed_by)],["Start block",p.start_block]];
+  if ("current_block" in p) items.push(["Current block",p.current_block]);
+  items.push(["Close block",p.close_block]);
+  if (cutoffBlock != null && "current_block" in p) items.push(["Cutoff block",cutoffBlock]);
+  items.push(["Max wait (blocks)",p.max_wait_blocks],["Base @",p.base_checkpoint_sha256 ?? p.base_sha256]);
+  for (const [name,value] of items) {
     const item = document.createElement("span"), b = document.createElement("b");
     if (name === "Base @") hash(b,value);
     else b.textContent = show(value);
     item.append(name+" ",b);
     el("cutoff").append(item);
   }
-  table("pending",p.commitments,(tr,r) => {
+  table("pending",p.commitments || [],(tr,r) => {
     cell(tr,r.uid);
     hash(cell(tr),r.commitment);
     cell(tr,r.block);
     cell(tr,r.submitted_at);
     cell(tr,label(r.status),"verdict");
   },"NO PENDING COMMITMENTS");
+}
+
+function fmtElapsed(sec) {
+  if (sec == null) return "--";
+  sec = Math.max(0, Math.round(sec));
+  const m = Math.floor(sec/60), r = sec % 60;
+  return m ? m + "m " + String(r).padStart(2,"0") + "s" : r + "s";
+}
+function renderEval(e, p) {
+  e = e || {};
+  const status = e.status || "idle";
+  const done = e.completed || 0, total = e.total || 0;
+  const epoch = e.epoch ?? (p ? p.epoch : null);
+  let head;
+  if (status === "idle") head = "Epoch " + show(epoch) + " · Idle";
+  else if (status === "preparing") head = "Epoch " + show(epoch) + " · Preparing";
+  else head = "Epoch " + show(epoch) + " · " + label(status) + " · Pass " + done + " / " + total;
+  el("eval-label").textContent = head;
+  el("eval-progress").firstElementChild.style.width = (total ? Math.min(100,100*done/total) : 0) + "%";
+  el("eval-progress").setAttribute("aria-valuenow", done);
+  el("eval-progress").setAttribute("aria-valuemax", total);
+  el("eval-meta").replaceChildren();
+  const workers = e.total_workers ? e.total_workers + "× B300" : "--";
+  const evalSet = e.eval_seqs && e.eval_seq_len ? e.eval_seqs + "×" + e.eval_seq_len : "--";
+  const running = (e.running_labels || []).join(", ");
+  const items = [["Workers",workers],["Eval set",evalSet],["Status",label(status)],
+    ["Active passes", status === "evaluating" ? (e.active_workers ?? 0) : 0],["Elapsed",fmtElapsed(e.elapsed_s)]];
+  if (running) items.push(["Running", running]);
+  for (const [name,value] of items) {
+    const item = document.createElement("span"), b = document.createElement("b");
+    b.textContent = show(value);
+    item.append(name+" ",b);
+    el("eval-meta").append(item);
+  }
 }
 
 const chart = el("mini-loss-chart"), tip = el("mini-loss-tip");
@@ -447,6 +496,7 @@ function render() {
     cell(tr,label(r.closed_by));
   });
   renderPending(data.pending);
+  renderEval(data.eval_progress, data.pending);
   const selected = epochFilter.value;
   epochFilter.replaceChildren(new Option("ALL EPOCHS",""));
   for (const r of data.epochs) epochFilter.add(new Option("EPOCH "+r.epoch,r.epoch));
@@ -456,7 +506,7 @@ function render() {
 }
 async function refresh() {
   try {
-    const response = await fetch("{{DATA_URL}}",{cache:"no-store"});
+    const response = await fetch("{{DATA_URL}}?t=" + Date.now(),{cache:"no-store"});
     if (!response.ok) throw Error(response.status);
     const snapshot = await response.json();
     if (!data || snapshot.generated_at !== data.generated_at) {

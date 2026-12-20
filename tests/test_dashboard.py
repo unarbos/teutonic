@@ -96,7 +96,7 @@ run_trial(TrialConfig(mode="cpu-smoke", epochs=3, miners=6, out_dir=sys.argv[1])
         "EPOCH-BY-EPOCH LOSS CURVE",
         "PENDING COMMITMENTS",
         "COMMITMENT HISTORY",
-        'fetch("./dashboard.json"',
+        'fetch("./dashboard.json?t=" + Date.now()',
         "no-store",
         "8000",
     ):
