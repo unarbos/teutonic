@@ -1,0 +1,666 @@
+"""Public teutonic-text R2 dataset sampler and offline fallback (SPEC.md section 7).
+
+Reads the public teutonic-text manifest, fetches `.documents.npy` shard indexes,
+performs HTTP Range GETs on `.utf8` shards with SHA256 verification and strict
+UTF-8 decoding, tokenizes with the pinned tokenizer, and deterministically samples
+disjoint per-miner train slices and fresh per-epoch eval slices.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import pickle
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+from urllib.parse import urljoin
+
+import numpy as np
+
+from teutonic_m1 import config
+
+DEFAULT_USER_AGENT = "teutonic-m1/0.0.1"
+
+
+@dataclass(frozen=True)
+class ShardPair:
+    """Paired `.documents.npy` index and `.utf8` text shard from manifest.json."""
+
+    dataset: str
+    category: str
+    shard_id: int
+    index_path: str
+    index_sha256: str
+    text_path: str
+    text_sha256: str
+    document_count: int
+
+
+@dataclass
+class EpochData:
+    """Tokenized disjoint miner training slices and eval slice for one epoch."""
+
+    epoch: int
+    seed: int
+    seq_len: int
+    miner_train: dict[int, np.ndarray]  # uid -> int64 array [n_seqs, seq_len]
+    eval_tokens: np.ndarray  # int64 array [n_eval_seqs, seq_len]
+    source: str = "r2"  # "r2" or "offline"
+    doc_ids: dict[str, list[str]] = field(default_factory=dict)
+
+    def eval_token_lists(self) -> list[list[int]]:
+        """Return eval sequences as list[list[int]] for contracts.Scorer."""
+        return self.eval_tokens.tolist()
+
+    def miner_train_lists(self, uid: int) -> list[list[int]]:
+        """Return a miner's training sequences as list[list[int]]."""
+        return self.miner_train[uid].tolist()
+
+
+class SimpleByteTokenizer:
+    """Deterministic offline byte-level tokenizer for CPU unit tests.
+
+    Maps UTF-8 bytes to token IDs in ``[0, vocab_size - 1]`` with a dedicated
+    ``eos_token_id`` so tiny-vocab models can train and evaluate without
+    downloading HuggingFace tokenizer files.
+    """
+
+    def __init__(self, vocab_size: int = 260, eos_token_id: int = 256) -> None:
+        if vocab_size < 4:
+            raise ValueError("vocab_size must be >= 4")
+        self.vocab_size = int(vocab_size)
+        self.eos_token_id = int(eos_token_id % vocab_size)
+        self._byte_mod = max(1, self.vocab_size - 1)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        raw = text.encode("utf-8", errors="strict")
+        out: list[int] = []
+        for b in raw:
+            tok = b % self._byte_mod
+            if tok >= self.eos_token_id:
+                tok += 1
+            if tok >= self.vocab_size:
+                tok = 0
+            out.append(tok)
+        return out
+
+
+def _derive_seed(*parts: Any) -> int:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(str(p).encode("utf-8"))
+        h.update(b"\x00")
+    return int.from_bytes(h.digest()[:8], "little")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _base_url_from_manifest(manifest_url: str) -> str:
+    if manifest_url.endswith("/"):
+        return manifest_url
+    return manifest_url.rsplit("/", 1)[0] + "/"
+
+
+def load_pinned_tokenizer(
+    cache_dir: Optional[str | Path] = None,
+    repo: str = config.TOKENIZER_REPO,
+    revision: str = config.TOKENIZER_REVISION,
+) -> Any:
+    """Lazily load and cache the pinned HF tokenizer."""
+    from transformers import AutoTokenizer
+
+    kwargs: dict[str, Any] = {
+        "revision": revision,
+        "trust_remote_code": False,
+    }
+    if cache_dir is not None:
+        tok_dir = Path(cache_dir) / "tokenizer"
+        tok_dir.mkdir(parents=True, exist_ok=True)
+        kwargs["cache_dir"] = str(tok_dir)
+    return AutoTokenizer.from_pretrained(repo, **kwargs)
+
+
+def parse_manifest_shard_pairs(manifest: dict[str, Any]) -> list[ShardPair]:
+    """Extract sorted paired (index, text) shards from a teutonic-text manifest."""
+    objects = manifest.get("objects", [])
+    text_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
+    index_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
+
+    for obj in objects:
+        role = obj.get("role")
+        if role not in ("text", "index"):
+            continue
+        key = (
+            str(obj.get("dataset", "")),
+            str(obj.get("category", "")),
+            int(obj.get("shard_id", 0)),
+        )
+        if role == "text":
+            text_by_key[key] = obj
+        else:
+            index_by_key[key] = obj
+
+    pairs: list[ShardPair] = []
+    for key in sorted(index_by_key.keys()):
+        if key not in text_by_key:
+            continue
+        idx_obj = index_by_key[key]
+        txt_obj = text_by_key[key]
+        doc_count = int(idx_obj.get("document_count", txt_obj.get("document_count", 0)))
+        if doc_count <= 0:
+            continue
+        pairs.append(
+            ShardPair(
+                dataset=key[0],
+                category=key[1],
+                shard_id=key[2],
+                index_path=str(idx_obj["path"]),
+                index_sha256=str(idx_obj.get("sha256", "")),
+                text_path=str(txt_obj["path"]),
+                text_sha256=str(txt_obj.get("sha256", "")),
+                document_count=doc_count,
+            )
+        )
+    return pairs
+
+
+class TeutonicR2Client:
+    """HTTP + local-cache client for public teutonic-text R2 shards."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        manifest_url: str = config.DATASET_MANIFEST_URL,
+        session: Optional[Any] = None,
+        timeout: float = 60.0,
+        verify_sha256: bool = True,
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_url = manifest_url
+        self.base_url = _base_url_from_manifest(manifest_url)
+        self.timeout = float(timeout)
+        self.verify_sha256 = bool(verify_sha256)
+        self._session = session
+        self._shard_pairs: Optional[list[ShardPair]] = None
+        self._index_cache: dict[str, np.ndarray] = {}
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            import requests
+
+            s = requests.Session()
+            s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+            self._session = s
+        return self._session
+
+    def _manifest_cache_key(self) -> str:
+        return _sha256_hex(self.manifest_url.encode("utf-8"))[:16]
+
+    def load_shard_pairs(self) -> list[ShardPair]:
+        """Load (and locally cache) paired index/text shards from manifest.json."""
+        if self._shard_pairs is not None:
+            return self._shard_pairs
+
+        key = self._manifest_cache_key()
+        manifest_path = self.cache_dir / f"manifest_{key}.json"
+        pairs_cache = self.cache_dir / f"shard_pairs_{key}.pkl"
+
+        if pairs_cache.exists() and manifest_path.exists():
+            if pairs_cache.stat().st_mtime >= manifest_path.stat().st_mtime:
+                with pairs_cache.open("rb") as f:
+                    cached = pickle.load(f)
+                self._shard_pairs = cached
+                return cached
+
+        if not manifest_path.exists():
+            if os.path.exists(self.manifest_url):
+                raw = Path(self.manifest_url).read_bytes()
+                _atomic_write_bytes(manifest_path, raw)
+            else:
+                resp = self._get_session().get(
+                    self.manifest_url, timeout=self.timeout, stream=True
+                )
+                resp.raise_for_status()
+                tmp = manifest_path.with_suffix(f".json.tmp.{os.getpid()}")
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                with tmp.open("wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                os.replace(tmp, manifest_path)
+
+        with manifest_path.open("rb") as f:
+            manifest = json.load(f)
+
+        pairs = parse_manifest_shard_pairs(manifest)
+        if not pairs:
+            raise ValueError(f"No valid (index, text) shard pairs found in {self.manifest_url}")
+
+        tmp_pkl = pairs_cache.with_suffix(f".pkl.tmp.{os.getpid()}")
+        with tmp_pkl.open("wb") as f:
+            pickle.dump(pairs, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_pkl, pairs_cache)
+
+        self._shard_pairs = pairs
+        return pairs
+
+    def load_index(self, shard: ShardPair) -> np.ndarray:
+        """Fetch (or read from cache), verify SHA256, and load `.documents.npy`."""
+        if shard.index_path in self._index_cache:
+            return self._index_cache[shard.index_path]
+
+        local_path = self.cache_dir / "indexes" / shard.index_path
+        if local_path.exists():
+            raw = local_path.read_bytes()
+            if self.verify_sha256 and shard.index_sha256:
+                if _sha256_hex(raw) != shard.index_sha256:
+                    raw = b""  # force re-download if corrupted
+        else:
+            raw = b""
+
+        if not raw:
+            url = urljoin(self.base_url, shard.index_path)
+            resp = self._get_session().get(url, timeout=self.timeout)
+            resp.raise_for_status()
+            raw = resp.content
+            if self.verify_sha256 and shard.index_sha256:
+                actual = _sha256_hex(raw)
+                if actual != shard.index_sha256:
+                    raise ValueError(
+                        f"Index SHA256 mismatch for {shard.index_path}: "
+                        f"expected {shard.index_sha256}, got {actual}"
+                    )
+            _atomic_write_bytes(local_path, raw)
+
+        arr = np.load(io.BytesIO(raw), allow_pickle=False)
+        self._index_cache[shard.index_path] = arr
+        return arr
+
+    def fetch_document(self, shard: ShardPair, doc_idx: int) -> tuple[str, str]:
+        """Fetch one document via HTTP Range GET, verify SHA256, and strict UTF-8 decode.
+
+        Returns ``(doc_id_hex, decoded_text)``.
+        """
+        index_arr = self.load_index(shard)
+        row = index_arr[doc_idx]
+        byte_offset = int(row["byte_offset"])
+        byte_length = int(row["byte_length"])
+
+        names = index_arr.dtype.names or ()
+        if "doc_id" in names:
+            doc_id_val = row["doc_id"]
+            doc_id_hex = (
+                bytes(doc_id_val).hex()
+                if isinstance(doc_id_val, (bytes, bytearray, np.bytes_, np.void))
+                else str(doc_id_val)
+            )
+        else:
+            doc_id_hex = f"{shard.dataset}/{shard.category}/{shard.shard_id}:{doc_idx}"
+
+        expected_sha_hex = ""
+        if "text_sha256" in names:
+            sha_bytes = bytes(row["text_sha256"])
+            if any(sha_bytes):
+                expected_sha_hex = sha_bytes.hex()
+
+        if byte_length == 0:
+            if self.verify_sha256 and expected_sha_hex:
+                actual = _sha256_hex(b"")
+                if actual != expected_sha_hex:
+                    raise ValueError(
+                        f"Document SHA256 mismatch for {shard.text_path}[{doc_idx}]: "
+                        f"expected {expected_sha_hex}, got {actual}"
+                    )
+            return doc_id_hex, ""
+
+        doc_cache_path = (
+            self.cache_dir
+            / "docs"
+            / _sha256_hex(shard.text_path.encode("utf-8"))[:16]
+            / f"{doc_idx}_{byte_offset}_{byte_length}.utf8"
+        )
+        raw: Optional[bytes] = None
+        if doc_cache_path.exists():
+            cached_raw = doc_cache_path.read_bytes()
+            if len(cached_raw) == byte_length and (
+                not (self.verify_sha256 and expected_sha_hex)
+                or _sha256_hex(cached_raw) == expected_sha_hex
+            ):
+                raw = cached_raw
+
+        if raw is None:
+            url = urljoin(self.base_url, shard.text_path)
+            range_header = f"bytes={byte_offset}-{byte_offset + byte_length - 1}"
+            resp = self._get_session().get(
+                url, headers={"Range": range_header}, timeout=self.timeout
+            )
+            resp.raise_for_status()
+            if resp.status_code == 206:
+                raw = resp.content
+            elif resp.status_code == 200:
+                if len(resp.content) == byte_length:
+                    raw = resp.content
+                elif len(resp.content) >= byte_offset + byte_length:
+                    raw = resp.content[byte_offset : byte_offset + byte_length]
+                else:
+                    raise ValueError(
+                        f"Unexpected 200 body length {len(resp.content)} for range "
+                        f"{byte_offset}+{byte_length} on {shard.text_path}"
+                    )
+            else:
+                raise ValueError(
+                    f"Unexpected HTTP status {resp.status_code} for Range GET {shard.text_path}"
+                )
+
+            if len(raw) != byte_length:
+                raise ValueError(
+                    f"Range GET length mismatch for {shard.text_path}[{doc_idx}]: "
+                    f"expected {byte_length}, got {len(raw)}"
+                )
+
+            if self.verify_sha256 and expected_sha_hex:
+                actual = _sha256_hex(raw)
+                if actual != expected_sha_hex:
+                    raise ValueError(
+                        f"Document SHA256 mismatch for {shard.text_path}[{doc_idx}]: "
+                        f"expected {expected_sha_hex}, got {actual}"
+                    )
+
+            _atomic_write_bytes(doc_cache_path, raw)
+
+        text = raw.decode("utf-8", errors="strict")
+        return doc_id_hex, text
+
+
+def build_offline_fixture_documents(n_docs: int = 512) -> list[str]:
+    """Generate deterministic, distinct synthetic corpus documents for offline tests."""
+    templates = [
+        (
+            "Document {i}: In linear algebra, a rank-{r} matrix update B @ A adds a "
+            "low-rank perturbation to weight matrix W of dimension {d}x{d}. "
+            "When scaled by alpha/r = {a}/{r}, the spectral norm remains bounded."
+        ),
+        (
+            "def compute_metric_{i}(xs: list[float]) -> float:\n"
+            "    total = 0.0\n"
+            "    for idx, val in enumerate(xs):\n"
+            "        total += (val + {r}) / (idx + 1)\n"
+            "    return total / max(1, len(xs))\n"
+        ),
+        (
+            "Problem {i}: Evaluate the sum S = sum_{{k=1}}^{{{n}}} (k^2 + {r}*k). "
+            "Using the closed-form identities for consecutive integers, "
+            "S = {n}*({n}+1)*(2*{n}+1)/6 + {r}*{n}*({n}+1)/2."
+        ),
+        (
+            "Note {i}: Teutonic Mechanism 1 evaluates encrypted LoRA adapters after "
+            "quorum commitment. Each epoch draws fresh public evaluation slices "
+            "disjoint from miner training slices to measure generalization."
+        ),
+    ]
+    docs: list[str] = []
+    for i in range(n_docs):
+        tmpl = templates[i % len(templates)]
+        body = tmpl.format(i=i, r=(i % 16) + 1, d=64 * ((i % 8) + 1), a=(i % 32) + 2, n=(i % 50) + 5)
+        # Repeat a few variations so each document has plenty of tokens for chunking
+        docs.append(f"{body}\nSection {i}-A: {body}\nSection {i}-B: {body}\n")
+    return docs
+
+
+class EpochSampler:
+    """Deterministic epoch sampler over public teutonic-text R2 or offline fixtures."""
+
+    def __init__(
+        self,
+        seed: int = 0,
+        cache_dir: str | Path = ".teutonic_cache",
+        *,
+        manifest_url: str = config.DATASET_MANIFEST_URL,
+        offline: bool = False,
+        offline_texts: Optional[Sequence[str]] = None,
+        tokenizer: Optional[Any] = None,
+        eos_token_id: Optional[int] = None,
+        session: Optional[Any] = None,
+        verify_sha256: bool = True,
+        cache_epochs: bool = True,
+    ) -> None:
+        self.seed = int(seed)
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_url = manifest_url
+        self.offline = bool(offline or offline_texts is not None)
+        self._offline_texts: Optional[list[str]] = (
+            list(offline_texts) if offline_texts is not None else None
+        )
+        self._tokenizer = tokenizer
+        self._eos_token_id = eos_token_id
+        self.cache_epochs = bool(cache_epochs)
+        self._client: Optional[TeutonicR2Client] = None
+        if not self.offline:
+            self._client = TeutonicR2Client(
+                cache_dir=self.cache_dir,
+                manifest_url=manifest_url,
+                session=session,
+                verify_sha256=verify_sha256,
+            )
+
+    def _get_tokenizer(self) -> Any:
+        if self._tokenizer is None:
+            if self.offline:
+                self._tokenizer = SimpleByteTokenizer()
+            else:
+                self._tokenizer = load_pinned_tokenizer(cache_dir=self.cache_dir)
+        return self._tokenizer
+
+    def _get_eos_token_id(self) -> int:
+        if self._eos_token_id is not None:
+            return int(self._eos_token_id)
+        tok = self._get_tokenizer()
+        eos = getattr(tok, "eos_token_id", None)
+        if eos is not None:
+            return int(eos)
+        return int(config.EOS_TOKEN_ID)
+
+    def _encode_doc(self, text: str) -> list[int]:
+        tok = self._get_tokenizer()
+        if callable(tok) and not hasattr(tok, "encode"):
+            ids = list(tok(text))
+        else:
+            ids = list(tok.encode(text, add_special_tokens=False))
+        ids.append(self._get_eos_token_id())
+        return ids
+
+    def _epoch_cache_path(
+        self,
+        epoch: int,
+        n_miners: int,
+        train_tokens_per_miner: int,
+        eval_tokens: int,
+        seq_len: int,
+    ) -> Path:
+        mode_tag = "offline" if self.offline else _sha256_hex(self.manifest_url.encode("utf-8"))[:12]
+        name = (
+            f"epoch_{epoch}_seed_{self.seed}_m{n_miners}_"
+            f"tr{train_tokens_per_miner}_ev{eval_tokens}_sl{seq_len}_{mode_tag}.npz"
+        )
+        return self.cache_dir / "epochs" / name
+
+    def _draw_slice_r2(
+        self,
+        rng: np.random.Generator,
+        shards: list[ShardPair],
+        used_docs: set[tuple[int, int]],
+        target_tokens: int,
+        seq_len: int,
+    ) -> tuple[np.ndarray, list[str]]:
+        assert self._client is not None
+        n_seqs = max(1, target_tokens // seq_len)
+        needed = n_seqs * seq_len
+        buf: list[int] = []
+        picked_ids: list[str] = []
+
+        max_attempts = max(1000, needed // 4 + 200)
+        attempts = 0
+        while len(buf) < needed and attempts < max_attempts:
+            attempts += 1
+            shard_idx = int(rng.integers(0, len(shards)))
+            shard = shards[shard_idx]
+            doc_idx = int(rng.integers(0, shard.document_count))
+            key = (shard_idx, doc_idx)
+            if key in used_docs:
+                continue
+            used_docs.add(key)
+            doc_id_hex, text = self._client.fetch_document(shard, doc_idx)
+            toks = self._encode_doc(text)
+            if toks:
+                buf.extend(toks)
+                picked_ids.append(doc_id_hex)
+
+        if len(buf) < needed:
+            raise RuntimeError(
+                f"Exhausted sampling attempts ({max_attempts}) with only {len(buf)}/{needed} tokens"
+            )
+
+        arr = np.asarray(buf[:needed], dtype=np.int64).reshape(n_seqs, seq_len)
+        return arr, picked_ids
+
+    def _draw_slice_offline(
+        self,
+        rng: np.random.Generator,
+        docs: list[str],
+        perm: np.ndarray,
+        cursor: list[int],
+        target_tokens: int,
+        seq_len: int,
+    ) -> tuple[np.ndarray, list[str]]:
+        n_seqs = max(1, target_tokens // seq_len)
+        needed = n_seqs * seq_len
+        buf: list[int] = []
+        picked_ids: list[str] = []
+
+        while len(buf) < needed:
+            if cursor[0] >= len(perm):
+                raise RuntimeError(
+                    f"Offline corpus exhausted ({len(docs)} docs) before collecting {needed} "
+                    f"disjoint tokens; provide more offline_texts or smaller token counts."
+                )
+            doc_idx = int(perm[cursor[0]])
+            cursor[0] += 1
+            toks = self._encode_doc(docs[doc_idx])
+            if toks:
+                buf.extend(toks)
+                picked_ids.append(f"offline:{doc_idx}")
+
+        arr = np.asarray(buf[:needed], dtype=np.int64).reshape(n_seqs, seq_len)
+        return arr, picked_ids
+
+    def sample_epoch(
+        self,
+        epoch: int,
+        n_miners: int,
+        train_tokens_per_miner: int,
+        eval_tokens: int,
+        seq_len: int,
+    ) -> EpochData:
+        """Deterministically sample disjoint miner train slices and an eval slice."""
+        if n_miners < 0:
+            raise ValueError("n_miners must be >= 0")
+        if seq_len <= 0:
+            raise ValueError("seq_len must be > 0")
+        if train_tokens_per_miner <= 0 or eval_tokens <= 0:
+            raise ValueError("train_tokens_per_miner and eval_tokens must be > 0")
+
+        cache_path = self._epoch_cache_path(
+            epoch, n_miners, train_tokens_per_miner, eval_tokens, seq_len
+        )
+        if self.cache_epochs and cache_path.exists():
+            with np.load(cache_path, allow_pickle=False) as z:
+                miner_train = {uid: z[f"miner_{uid}"] for uid in range(n_miners)}
+                eval_arr = z["eval_tokens"]
+                meta = json.loads(bytes(z["meta_json"]).decode("utf-8"))
+                return EpochData(
+                    epoch=epoch,
+                    seed=self.seed,
+                    seq_len=seq_len,
+                    miner_train=miner_train,
+                    eval_tokens=eval_arr,
+                    source=meta["source"],
+                    doc_ids=meta["doc_ids"],
+                )
+
+        rng = np.random.default_rng(_derive_seed(self.seed, epoch))
+        miner_train: dict[int, np.ndarray] = {}
+        doc_ids: dict[str, list[str]] = {}
+
+        if self.offline:
+            docs = (
+                self._offline_texts
+                if self._offline_texts is not None
+                else build_offline_fixture_documents(n_docs=max(512, (n_miners + 2) * 32))
+            )
+            perm = rng.permutation(len(docs))
+            cursor = [0]
+            eval_arr, eval_ids = self._draw_slice_offline(
+                rng, docs, perm, cursor, eval_tokens, seq_len
+            )
+            doc_ids["eval"] = eval_ids
+            for uid in range(n_miners):
+                arr, ids = self._draw_slice_offline(
+                    rng, docs, perm, cursor, train_tokens_per_miner, seq_len
+                )
+                miner_train[uid] = arr
+                doc_ids[f"miner_{uid}"] = ids
+            source = "offline"
+        else:
+            assert self._client is not None
+            shards = self._client.load_shard_pairs()
+            used_docs: set[tuple[int, int]] = set()
+            eval_arr, eval_ids = self._draw_slice_r2(
+                rng, shards, used_docs, eval_tokens, seq_len
+            )
+            doc_ids["eval"] = eval_ids
+            for uid in range(n_miners):
+                arr, ids = self._draw_slice_r2(
+                    rng, shards, used_docs, train_tokens_per_miner, seq_len
+                )
+                miner_train[uid] = arr
+                doc_ids[f"miner_{uid}"] = ids
+            source = "r2"
+
+        result = EpochData(
+            epoch=epoch,
+            seed=self.seed,
+            seq_len=seq_len,
+            miner_train=miner_train,
+            eval_tokens=eval_arr,
+            source=source,
+            doc_ids=doc_ids,
+        )
+
+        if self.cache_epochs:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_bytes = json.dumps({"source": source, "doc_ids": doc_ids}).encode("utf-8")
+            save_dict: dict[str, Any] = {
+                "eval_tokens": eval_arr,
+                "meta_json": np.frombuffer(meta_bytes, dtype=np.uint8),
+            }
+            for uid, arr in miner_train.items():
+                save_dict[f"miner_{uid}"] = arr
+            tmp_npz = cache_path.with_suffix(f".tmp.{os.getpid()}.npz")
+            np.savez(tmp_npz, **save_dict)
+            os.replace(tmp_npz, cache_path)
+
+        return result
