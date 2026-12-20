@@ -1322,14 +1322,16 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         def _target_epochs() -> list[int]:
             if args.epoch is not None:
                 return [args.epoch, args.epoch + 1] if args.also_next else [args.epoch]
+            # Active epoch = lowest epoch not yet "published", exactly like validator-loop.sh
+            # (epoch=0; while status == published: epoch++). Do NOT use max(epoch) over all rows:
+            # publishing epoch N+1 calls ensure_epoch(), which inserts an "open" row with
+            # start_block NULL for N+1, so max(rows) would advance by one on every refresh tick
+            # and create runaway phantom epochs.
             active = 0
             if state_db is not None:
-                rows = state_db.list_epochs()
-                if rows:
-                    last_row = max(rows, key=lambda r: int(r["epoch"]))
-                    active = int(last_row["epoch"])
-                    if last_row.get("status") == "published":
-                        active += 1
+                status_by_epoch = {int(r["epoch"]): r.get("status") for r in state_db.list_epochs()}
+                while status_by_epoch.get(active) == "published":
+                    active += 1
             return [active, active + 1]
 
         last_hotkeys: dict[int, str] = {}
