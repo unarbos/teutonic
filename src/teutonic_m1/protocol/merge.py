@@ -1,0 +1,331 @@
+"""Deterministic FP32 LoRA merge into a base checkpoint + canonical JSON manifest."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Union
+
+from teutonic_m1 import config
+from teutonic_m1.contracts import MergeManifest, MinerScore
+from teutonic_m1.protocol.crypto import lora_weights_sha256
+
+
+def checkpoint_sha256(model_dir: Union[str, Path]) -> str:
+    """Compute a deterministic SHA-256 over all .safetensors files in model_dir."""
+    root = Path(model_dir)
+    shard_paths = sorted(root.glob("*.safetensors"), key=lambda p: p.name)
+    if not shard_paths:
+        raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
+    h = hashlib.sha256()
+    for sp in shard_paths:
+        h.update(sp.name.encode("utf-8"))
+        h.update(b"\0")
+        with open(sp, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_json_dumps(obj: Any, *, float_precision: int = 12) -> str:
+    """Serialize obj to canonical JSON with sorted keys and fixed float formatting."""
+    fmt = f"{{:.{float_precision}f}}"
+
+    def _emit(val: Any, indent_level: int) -> str:
+        if val is None:
+            return "null"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, int):
+            return str(val)
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return "null"
+            # Normalize -0.0 to 0.0
+            if val == 0.0:
+                val = 0.0
+            return fmt.format(val)
+        if isinstance(val, str):
+            return json.dumps(val, ensure_ascii=True)
+        if isinstance(val, (list, tuple)):
+            if not val:
+                return "[]"
+            pad = "  " * (indent_level + 1)
+            close_pad = "  " * indent_level
+            items = [f"{pad}{_emit(v, indent_level + 1)}" for v in val]
+            return "[\n" + ",\n".join(items) + f"\n{close_pad}]"
+        if isinstance(val, dict):
+            if not val:
+                return "{}"
+            pad = "  " * (indent_level + 1)
+            close_pad = "  " * indent_level
+            items = [
+                f"{pad}{json.dumps(str(k), ensure_ascii=True)}: {_emit(val[k], indent_level + 1)}"
+                for k in sorted(val.keys(), key=str)
+            ]
+            return "{\n" + ",\n".join(items) + f"\n{close_pad}" + "}"
+        raise TypeError(f"Unsupported type for canonical JSON: {type(val)!r}")
+
+    return _emit(obj, 0) + "\n"
+
+
+def _lora_prefix_to_base_key(prefix: str, base_keys: set[str]) -> Optional[str]:
+    """Map a PEFT LoRA module prefix to the matching base checkpoint weight key."""
+    stripped = prefix
+    if stripped.startswith("base_model.model."):
+        stripped = stripped[len("base_model.model.") :]
+
+    candidates = [
+        f"{stripped}.weight",
+        f"model.{stripped}.weight",
+    ]
+    if stripped.startswith("model."):
+        candidates.append(f"{stripped[len('model.'):]}.weight")
+
+    for cand in candidates:
+        if cand in base_keys:
+            return cand
+    return None
+
+
+@dataclass
+class _AdapterSpec:
+    adapter_dir: str
+    adapter_sha256: str
+    weight: float
+    scale: float
+
+
+def _load_adapter_spec(adapter_dir: str, weight: float) -> _AdapterSpec:
+    cfg_path = Path(adapter_dir) / config.ADAPTER_CONFIG_FILE
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    r = float(cfg["r"])
+    alpha = float(cfg.get("lora_alpha", r))
+    sha = lora_weights_sha256(adapter_dir)
+    return _AdapterSpec(
+        adapter_dir=str(adapter_dir),
+        adapter_sha256=sha,
+        weight=float(weight),
+        scale=alpha / r,
+    )
+
+
+def _compute_merged_lora_sha256(specs: list[_AdapterSpec]) -> Optional[str]:
+    active = [s for s in specs if s.weight != 0.0]
+    if not active:
+        return None
+    h = hashlib.sha256()
+    for s in sorted(active, key=lambda x: (x.adapter_sha256, x.adapter_dir)):
+        h.update(f"{s.adapter_sha256}:{s.weight:.12f}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def merge_loras(
+    base_dir: Union[str, Path],
+    weighted: list[tuple[str, float]],
+    out_dir: Union[str, Path],
+    epoch: int,
+    *,
+    scores: Optional[list[MinerScore]] = None,
+    adapter_by_uid: Optional[dict[int, str]] = None,
+    output_dtype: str = "bfloat16",
+    manifest_filename: str = "merge_manifest.json",
+) -> MergeManifest:
+    """Deterministically merge weighted LoRA adapters in FP32 into a base checkpoint.
+
+    Computes ``W_new = W_base.fp32 + sum_i w_i * (alpha_i / r_i) * (B_i.fp32 @ A_i.fp32)``
+    in canonical sorted adapter order on CPU, saves weights in ``output_dtype`` (default
+    bf16) safetensors shards, copies non-weight files from ``base_dir``, and writes a
+    canonical JSON manifest.
+
+    Args:
+        base_dir: Base model checkpoint directory containing safetensors shards.
+        weighted: List of ``(adapter_dir, weight)`` tuples.
+        out_dir: Output directory for the merged checkpoint and manifest.
+        epoch: Epoch number recorded in the manifest.
+        scores: Optional list of ``MinerScore`` (used to enrich manifest rankings/Shapley).
+        output_dtype: Target weight dtype (``"bfloat16"`` or ``"float32"`` or ``"float16"``).
+        manifest_filename: Name of canonical JSON manifest written inside ``out_dir``.
+
+    Returns:
+        ``MergeManifest`` describing the merge.
+    """
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    dtype_map = {
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+    }
+    if output_dtype not in dtype_map:
+        raise ValueError(f"Unsupported output_dtype: {output_dtype!r}")
+    target_dtype = dtype_map[output_dtype]
+
+    src_root = Path(base_dir).resolve()
+    dst_root = Path(out_dir).resolve()
+    if src_root == dst_root:
+        raise ValueError("out_dir must be distinct from base_dir")
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    base_sha_before = checkpoint_sha256(src_root)
+
+    # Copy all non-safetensors metadata/tokenizer/config files
+    for item in sorted(src_root.iterdir(), key=lambda p: p.name):
+        if item.suffix == ".safetensors":
+            continue
+        dest_item = dst_root / item.name
+        if item.is_dir():
+            if dest_item.exists():
+                shutil.rmtree(dest_item)
+            shutil.copytree(item, dest_item)
+        elif item.is_file():
+            shutil.copy2(item, dest_item)
+
+    # Load adapter specs and sort canonically for deterministic FP32 summation order
+    specs = [_load_adapter_spec(adir, w) for adir, w in weighted]
+    active_specs = sorted(
+        [s for s in specs if s.weight != 0.0],
+        key=lambda s: (s.adapter_sha256, s.adapter_dir),
+    )
+
+    # Pre-load active adapter tensors on CPU (adapters are tiny compared to base model)
+    loaded_adapters: list[tuple[_AdapterSpec, dict[str, tuple[torch.Tensor, torch.Tensor]]]] = []
+    for spec in active_specs:
+        tensors = load_file(str(Path(spec.adapter_dir) / config.ADAPTER_WEIGHTS_FILE), device="cpu")
+        a_map: dict[str, torch.Tensor] = {}
+        b_map: dict[str, torch.Tensor] = {}
+        for k, t in tensors.items():
+            if k.endswith(".lora_A.weight"):
+                a_map[k[: -len(".lora_A.weight")]] = t
+            elif k.endswith(".lora_B.weight"):
+                b_map[k[: -len(".lora_B.weight")]] = t
+        pairs = {p: (a_map[p], b_map[p]) for p in sorted(a_map.keys()) if p in b_map}
+        loaded_adapters.append((spec, pairs))
+
+    # Process base safetensors shards one at a time in sorted order
+    shard_paths = sorted(src_root.glob("*.safetensors"), key=lambda p: p.name)
+    for shard_path in shard_paths:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            metadata = f.metadata()
+            shard_keys = sorted(f.keys())
+            shard_key_set = set(shard_keys)
+
+            # Build per-base-key list of (spec, A, B) contributions for this shard
+            deltas_for_key: dict[str, list[tuple[_AdapterSpec, torch.Tensor, torch.Tensor]]] = {}
+            for spec, pairs in loaded_adapters:
+                for prefix, (a_t, b_t) in pairs.items():
+                    base_key = _lora_prefix_to_base_key(prefix, shard_key_set)
+                    if base_key is not None:
+                        deltas_for_key.setdefault(base_key, []).append((spec, a_t, b_t))
+
+            out_tensors: dict[str, torch.Tensor] = {}
+            for key in shard_keys:
+                tensor = f.get_tensor(key)
+                contribs = deltas_for_key.get(key)
+                if contribs:
+                    acc = tensor.to(dtype=torch.float32)
+                    for spec, a_t, b_t in contribs:
+                        delta = torch.matmul(
+                            b_t.to(dtype=torch.float32),
+                            a_t.to(dtype=torch.float32),
+                        ) * (spec.weight * spec.scale)
+                        acc = acc + delta
+                    out_tensors[key] = acc.to(dtype=target_dtype).contiguous()
+                else:
+                    out_tensors[key] = tensor.to(dtype=target_dtype).contiguous() if tensor.is_floating_point() else tensor.contiguous()
+
+        save_file(out_tensors, str(dst_root / shard_path.name), metadata=metadata)
+
+    base_sha_after = checkpoint_sha256(dst_root)
+    merged_lora_sha = _compute_merged_lora_sha256(specs)
+
+    # Build manifest entries with rankings, Shapley scores, exact merge weights, and hashes
+    entries: list[dict[str, Any]] = []
+    if scores is not None and adapter_by_uid is not None:
+        weight_by_path = {str(Path(s.adapter_dir).resolve()): s for s in specs}
+        for sc in scores:
+            adir = adapter_by_uid.get(sc.uid)
+            resolved = str(Path(adir).resolve()) if adir is not None else None
+            spec = weight_by_path.get(resolved) if resolved is not None else None
+            sha: Optional[str] = spec.adapter_sha256 if spec is not None else None
+            if sha is None and adir is not None:
+                try:
+                    sha = lora_weights_sha256(adir)
+                except FileNotFoundError:
+                    sha = None
+            entries.append(
+                {
+                    "adapter_dir": adir,
+                    "adapter_sha256": sha,
+                    "individual_loss": sc.individual_loss,
+                    "passed_screen": sc.passed_screen,
+                    "reject_reason": sc.reject_reason,
+                    "shapley": sc.shapley,
+                    "uid": sc.uid,
+                    "weight": spec.weight if spec is not None else 0.0,
+                }
+            )
+    else:
+        score_by_idx: dict[int, MinerScore] = {}
+        if scores is not None and len(scores) == len(specs):
+            for i, sc in enumerate(scores):
+                score_by_idx[i] = sc
+
+        for i, spec in enumerate(specs):
+            sc = score_by_idx.get(i)
+            entries.append(
+                {
+                    "adapter_dir": spec.adapter_dir,
+                    "adapter_sha256": spec.adapter_sha256,
+                    "individual_loss": sc.individual_loss if sc is not None else None,
+                    "passed_screen": sc.passed_screen if sc is not None else None,
+                    "reject_reason": sc.reject_reason if sc is not None else None,
+                    "shapley": sc.shapley if sc is not None else None,
+                    "uid": sc.uid if sc is not None else None,
+                    "weight": spec.weight,
+                }
+            )
+
+    entries.sort(
+        key=lambda e: (
+            -float(e["weight"]),
+            -(float(e["shapley"]) if e["shapley"] is not None else float("-inf")),
+            e["uid"] if e["uid"] is not None else -1,
+            e["adapter_sha256"] or "",
+        )
+    )
+    for rank, entry in enumerate(entries, start=1):
+        entry["rank"] = rank
+
+    manifest = MergeManifest(
+        epoch=epoch,
+        base_sha256_before=base_sha_before,
+        base_sha256_after=base_sha_after,
+        merged_lora_sha256=merged_lora_sha,
+        entries=entries,
+    )
+
+    manifest_payload = {
+        "base_sha256_after": manifest.base_sha256_after,
+        "base_sha256_before": manifest.base_sha256_before,
+        "entries": manifest.entries,
+        "epoch": manifest.epoch,
+        "merged_lora_sha256": manifest.merged_lora_sha256,
+    }
+    (dst_root / manifest_filename).write_text(
+        canonical_json_dumps(manifest_payload),
+        encoding="utf-8",
+    )
+    return manifest
