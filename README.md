@@ -39,3 +39,7 @@ teutonic-validator \
   --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env \
   publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
 ```
+
+## Durable Validator State (SQLite WAL)
+
+Validator epoch boundaries, miner submission verification, pre-signed upload authorization history, eval jobs/retries, and scores/weight publication history are persisted in a local SQLite database in WAL mode (`teutonic_m1.storage.ValidatorStateStore`). Configure it with the validator `--state-db PATH` flag or `TEUTONIC_STATE_DB` (default `/root/state/validator_state.db` as root, otherwise `~/.teutonic_m1/validator_state.db`). After a restart the validator rehydrates epoch state (keeping the original `start_block`) and resumes completed coalition/LOO evals without recomputing them.

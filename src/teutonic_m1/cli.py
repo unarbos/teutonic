@@ -23,6 +23,7 @@ from teutonic_m1.crypto.presigned import (
     load_ed25519_signing_key,
 )
 from teutonic_m1.protocol.loo_lcb import score_epoch_loo_lcb
+from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
     DEFAULT_MAX_SUBMISSION_BYTES,
     DEFAULT_R2_PUBLIC_URL,
@@ -438,6 +439,20 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         default=None,
         help="Private submissions R2 .env file (TEUTONIC_R2_SUBMISSIONS_*)",
     )
+    p.add_argument(
+        "--state-db",
+        type=Path,
+        default=None,
+        help=(
+            "SQLite (WAL) validator state DB path (default: $TEUTONIC_STATE_DB, else "
+            "/root/state/validator_state.db as root or ~/.teutonic_m1/validator_state.db)"
+        ),
+    )
+    p.add_argument(
+        "--no-state-db",
+        action="store_true",
+        help="Disable SQLite validator state persistence",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show live SN3 metagraph, commit burn configs, and active channel commitments")
@@ -471,6 +486,7 @@ def _build_validator_parser() -> argparse.ArgumentParser:
 
     p_w = sub.add_parser("set-weights", help="Convert LOO+LCB scores JSON to u16 weights (burn surplus to UID 0)")
     p_w.add_argument("--scores-json", type=Path, required=True, help="JSON map of {uid: lcb_score}")
+    p_w.add_argument("--epoch", type=int, default=None, help="Epoch to record the weight submission under in --state-db")
     p_w.add_argument("--gain-scale", type=float, default=0.05)
     p_w.add_argument("--burn-uid", type=int, default=BURN_UID)
     p_w.add_argument("--version-key", type=int, default=1)
@@ -494,6 +510,10 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--max-submission-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
     p_ep.add_argument("--lcb-z", type=float, default=2.0)
     p_ep.add_argument("--gain-scale", type=float, default=0.05)
+    p_ep.add_argument(
+        "--eval-max-attempts", type=int, default=3,
+        help="Max attempts per coalition/LOO eval job (counted across restarts) before failing",
+    )
     p_ep.add_argument("--key-uri", default=None)
     p_ep.add_argument("--keyfile", default=None)
     p_ep.add_argument("--dry-run", action="store_true", help="Dry-run set_weights & skip R2 upload")
@@ -515,6 +535,12 @@ def _fetch_hotkeys_by_uid(args: argparse.Namespace, ledger: Optional[FinneyChain
     finally:
         if owns_ledger:
             ledger.close()
+
+
+def _open_state_db(args: argparse.Namespace) -> Optional[ValidatorStateStore]:
+    if getattr(args, "no_state_db", False):
+        return None
+    return ValidatorStateStore(getattr(args, "state_db", None))
 
 
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
@@ -575,6 +601,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "publish-presigned":
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
         submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
+        state_db = _open_state_db(args)
+        if state_db is not None:
+            state_db.ensure_epoch(args.epoch)
 
         last_hotkeys: dict[int, str] = {}
         last_publish_ts = 0.0
@@ -598,6 +627,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     cutoff_utc=args.cutoff_utc,
                     max_bytes=args.max_bytes,
                     max_workers=args.workers,
+                    state_db=state_db,
                 )
                 last_hotkeys = dict(hotkeys)
                 last_publish_ts = now
@@ -618,13 +648,17 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             if args.refresh_interval <= 0.0:
                 break
             time.sleep(args.refresh_interval)
+        if state_db is not None:
+            state_db.close()
         return 0
 
     if args.cmd == "set-weights":
         raw_scores = json.loads(args.scores_json.read_text(encoding="utf-8"))
         lcb_scores = {int(k): float(v) for k, v in raw_scores.items()}
+        state_db = _open_state_db(args) if args.epoch is not None else None
         ledger = FinneyChainLedger(
-            ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel
+            ws_url=args.ws_url, netuid=args.netuid, mecid=args.mecid, channel=args.channel,
+            state_db=state_db,
         )
         try:
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
@@ -636,9 +670,12 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 version_key=args.version_key,
                 use_mechanism_weights=args.mechanism_weights,
                 dry_run=args.dry_run,
+                epoch=args.epoch,
             )
         finally:
             ledger.close()
+            if state_db is not None:
+                state_db.close()
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
@@ -652,6 +689,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         work = args.work_dir.resolve()
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
         submissions_store = R2SubmissionsStore(R2Config.from_submissions_env(args.submissions_r2_env))
+        state_db = _open_state_db(args)
         ledger = FinneyChainLedger(
             ws_url=args.ws_url,
             netuid=args.netuid,
@@ -661,10 +699,23 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             max_wait_blocks=args.max_wait_blocks,
             download_dir=work / "downloads",
             public_dir=work / "published",
+            state_db=state_db,
         )
+        base_sha: Optional[str] = None
         try:
+            resumed = args.epoch in ledger._epochs
             sb = ledger.open_epoch(args.epoch)
-            print(f"[validator] Opened epoch {args.epoch} at block {sb} (k={args.k}, ch={args.channel})", flush=True)
+            if state_db is not None:
+                base_manifest = args.base_checkpoint / "manifest.json"
+                if base_manifest.is_file():
+                    base_sha = sha256_file(base_manifest)
+                    state_db.ensure_epoch(args.epoch, base_checkpoint_sha256=base_sha)
+            print(
+                f"[validator] {'Resumed' if resumed else 'Opened'} epoch {args.epoch} at block {sb} "
+                f"(k={args.k}, ch={args.channel})"
+                + (f" [state_db={state_db.path}, journal_mode={state_db.journal_mode()}]" if state_db else ""),
+                flush=True,
+            )
 
             last_hotkeys: dict[int, str] = {}
             last_presigned_ts = 0.0
@@ -688,6 +739,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         hotkeys_by_uid=mg.hotkeys,
                         expires_in=args.presigned_expires_in,
                         max_bytes=args.max_submission_bytes,
+                        state_db=state_db,
                     )
                     last_hotkeys = dict(mg.hotkeys)
                     last_presigned_ts = now
@@ -716,6 +768,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 flush=True,
             )
 
+            if state_db is not None:
+                state_db.update_epoch(args.epoch, status="evaluating")
+
             if not refs:
                 lcb_scores: dict[int, float] = {}
             else:
@@ -738,6 +793,14 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
+                if state_db is not None:
+                    hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
+                    for uid, reason in rejected.items():
+                        if str(reason).startswith("invalid_adapter"):
+                            state_db.upsert_submission(
+                                args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
+                                verification_status="rejected", rejection_reason=reason,
+                            )
 
                 if not valid_refs:
                     lcb_scores = {}
@@ -745,17 +808,33 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     client = EvalClient(args.eval_server_url, weight_swap=True)
                     n_coal = len(valid_refs)
                     full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
-                    coal_loss = client.loss_coalition(eval_seqs, full_weighted)
+                    full_key = coalition_key_for(r.uid for r in valid_refs)
+                    if state_db is not None:
+                        _, coal_per_doc, resumed_job = state_db.run_eval_job(
+                            args.epoch, "coalition", full_key,
+                            lambda: client.loss_coalition(eval_seqs, full_weighted),
+                            max_attempts=args.eval_max_attempts,
+                        )
+                        if resumed_job:
+                            print(f"[validator] Resumed completed coalition eval {full_key} from state_db", flush=True)
+                    else:
+                        coal_per_doc = client.loss_coalition(eval_seqs, full_weighted).per_seq_nll
 
                     loo_by_uid: dict[int, list[float]] = {}
                     for r in valid_refs:
                         others = [o for o in valid_refs if o.uid != r.uid]
-                        if others:
-                            loo_weighted = [(o.path, 1.0 / len(others)) for o in others]
-                            loo_res = client.loss_coalition(eval_seqs, loo_weighted)
+                        loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
+                        if state_db is not None:
+                            _, loo_per_doc, resumed_job = state_db.run_eval_job(
+                                args.epoch, "loo", f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
+                                lambda lw=loo_weighted: client.loss_coalition(eval_seqs, lw),
+                                max_attempts=args.eval_max_attempts,
+                            )
+                            if resumed_job:
+                                print(f"[validator] Resumed completed LOO eval for uid={r.uid} from state_db", flush=True)
+                            loo_by_uid[r.uid] = loo_per_doc
                         else:
-                            loo_res = client.loss_coalition(eval_seqs, [])
-                        loo_by_uid[r.uid] = loo_res.per_seq_nll
+                            loo_by_uid[r.uid] = client.loss_coalition(eval_seqs, loo_weighted).per_seq_nll
 
                     epoch_res = score_epoch_loo_lcb(
                         [r.uid for r in valid_refs],
@@ -765,6 +844,15 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         gain_scale=args.gain_scale,
                     )
                     lcb_scores = epoch_res.lcb_scores
+                    if state_db is not None:
+                        hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
+                        for uid, mr in epoch_res.results.items():
+                            state_db.upsert_score(
+                                args.epoch, uid, hotkey=hk_by_uid.get(int(uid)),
+                                raw_delta=float(mr.mean_delta), marginal_lcb=float(mr.lcb),
+                                normalized_weight=float(epoch_res.reward_weights.get(uid, 0.0)),
+                                status="computed",
+                            )
 
                     winners = [r for r in valid_refs if epoch_res.reward_weights.get(r.uid, 0.0) > 0.0]
                     if winners:
@@ -780,6 +868,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         )
                         if not args.dry_run:
                             m = public_store.publish_checkpoint(next_ckpt, args.epoch + 1)
+                            if state_db is not None:
+                                state_db.update_epoch(args.epoch, next_checkpoint_sha256=m["checkpoint_sha256"])
                             public_store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
                             public_store.publish_latest_pointer(
                                 current_epoch=args.epoch + 1,
@@ -796,6 +886,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 hotkeys_by_uid=mg_next.hotkeys,
                                 expires_in=args.presigned_expires_in,
                                 max_bytes=args.max_submission_bytes,
+                                state_db=state_db,
                             )
 
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
@@ -805,10 +896,30 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 gain_scale=args.gain_scale,
                 burn_uid=BURN_UID,
                 dry_run=args.dry_run,
+                epoch=args.epoch,
+                hotkeys_by_uid={c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)},
             )
+            if state_db is not None and args.dry_run:
+                dests, ws = wres["dests"], wres["weights"]
+                for uid, w in zip(dests, ws):
+                    state_db.upsert_score(args.epoch, int(uid), weight_u16=int(w))
             print(json.dumps({"epoch": args.epoch, "lcb_scores": lcb_scores, "weights_tx": wres}, indent=2))
+        except BaseException:
+            if state_db is not None:
+                cur = state_db.get_epoch(args.epoch)
+                if (
+                    cur is not None
+                    and cur["status"] != "published"
+                    and ledger.is_closed(args.epoch)
+                ):
+                    # Only a failure after the epoch closed (ingest/eval/publish) marks it failed;
+                    # an interruption while still collecting commitments leaves it resumable as open.
+                    state_db.update_epoch(args.epoch, status="failed")
+            raise
         finally:
             ledger.close()
+            if state_db is not None:
+                state_db.close()
         return 0
 
     return 2

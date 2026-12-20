@@ -177,3 +177,32 @@ teutonic-miner run   --uid <YOUR_UID>   --keyfile ~/.bittensor/wallets/default/h
 # Validator: publish & continuously refresh per-epoch Ed25519-sealed pre-signed PUT URLs
 teutonic-validator   --r2-env /home/box/.secrets/r2-teutonic-mech1.env   --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env   publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
 ```
+
+## Validator State Persistence (SQLite WAL)
+
+The validator persists crash-critical state in a local SQLite database opened in
+WAL mode (`journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=10000`)
+via `teutonic_m1.storage.ValidatorStateStore`:
+
+- `epochs` - epoch lifecycle (`open`, `closed`, `evaluating`, `published`, `failed`) and `start_block` / `close_block` / `close_reason`
+- `miner_submissions` - per-(epoch, uid) commitment, SHA-256 verification status (`pending`, `verified`, `rejected`, `download_failed`) and exact `rejection_reason`
+- `upload_authorizations` - history of every pre-signed URL publish/refresh pass (`issued`, `refreshed`, `skipped` with reason for non-Ed25519 UIDs)
+- `eval_jobs` - coalition and leave-one-out eval jobs (`pending`, `running`, `completed`, `failed`) with attempts, mean loss and per-doc losses
+- `scores_and_weights` - LOO deltas, marginal LCB, normalized/u16 weights and `set_weights` outcome (`tx_hash`, `submitted_block`, `status`, `error`)
+
+Path: `--state-db PATH` (validator flag) > `TEUTONIC_STATE_DB` env var > `/root/state/validator_state.db`
+(when running as root) or `~/.teutonic_m1/validator_state.db`. Use `--no-state-db` to disable.
+
+On startup `FinneyChainLedger` rehydrates epoch boundaries and commitments from the DB, so
+`open_epoch` after a restart is idempotent and keeps the original `start_block`. `run-epoch`
+skips already-`completed` eval jobs on resume and retries failed jobs up to `--eval-max-attempts`
+(default 3, counted across restarts).
+
+```bash
+teutonic-validator --state-db /root/state/validator_state.db \
+  --r2-env /home/box/.secrets/r2-teutonic-mech1.env \
+  --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env \
+  publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
+
+sqlite3 /root/state/validator_state.db 'PRAGMA journal_mode; SELECT status, COUNT(*) FROM upload_authorizations GROUP BY status;'
+```

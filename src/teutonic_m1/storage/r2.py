@@ -890,8 +890,13 @@ def publish_epoch_presigned_urls(
     max_bytes: int = DEFAULT_MAX_SUBMISSION_BYTES,
     content_type: str = "application/octet-stream",
     max_workers: int = 8,
+    state_db: Any = None,
 ) -> dict[str, Any]:
-    """Generate, Ed25519-seal, and publish per-miner pre-signed PUT URLs and epoch manifest."""
+    """Generate, Ed25519-seal, and publish per-miner pre-signed PUT URLs and epoch manifest.
+
+    If `state_db` (a ValidatorStateStore) is given, every issued/refreshed and skipped UID
+    authorization of this publish pass is appended to upload_authorizations.
+    """
     from teutonic_m1.crypto.presigned import PresignedCryptoError, encrypt_presigned_url
 
     generated_at = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
@@ -982,6 +987,9 @@ def publish_epoch_presigned_urls(
         cache_control="no-cache, must-revalidate",
     )
     manifest["manifest_url"] = manifest_url
+    if state_db is not None:
+        state_db.ensure_epoch(int(epoch))
+        state_db.record_presigned_manifest(int(epoch), manifest, manifest_key=manifest_key)
     return manifest
 
 

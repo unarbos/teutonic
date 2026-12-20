@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any, Optional, Union
 from teutonic_m1 import config
 from teutonic_m1.contracts import LoraRef
 from teutonic_m1.protocol.quorum import QuorumError
+from teutonic_m1.storage.state_db import ValidatorStateStore
 from teutonic_m1.storage.r2 import (
     DEFAULT_MAX_SUBMISSION_BYTES,
     R2SubmissionsStore,
@@ -27,6 +29,8 @@ BURN_UID = 0
 MAX_FIELD_BYTES = 128
 MAX_FIELDS = 3
 PAYLOAD_PREFIX = "m1:"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -269,6 +273,7 @@ class FinneyChainLedger:
         download_dir: Optional[Union[str, Path]] = None,
         public_dir: Optional[Union[str, Path]] = None,
         substrate: Any = None,
+        state_db: Optional[ValidatorStateStore] = None,
     ) -> None:
         if k < 1:
             raise ValueError(f"Quorum k must be >= 1, got {k}")
@@ -290,6 +295,97 @@ class FinneyChainLedger:
 
         self._substrate = substrate
         self._epochs: dict[int, _LiveEpochState] = {}
+        self.state_db = state_db
+        if self.state_db is not None:
+            self._rehydrate_from_state_db()
+
+    # ------------------------------------------------------ durable state (SQLite WAL)
+    def _rehydrate_from_state_db(self) -> None:
+        """Restore self._epochs (boundaries + commitments) from persisted rows after a restart."""
+        assert self.state_db is not None
+        for row in self.state_db.list_epochs():
+            if row.get("start_block") is None:
+                # Only seen by the pre-signed publisher; the epoch itself was never opened.
+                continue
+            epoch = int(row["epoch"])
+            closed = bool(row.get("close_reason")) or row.get("status") in (
+                "closed", "evaluating", "published", "failed"
+            )
+            state = _LiveEpochState(
+                epoch=epoch,
+                start_block=int(row["start_block"]),
+                closed=closed,
+                close_block=None if row.get("close_block") is None else int(row["close_block"]),
+                close_reason=row.get("close_reason"),
+            )
+            for sub in self.state_db.list_submissions(epoch):
+                if sub.get("commit_block") is None:
+                    continue
+                uid = int(sub["uid"])
+                sha = str(sub.get("committed_sha256") or "")
+                key = str(sub.get("object_key") or "")
+                state.commitments[uid] = OnChainCommitment(
+                    uid=uid,
+                    hotkey=str(sub["hotkey"]),
+                    epoch=epoch,
+                    sha256_prefix=sha,
+                    url=key,
+                    block=int(sub["commit_block"]),
+                    channel=int(sub["channel"]) if sub.get("channel") is not None else self.channel,
+                    raw_payload=str(sub.get("raw_payload") or f"{PAYLOAD_PREFIX}{epoch}:{sha}:{key}"),
+                )
+            self._epochs[epoch] = state
+        if self._epochs:
+            logger.info("Rehydrated %d epoch(s) from %s", len(self._epochs), self.state_db.path)
+
+    def _persist_commitment(self, epoch: int, rec: OnChainCommitment) -> None:
+        if self.state_db is None:
+            return
+        self.state_db.upsert_submission(
+            epoch,
+            rec.uid,
+            hotkey=rec.hotkey,
+            object_key=rec.object_key,
+            committed_sha256=rec.sha256_prefix,
+            commit_block=rec.block,
+            channel=rec.channel,
+            raw_payload=rec.raw_payload,
+        )
+
+    def _persist_close(self, epoch: int, state: _LiveEpochState) -> None:
+        if self.state_db is None or not state.closed:
+            return
+        self.state_db.record_epoch_close(epoch, state.close_block, state.close_reason)
+
+    def _persist_verification(
+        self,
+        epoch: int,
+        rec: OnChainCommitment,
+        *,
+        status: str,
+        reason: Optional[str] = None,
+        actual_sha256: Optional[str] = None,
+        local_path: Optional[Union[str, Path]] = None,
+        size_bytes: Optional[int] = None,
+    ) -> None:
+        if self.state_db is None:
+            return
+        self.state_db.upsert_submission(
+            epoch,
+            rec.uid,
+            hotkey=rec.hotkey,
+            object_key=rec.object_key,
+            committed_sha256=rec.sha256_prefix,
+            actual_sha256=actual_sha256,
+            commit_block=rec.block,
+            channel=rec.channel,
+            verification_status=status,
+            rejection_reason=reason,
+            local_path=None if local_path is None else str(local_path),
+            size_bytes=size_bytes,
+            raw_payload=rec.raw_payload,
+            clear_rejection=(status == "verified"),
+        )
 
     @property
     def substrate(self) -> Any:
@@ -398,8 +494,15 @@ class FinneyChainLedger:
 
     def open_epoch(self, epoch: int, start_block: Optional[int] = None) -> int:
         if epoch in self._epochs:
+            if self.state_db is not None:
+                # Idempotent across restarts: keep the originally persisted start_block.
+                return self._epochs[epoch].start_block
             raise QuorumError(f"Epoch {epoch} is already open")
         sb = self.current_block() if start_block is None else int(start_block)
+        if self.state_db is not None:
+            row = self.state_db.record_epoch_open(epoch, sb)
+            if row.get("start_block") is not None:
+                sb = int(row["start_block"])
         self._epochs[epoch] = _LiveEpochState(epoch=epoch, start_block=sb)
         return sb
 
@@ -434,6 +537,7 @@ class FinneyChainLedger:
             if rec.uid in state.commitments:
                 continue
             state.commitments[rec.uid] = rec
+            self._persist_commitment(epoch, rec)
             if len(state.commitments) >= self.k:
                 state.closed = True
                 state.close_block = rec.block
@@ -445,6 +549,7 @@ class FinneyChainLedger:
             state.close_block = deadline
             state.close_reason = "timeout"
 
+        self._persist_close(epoch, state)
         return sorted(state.commitments.values(), key=lambda c: (c.block, c.uid))
 
     def is_closed(self, epoch: int, now_block: Optional[int] = None) -> bool:
@@ -454,6 +559,7 @@ class FinneyChainLedger:
                 state.closed = True
                 state.close_block = state.start_block + self.max_wait_blocks
                 state.close_reason = "timeout"
+                self._persist_close(epoch, state)
         return state.closed
 
     def close_reason(self, epoch: int) -> Optional[str]:
@@ -503,6 +609,7 @@ class FinneyChainLedger:
                 if strict:
                     raise QuorumError(f"uid={rec.uid} {reason}")
                 local_rejected[rec.uid] = reason
+                self._persist_verification(epoch, rec, status="rejected", reason=reason)
                 continue
 
             raw_path = dl_epoch_dir / f"uid_{rec.uid}_{rec.hotkey}.safetensors"
@@ -517,6 +624,9 @@ class FinneyChainLedger:
                 if strict:
                     raise
                 local_rejected[rec.uid] = f"download_failed: {exc}"
+                self._persist_verification(
+                    epoch, rec, status="download_failed", reason=local_rejected[rec.uid]
+                )
                 continue
 
             actual_sha = sha256_file(raw_path)
@@ -527,6 +637,10 @@ class FinneyChainLedger:
                 if strict:
                     raise QuorumError(f"uid={rec.uid} {reason}")
                 local_rejected[rec.uid] = reason
+                self._persist_verification(
+                    epoch, rec, status="rejected", reason=reason, actual_sha256=actual_sha,
+                    local_path=raw_path,
+                )
                 continue
 
             dest_dir = pub_epoch_dir / f"uid_{rec.uid}"
@@ -539,9 +653,20 @@ class FinneyChainLedger:
             published.append(
                 LoraRef(uid=rec.uid, epoch=epoch, path=str(dest_dir), sha256=actual_sha)
             )
+            try:
+                size_bytes: Optional[int] = staged_weights.stat().st_size
+            except OSError:
+                size_bytes = None
+            self._persist_verification(
+                epoch, rec, status="verified", actual_sha256=actual_sha,
+                local_path=dest_dir, size_bytes=size_bytes,
+            )
 
         if rejected is not None:
             rejected.update(local_rejected)
+
+        if self.state_db is not None:
+            self.state_db.record_epoch_close(epoch, state.close_block, state.close_reason)
 
         manifest = {
             "epoch": epoch,
@@ -693,8 +818,15 @@ class FinneyChainLedger:
         dry_run: bool = False,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = False,
+        epoch: Optional[int] = None,
+        hotkeys_by_uid: Optional[dict[int, str]] = None,
     ) -> dict[str, Any]:
-        """Submit (or dry-run compose) Pure LOO + LCB weights with surplus burned to UID 0."""
+        """Submit (or dry-run compose) Pure LOO + LCB weights with surplus burned to UID 0.
+
+        When a state_db is attached and `epoch` is given, the per-UID u16 weights and the
+        submission outcome (tx_hash, submitted_block, status, error) are persisted to
+        scores_and_weights.
+        """
         call, dests, weights = self.build_set_weights_call(
             lcb_scores,
             gain_scale=gain_scale,
@@ -715,11 +847,41 @@ class FinneyChainLedger:
                 "burn_uid": burn_uid,
                 "encoded_call_hex": encoded_hex,
             }
-        extrinsic = self.substrate.create_signed_extrinsic(call=call, keypair=keypair)
-        receipt = self.substrate.submit_extrinsic(
-            extrinsic,
-            wait_for_inclusion=wait_for_inclusion,
-            wait_for_finalization=wait_for_finalization,
+        try:
+            extrinsic = self.substrate.create_signed_extrinsic(call=call, keypair=keypair)
+            receipt = self.substrate.submit_extrinsic(
+                extrinsic,
+                wait_for_inclusion=wait_for_inclusion,
+                wait_for_finalization=wait_for_finalization,
+            )
+        except Exception as exc:
+            self._persist_weights_outcome(
+                epoch, dests, weights, tx_hash=None, submitted_block=None,
+                status="failed", error=f"{type(exc).__name__}: {exc}", hotkeys_by_uid=hotkeys_by_uid,
+            )
+            raise
+        ok = bool(receipt.is_success)
+        err = getattr(receipt, "error_message", None)
+        submitted_block: Optional[int] = None
+        block_hash = getattr(receipt, "block_hash", None)
+        if block_hash:
+            try:
+                submitted_block = int(self.substrate.get_block_number(block_hash))
+            except Exception:
+                submitted_block = None
+        if submitted_block is None:
+            try:
+                submitted_block = self.current_block()
+            except Exception:
+                submitted_block = None
+        tx_hash = receipt.extrinsic_hash
+        self._persist_weights_outcome(
+            epoch, dests, weights,
+            tx_hash=None if tx_hash is None else str(tx_hash),
+            submitted_block=submitted_block,
+            status="submitted" if ok else "failed",
+            error=None if ok else (str(err) if err else "extrinsic failed"),
+            hotkeys_by_uid=hotkeys_by_uid,
         )
         return {
             "dry_run": False,
@@ -727,6 +889,36 @@ class FinneyChainLedger:
             "weights": weights,
             "extrinsic_hash": receipt.extrinsic_hash,
             "block_hash": receipt.block_hash,
-            "is_success": bool(receipt.is_success),
-            "error_message": getattr(receipt, "error_message", None),
+            "is_success": ok,
+            "error_message": err,
         }
+
+    def _persist_weights_outcome(
+        self,
+        epoch: Optional[int],
+        dests: list[int],
+        weights: list[int],
+        *,
+        tx_hash: Optional[str],
+        submitted_block: Optional[int],
+        status: str,
+        error: Optional[str],
+        hotkeys_by_uid: Optional[dict[int, str]] = None,
+    ) -> None:
+        if self.state_db is None or epoch is None:
+            return
+        hk = hotkeys_by_uid or {}
+        for uid, w in zip(dests, weights):
+            self.state_db.upsert_score(
+                int(epoch),
+                int(uid),
+                hotkey=hk.get(int(uid)),
+                weight_u16=int(w),
+                tx_hash=tx_hash,
+                submitted_block=submitted_block,
+                status=status,
+                error=error,
+                clear_error=(status == "submitted"),
+            )
+        if status == "submitted":
+            self.state_db.update_epoch(int(epoch), status="published")
