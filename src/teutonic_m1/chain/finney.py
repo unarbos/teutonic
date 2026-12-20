@@ -10,14 +10,13 @@ from typing import Any, Optional, Union
 
 from teutonic_m1 import config
 from teutonic_m1.contracts import LoraRef
-from teutonic_m1.protocol.crypto import (
-    CryptoError,
-    commitment_hash,
-    decrypt_lora,
-    lora_weights_sha256,
-)
 from teutonic_m1.protocol.quorum import QuorumError
-from teutonic_m1.storage.r2 import download_encrypted_lora
+from teutonic_m1.storage.r2 import (
+    DEFAULT_MAX_SUBMISSION_BYTES,
+    R2SubmissionsStore,
+    sha256_file,
+    submission_object_key,
+)
 
 FINNEY_WS_URL = "wss://entrypoint-finney.opentensor.ai:443"
 DEFAULT_NETUID = 3
@@ -33,9 +32,13 @@ PAYLOAD_PREFIX = "m1:"
 @dataclass(frozen=True)
 class LoRACommitmentPayload:
     epoch: int
-    sha256_prefix: str  # at least 16 hex chars (up to 64)
-    url: str
+    sha256_prefix: str  # 16..64 hex chars (full 64-char sha256 by default)
+    url: str  # private R2 object_key (e.g. submissions/epoch_0001/uid_0007_<hk>.safetensors)
     raw_text: str
+
+    @property
+    def object_key(self) -> str:
+        return self.url
 
 
 @dataclass(frozen=True)
@@ -76,10 +79,14 @@ class OnChainCommitment:
     hotkey: str
     epoch: int
     sha256_prefix: str
-    url: str
+    url: str  # private R2 object_key
     block: int
     channel: int
     raw_payload: str
+
+    @property
+    def object_key(self) -> str:
+        return self.url
 
 
 def encode_commitment_payload(
@@ -87,7 +94,7 @@ def encode_commitment_payload(
     commitment_hex: str,
     url: str,
     *,
-    sha_prefix_len: int = 16,
+    sha_prefix_len: int = 64,
 ) -> dict[str, list[dict[str, list[int]]]]:
     """Encode a Mechanism 1 LoRA commitment into spec-600 CommitmentInfo.fields.
 
@@ -462,13 +469,14 @@ class FinneyChainLedger:
     def close_and_publish(
         self,
         epoch: int,
-        private_hex: str,
         *,
+        submissions_store: R2SubmissionsStore,
         now_block: Optional[int] = None,
         strict: bool = False,
         rejected: Optional[dict[int, str]] = None,
+        max_bytes: Optional[int] = DEFAULT_MAX_SUBMISSION_BYTES,
     ) -> list[LoraRef]:
-        """Download committed encrypted LoRAs from miner URLs, verify commitment prefix, decrypt & publish."""
+        """Download committed unencrypted adapters from private R2 submissions store and verify SHA-256."""
         state = self._get_epoch(epoch)
         if not self.is_closed(epoch, now_block=now_block):
             raise QuorumError(
@@ -487,18 +495,35 @@ class FinneyChainLedger:
         local_rejected: dict[int, str] = {}
 
         for rec in self.get_commitments(epoch):
-            enc_path = dl_epoch_dir / f"uid_{rec.uid}.enc"
+            expected_key = submission_object_key(epoch, rec.uid, rec.hotkey)
+            if rec.object_key != expected_key:
+                reason = (
+                    f"invalid_object_key: expected {expected_key}, got {rec.object_key}"
+                )
+                if strict:
+                    raise QuorumError(f"uid={rec.uid} {reason}")
+                local_rejected[rec.uid] = reason
+                continue
+
+            raw_path = dl_epoch_dir / f"uid_{rec.uid}_{rec.hotkey}.safetensors"
             try:
-                download_encrypted_lora(rec.url, enc_path)
+                submissions_store.download_submission(
+                    expected_key,
+                    raw_path,
+                    expected_sha256=None,
+                    max_bytes=max_bytes,
+                )
             except Exception as exc:
                 if strict:
                     raise
                 local_rejected[rec.uid] = f"download_failed: {exc}"
                 continue
 
-            actual_sha = commitment_hash(enc_path)
+            actual_sha = sha256_file(raw_path)
             if not actual_sha.startswith(rec.sha256_prefix):
-                reason = f"commitment_mismatch: expected prefix {rec.sha256_prefix}, got {actual_sha}"
+                reason = (
+                    f"commitment_mismatch: expected prefix {rec.sha256_prefix}, got {actual_sha}"
+                )
                 if strict:
                     raise QuorumError(f"uid={rec.uid} {reason}")
                 local_rejected[rec.uid] = reason
@@ -507,19 +532,12 @@ class FinneyChainLedger:
             dest_dir = pub_epoch_dir / f"uid_{rec.uid}"
             if dest_dir.exists():
                 shutil.rmtree(dest_dir)
-            try:
-                adapter_dir = decrypt_lora(enc_path, private_hex, dest_dir)
-                weights_sha = lora_weights_sha256(adapter_dir)
-            except (CryptoError, FileNotFoundError) as exc:
-                if dest_dir.exists():
-                    shutil.rmtree(dest_dir)
-                if strict:
-                    raise
-                local_rejected[rec.uid] = f"decrypt_failed: {exc}"
-                continue
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            staged_weights = dest_dir / "adapter_model.safetensors"
+            shutil.copy2(raw_path, staged_weights)
 
             published.append(
-                LoraRef(uid=rec.uid, epoch=epoch, path=adapter_dir, sha256=weights_sha)
+                LoraRef(uid=rec.uid, epoch=epoch, path=str(dest_dir), sha256=actual_sha)
             )
 
         if rejected is not None:
@@ -549,11 +567,15 @@ class FinneyChainLedger:
         hotkey_ss58: str,
         epoch: int,
         commitment_hex: str,
-        url: str,
+        object_key: Optional[str] = None,
+        url: Optional[str] = None,
         max_burn_rao: Optional[int] = None,
     ) -> Any:
         """Compose a spec-600 Commitments.set_commitment_to call."""
-        info = encode_commitment_payload(epoch, commitment_hex, url)
+        target = (object_key or url or "").strip()
+        if not target:
+            raise ValueError("Provide object_key (private R2 key) for the on-chain commitment")
+        info = encode_commitment_payload(epoch, commitment_hex, target)
         if max_burn_rao is None:
             burn_info = self.fetch_commit_burn_config()
             max_burn_rao = int(burn_info.burn_rao * 1.25) + 10_000_000
@@ -577,17 +599,19 @@ class FinneyChainLedger:
         hotkey_ss58: str,
         epoch: int,
         commitment_hex: str,
-        url: str,
+        object_key: Optional[str] = None,
+        url: Optional[str] = None,
         max_burn_rao: Optional[int] = None,
         dry_run: bool = False,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = False,
     ) -> dict[str, Any]:
-        """Submit (or dry-run compose) an encrypted LoRA commitment on SN3 finney."""
+        """Submit (or dry-run compose) an on-chain SHA-256 submission commitment on SN3 finney."""
         call = self.build_commit_lora_call(
             hotkey_ss58=hotkey_ss58,
             epoch=epoch,
             commitment_hex=commitment_hex,
+            object_key=object_key,
             url=url,
             max_burn_rao=max_burn_rao,
         )

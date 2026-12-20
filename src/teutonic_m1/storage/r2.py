@@ -16,7 +16,9 @@ from typing import Any, Optional, Union
 import requests
 
 DEFAULT_R2_BUCKET = "teutonic-mech1"
+DEFAULT_R2_SUBMISSIONS_BUCKET = "teutonic-mech1-submissions"
 DEFAULT_R2_PUBLIC_URL = "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev"
+DEFAULT_MAX_SUBMISSION_BYTES = 512 * 1024 * 1024  # 512 MiB
 USER_AGENT = "teutonic-m1/0.1"
 
 # Keys that belong to the dashboard/site and must never be overwritten by model publishing helpers.
@@ -41,6 +43,38 @@ def loras_prefix(epoch: int) -> str:
     if epoch < 0:
         raise ValueError(f"epoch must be >= 0, got {epoch}")
     return f"loras/mech1/epoch_{epoch:04d}"
+
+
+def presigned_prefix(epoch: int) -> str:
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    return f"presigned/epoch_{epoch:04d}"
+
+
+def presigned_hotkey_key(epoch: int, hotkey: str) -> str:
+    clean_hk = hotkey.strip()
+    if not clean_hk or "/" in clean_hk or ".." in clean_hk:
+        raise ValueError(f"Invalid hotkey for presigned mailbox key: {hotkey!r}")
+    return f"{presigned_prefix(epoch)}/{clean_hk}.json"
+
+
+def presigned_manifest_key(epoch: int) -> str:
+    return f"{presigned_prefix(epoch)}/manifest.json"
+
+
+def submission_prefix(epoch: int) -> str:
+    if epoch < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch}")
+    return f"submissions/epoch_{epoch:04d}"
+
+
+def submission_object_key(epoch: int, uid: int, hotkey: str) -> str:
+    if uid < 0:
+        raise ValueError(f"uid must be >= 0, got {uid}")
+    clean_hk = hotkey.strip()
+    if not clean_hk or "/" in clean_hk or ".." in clean_hk:
+        raise ValueError(f"Invalid hotkey for submission object key: {hotkey!r}")
+    return f"{submission_prefix(epoch)}/uid_{uid:04d}_{clean_hk}.safetensors"
 
 
 def sha256_file(path: Union[str, Path], chunk_size: int = 8 * 1024 * 1024) -> str:
@@ -141,6 +175,49 @@ class R2Config:
             access_key_id=_get("TEUTONIC_R2_ACCESS_KEY_ID"),
             secret_access_key=_get("TEUTONIC_R2_SECRET_ACCESS_KEY"),
             region_name=_get("TEUTONIC_R2_REGION", "auto"),
+        )
+
+    @classmethod
+    def from_submissions_env(cls, env_file: Optional[Union[str, Path]] = None) -> "R2Config":
+        """Load private submissions bucket config (TEUTONIC_R2_SUBMISSIONS_*)."""
+        vals: dict[str, str] = {}
+        if env_file is not None:
+            p = Path(env_file)
+            if p.is_file():
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    vals[k.strip()] = v.strip().strip('"').strip("'")
+
+        def _get(name: str, fallback: str = "", default: str = "") -> str:
+            return (
+                os.environ.get(name)
+                or vals.get(name)
+                or (os.environ.get(fallback) if fallback else "")
+                or (vals.get(fallback) if fallback else "")
+                or default
+            )
+
+        acct = _get("TEUTONIC_R2_SUBMISSIONS_ACCOUNT_ID", "TEUTONIC_R2_ACCOUNT_ID")
+        endpoint = _get("TEUTONIC_R2_SUBMISSIONS_ENDPOINT", "TEUTONIC_R2_ENDPOINT")
+        if not endpoint and acct:
+            endpoint = f"https://{acct}.r2.cloudflarestorage.com"
+
+        return cls(
+            bucket=_get(
+                "TEUTONIC_R2_SUBMISSIONS_BUCKET",
+                "TEUTONIC_R2_BUCKET",
+                DEFAULT_R2_SUBMISSIONS_BUCKET,
+            ),
+            endpoint_url=endpoint,
+            public_base_url="",  # Private bucket: MUST NOT have a public URL
+            access_key_id=_get("TEUTONIC_R2_SUBMISSIONS_ACCESS_KEY_ID", "TEUTONIC_R2_ACCESS_KEY_ID"),
+            secret_access_key=_get(
+                "TEUTONIC_R2_SUBMISSIONS_SECRET_ACCESS_KEY", "TEUTONIC_R2_SECRET_ACCESS_KEY"
+            ),
+            region_name=_get("TEUTONIC_R2_SUBMISSIONS_REGION", "TEUTONIC_R2_REGION", "auto"),
         )
 
 
@@ -346,12 +423,16 @@ class R2ArtifactStore:
                 urls.append(url)
         return urls
 
+    def delete_object(self, key: str) -> None:
+        clean = self._guard_key(key)
+        self._s3.delete_object(Bucket=self.config.bucket, Key=clean)
+
     def publish_latest_pointer(
         self,
         *,
         current_epoch: int,
         checkpoint_sha256: str,
-        validator_x25519_pubkey: str,
+        validator_x25519_pubkey: Optional[str] = None,
         netuid: int = 3,
         mecid: int = 0,
         channel: int = 1,
@@ -359,8 +440,9 @@ class R2ArtifactStore:
     ) -> dict[str, Any]:
         """Write latest.json pointer at the root of the R2 model bucket."""
         prefix = checkpoint_prefix(current_epoch)
+        p_prefix = presigned_prefix(current_epoch)
         payload: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "netuid": int(netuid),
             "mecid": int(mecid),
             "channel": int(channel),
@@ -368,9 +450,13 @@ class R2ArtifactStore:
             "checkpoint_prefix": prefix,
             "checkpoint_manifest_url": self.public_url(f"{prefix}/checkpoint_manifest.json"),
             "checkpoint_sha256": checkpoint_sha256,
-            "validator_x25519_pubkey": validator_x25519_pubkey,
+            "submission_mode": "ed25519-presigned-r2",
+            "presigned_prefix": p_prefix,
+            "presigned_manifest_url": self.public_url(f"{p_prefix}/manifest.json"),
             "updated_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        if validator_x25519_pubkey:
+            payload["validator_x25519_pubkey"] = validator_x25519_pubkey
         if extra:
             payload.update(extra)
         self.upload_json("latest.json", payload, cache_control="no-cache, must-revalidate")
@@ -644,3 +730,331 @@ def download_encrypted_lora(
         expected_sha256=expected_commitment,
         timeout=timeout,
     )
+
+
+class R2SubmissionsStore:
+    """Private Cloudflare R2 store for miner adapter submissions (no public access)."""
+
+    def __init__(self, config: R2Config, *, s3_client: Any = None) -> None:
+        self.config = config
+        if s3_client is not None:
+            self._s3 = s3_client
+        else:
+            import boto3
+            from botocore.config import Config as BotoConfig
+
+            if not (config.endpoint_url and config.access_key_id and config.secret_access_key):
+                raise ValueError(
+                    "R2SubmissionsStore requires endpoint_url, access_key_id, and secret_access_key"
+                )
+            self._s3 = boto3.client(
+                "s3",
+                endpoint_url=config.endpoint_url,
+                aws_access_key_id=config.access_key_id,
+                aws_secret_access_key=config.secret_access_key,
+                region_name=config.region_name,
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    retries={"max_attempts": 5, "mode": "standard"},
+                ),
+            )
+
+    @staticmethod
+    def _validate_submission_key(object_key: str) -> str:
+        clean = object_key.lstrip("/")
+        if not clean.startswith("submissions/") or ".." in clean.split("/"):
+            raise ValueError(f"Invalid submission object key: {object_key!r}")
+        return clean
+
+    def generate_presigned_put(
+        self,
+        *,
+        epoch: int,
+        uid: int,
+        hotkey: str,
+        expires_in: int = 3600,
+        max_bytes: int = DEFAULT_MAX_SUBMISSION_BYTES,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        """Generate a time-bounded S3/R2 pre-signed PUT URL payload for a single miner submission."""
+        from teutonic_m1.crypto.presigned import build_presigned_payload
+
+        if expires_in < 60:
+            raise ValueError(f"expires_in must be >= 60 seconds, got {expires_in}")
+        object_key = submission_object_key(epoch, uid, hotkey)
+        expires_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=int(expires_in))
+        put_url = self._s3.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.config.bucket,
+                "Key": object_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=int(expires_in),
+        )
+        return build_presigned_payload(
+            put_url=put_url,
+            object_key=object_key,
+            epoch=epoch,
+            uid=uid,
+            hotkey=hotkey,
+            expires_at=expires_dt,
+            max_bytes=max_bytes,
+            content_type=content_type,
+            bucket=self.config.bucket,
+        )
+
+    def head_submission(self, object_key: str) -> Optional[dict[str, Any]]:
+        clean = self._validate_submission_key(object_key)
+        try:
+            return self._s3.head_object(Bucket=self.config.bucket, Key=clean)
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            if isinstance(resp, dict):
+                code = str(resp.get("Error", {}).get("Code", ""))
+                if code in {"404", "NoSuchKey", "NotFound"}:
+                    return None
+            raise
+
+    def download_submission(
+        self,
+        object_key: str,
+        dest_path: Union[str, Path],
+        *,
+        expected_sha256: Optional[str] = None,
+        max_bytes: Optional[int] = DEFAULT_MAX_SUBMISSION_BYTES,
+        chunk_size: int = 8 * 1024 * 1024,
+    ) -> Path:
+        """Download a miner's unencrypted adapter from private R2 using validator S3 credentials."""
+        clean = self._validate_submission_key(object_key)
+        dest = Path(dest_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+
+        resp = self._s3.get_object(Bucket=self.config.bucket, Key=clean)
+        content_length = resp.get("ContentLength")
+        if max_bytes is not None and content_length is not None and int(content_length) > max_bytes:
+            raise ValueError(
+                f"Submission {clean} size {content_length} exceeds max_bytes={max_bytes}"
+            )
+
+        body = resp["Body"]
+        h = hashlib.sha256()
+        total = 0
+        try:
+            with open(part, "wb") as f:
+                while True:
+                    chunk = body.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise ValueError(
+                            f"Submission {clean} exceeded max_bytes={max_bytes} during download"
+                        )
+                    h.update(chunk)
+                    f.write(chunk)
+        except Exception:
+            if part.exists():
+                part.unlink()
+            raise
+        finally:
+            if hasattr(body, "close"):
+                body.close()
+
+        actual_sha = h.hexdigest()
+        if expected_sha256 is not None:
+            exp = expected_sha256.strip().lower()
+            if not actual_sha.startswith(exp):
+                part.unlink(missing_ok=True)
+                raise ValueError(
+                    f"Submission SHA-256 mismatch for {clean}: expected prefix {exp}, got {actual_sha}"
+                )
+
+        part.replace(dest)
+        return dest
+
+    def delete_submission(self, object_key: str) -> None:
+        clean = self._validate_submission_key(object_key)
+        self._s3.delete_object(Bucket=self.config.bucket, Key=clean)
+
+
+def publish_epoch_presigned_urls(
+    public_store: R2ArtifactStore,
+    submissions_store: R2SubmissionsStore,
+    *,
+    epoch: int,
+    hotkeys_by_uid: dict[int, str],
+    expires_in: int = 3600,
+    cutoff_utc: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_SUBMISSION_BYTES,
+    content_type: str = "application/octet-stream",
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Generate, Ed25519-seal, and publish per-miner pre-signed PUT URLs and epoch manifest."""
+    from teutonic_m1.crypto.presigned import PresignedCryptoError, encrypt_presigned_url
+
+    generated_at = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+    expires_at_str = (
+        (generated_at + _dt.timedelta(seconds=int(expires_in)))
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    generated_at_str = generated_at.isoformat().replace("+00:00", "Z")
+
+    available: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    def _publish_one(item: tuple[int, str]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        uid, hotkey = int(item[0]), str(item[1]).strip()
+        try:
+            payload = submissions_store.generate_presigned_put(
+                epoch=epoch,
+                uid=uid,
+                hotkey=hotkey,
+                expires_in=expires_in,
+                max_bytes=max_bytes,
+                content_type=content_type,
+            )
+            ciphertext_b64 = encrypt_presigned_url(hotkey, payload, as_base64=True)
+        except (PresignedCryptoError, ValueError) as exc:
+            return None, {"uid": uid, "hotkey": hotkey, "reason": str(exc)}
+
+        mailbox_key = presigned_hotkey_key(epoch, hotkey)
+        envelope = {
+            "schema_version": 1,
+            "encryption": "ed25519-sealedbox-v1",
+            "epoch": int(epoch),
+            "uid": uid,
+            "hotkey": hotkey,
+            "object_key": payload["object_key"],
+            "expires_at": payload["expires_at"],
+            "max_bytes": int(max_bytes),
+            "ciphertext_b64": ciphertext_b64,
+        }
+        mailbox_url = public_store.upload_json(
+            mailbox_key,
+            envelope,
+            cache_control="no-cache, must-revalidate",
+        )
+        return (
+            {
+                "uid": uid,
+                "hotkey": hotkey,
+                "object_key": payload["object_key"],
+                "mailbox_key": mailbox_key,
+                "mailbox_url": mailbox_url,
+                "expires_at": payload["expires_at"],
+            },
+            None,
+        )
+
+    items = sorted(hotkeys_by_uid.items(), key=lambda kv: int(kv[0]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+        for ok_entry, skip_entry in ex.map(_publish_one, items):
+            if ok_entry is not None:
+                available.append(ok_entry)
+            if skip_entry is not None:
+                skipped.append(skip_entry)
+
+    available.sort(key=lambda e: (e["uid"], e["hotkey"]))
+    skipped.sort(key=lambda e: (e["uid"], e["hotkey"]))
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "encryption": "ed25519-sealedbox-v1",
+        "epoch": int(epoch),
+        "presigned_prefix": presigned_prefix(epoch),
+        "submissions_bucket": submissions_store.config.bucket,
+        "generated_at_utc": generated_at_str,
+        "expires_at_utc": expires_at_str,
+        "cutoff_utc": cutoff_utc,
+        "max_bytes": int(max_bytes),
+        "available_count": len(available),
+        "skipped_count": len(skipped),
+        "available_hotkeys": available,
+        "skipped_hotkeys": skipped,
+    }
+    manifest_key = presigned_manifest_key(epoch)
+    manifest_url = public_store.upload_json(
+        manifest_key,
+        manifest,
+        cache_control="no-cache, must-revalidate",
+    )
+    manifest["manifest_url"] = manifest_url
+    return manifest
+
+
+def fetch_presigned_manifest(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    epoch: int = 0,
+    *,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Fetch presigned/epoch_{epoch:04d}/manifest.json from the public R2 bucket."""
+    url = f"{base_url.rstrip('/')}/{presigned_manifest_key(epoch)}"
+    resp = requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_presigned_envelope(
+    base_url: str = DEFAULT_R2_PUBLIC_URL,
+    epoch: int = 0,
+    hotkey: str = "",
+    *,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Fetch presigned/epoch_{epoch:04d}/{hotkey}.json from the public R2 bucket."""
+    url = f"{base_url.rstrip('/')}/{presigned_hotkey_key(epoch, hotkey)}"
+    resp = requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def upload_adapter_via_presigned_url(
+    put_url: str,
+    adapter_path: Union[str, Path],
+    *,
+    content_type: str = "application/octet-stream",
+    max_bytes: Optional[int] = DEFAULT_MAX_SUBMISSION_BYTES,
+    timeout: int = 600,
+) -> str:
+    """Upload an unencrypted adapter .safetensors via HTTP PUT to a pre-signed R2 URL.
+
+    Returns the lowercase hex SHA-256 of the uploaded file.
+    """
+    src = Path(adapter_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Adapter file not found: {src}")
+    size = src.stat().st_size
+    if size <= 0:
+        raise ValueError(f"Adapter file is empty: {src}")
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError(f"Adapter file ({size} bytes) exceeds max_bytes={max_bytes}")
+
+    digest = sha256_file(src)
+    with open(src, "rb") as f:
+        resp = requests.put(
+            put_url,
+            data=f,
+            headers={
+                "Content-Type": content_type,
+                "Content-Length": str(size),
+                "User-Agent": USER_AGENT,
+            },
+            timeout=timeout,
+        )
+    if not (200 <= resp.status_code < 300):
+        raise RuntimeError(
+            f"Pre-signed R2 PUT failed with HTTP {resp.status_code}: {resp.text[:300]}"
+        )
+    return digest
