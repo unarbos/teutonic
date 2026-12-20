@@ -1,4 +1,4 @@
-"""Deterministic FP32 LoRA merge into a base checkpoint + canonical JSON manifest."""
+"""Deterministic FP32 full-layer LoRA + additive-delta merge into a base checkpoint + canonical JSON manifest."""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ from typing import Any, Optional, Union
 
 from teutonic_m1 import config
 from teutonic_m1.contracts import MergeManifest, MinerScore
+from teutonic_m1.protocol.adapter import (
+    ParsedAdapter,
+    compute_lora_delta,
+    lora_prefix_to_hf_weight_key,
+    parse_adapter_dir,
+)
 from teutonic_m1.protocol.crypto import lora_weights_sha256
 
 
@@ -48,7 +54,6 @@ def canonical_json_dumps(obj: Any, *, float_precision: int = 12) -> str:
         if isinstance(val, float):
             if not math.isfinite(val):
                 return "null"
-            # Normalize -0.0 to 0.0
             if val == 0.0:
                 val = 0.0
             return fmt.format(val)
@@ -78,21 +83,7 @@ def canonical_json_dumps(obj: Any, *, float_precision: int = 12) -> str:
 
 def _lora_prefix_to_base_key(prefix: str, base_keys: set[str]) -> Optional[str]:
     """Map a PEFT LoRA module prefix to the matching base checkpoint weight key."""
-    stripped = prefix
-    if stripped.startswith("base_model.model."):
-        stripped = stripped[len("base_model.model.") :]
-
-    candidates = [
-        f"{stripped}.weight",
-        f"model.{stripped}.weight",
-    ]
-    if stripped.startswith("model."):
-        candidates.append(f"{stripped[len('model.'):]}.weight")
-
-    for cand in candidates:
-        if cand in base_keys:
-            return cand
-    return None
+    return lora_prefix_to_hf_weight_key(prefix, base_keys)
 
 
 @dataclass
@@ -127,6 +118,14 @@ def _compute_merged_lora_sha256(specs: list[_AdapterSpec]) -> Optional[str]:
     return h.hexdigest()
 
 
+def _resolve_merge_device(device: str) -> str:
+    import torch
+
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return device
+
+
 def merge_loras(
     base_dir: Union[str, Path],
     weighted: list[tuple[str, float]],
@@ -137,29 +136,20 @@ def merge_loras(
     adapter_by_uid: Optional[dict[int, str]] = None,
     output_dtype: str = "bfloat16",
     manifest_filename: str = "merge_manifest.json",
+    device: str = "auto",
 ) -> MergeManifest:
-    """Deterministically merge weighted LoRA adapters in FP32 into a base checkpoint.
+    """Deterministically merge weighted full-layer adapters (2D LoRA + 1D/loop deltas) in FP32.
 
-    Computes ``W_new = W_base.fp32 + sum_i w_i * (alpha_i / r_i) * (B_i.fp32 @ A_i.fp32)``
-    in canonical sorted adapter order on CPU, saves weights in ``output_dtype`` (default
-    bf16) safetensors shards, copies non-weight files from ``base_dir``, and writes a
-    canonical JSON manifest.
+    Computes in canonical sorted adapter order (on GPU when available, or CPU fallback):
+      - 2D LoRA weights: W_new = W_base.fp32 + sum_i w_i * (alpha_i / r_i) * (B_i.fp32 @ A_i.fp32)
+      - 1D/loop deltas:  w_new = w_base.fp32 + sum_i w_i * delta_i.fp32
 
-    Args:
-        base_dir: Base model checkpoint directory containing safetensors shards.
-        weighted: List of ``(adapter_dir, weight)`` tuples.
-        out_dir: Output directory for the merged checkpoint and manifest.
-        epoch: Epoch number recorded in the manifest.
-        scores: Optional list of ``MinerScore`` (used to enrich manifest rankings/Shapley).
-        output_dtype: Target weight dtype (``"bfloat16"`` or ``"float32"`` or ``"float16"``).
-        manifest_filename: Name of canonical JSON manifest written inside ``out_dir``.
-
-    Returns:
-        ``MergeManifest`` describing the merge.
+    Saves weights in output_dtype (default bf16) safetensors shards, copies non-weight
+    files from base_dir, and writes a canonical JSON manifest.
     """
     import torch
     from safetensors import safe_open
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
 
     dtype_map = {
         "bfloat16": torch.bfloat16,
@@ -172,6 +162,7 @@ def merge_loras(
     if output_dtype not in dtype_map:
         raise ValueError(f"Unsupported output_dtype: {output_dtype!r}")
     target_dtype = dtype_map[output_dtype]
+    merge_device = torch.device(_resolve_merge_device(device))
 
     src_root = Path(base_dir).resolve()
     dst_root = Path(out_dir).resolve()
@@ -197,56 +188,89 @@ def merge_loras(
     specs = [_load_adapter_spec(adir, w) for adir, w in weighted]
     active_specs = sorted(
         [s for s in specs if s.weight != 0.0],
-        key=lambda s: (s.adapter_sha256, s.adapter_dir),
+        key=lambda s: (s.adapter_sha256, str(Path(s.adapter_dir).resolve())),
     )
 
-    # Pre-load active adapter tensors on CPU (adapters are tiny compared to base model)
-    loaded_adapters: list[tuple[_AdapterSpec, dict[str, tuple[torch.Tensor, torch.Tensor]]]] = []
+    # Pre-load active adapter tensors on CPU (tiny compared to 69 GB base model)
+    loaded_adapters: list[tuple[_AdapterSpec, ParsedAdapter]] = []
     for spec in active_specs:
-        tensors = load_file(str(Path(spec.adapter_dir) / config.ADAPTER_WEIGHTS_FILE), device="cpu")
-        a_map: dict[str, torch.Tensor] = {}
-        b_map: dict[str, torch.Tensor] = {}
-        for k, t in tensors.items():
-            if k.endswith(".lora_A.weight"):
-                a_map[k[: -len(".lora_A.weight")]] = t
-            elif k.endswith(".lora_B.weight"):
-                b_map[k[: -len(".lora_B.weight")]] = t
-        pairs = {p: (a_map[p], b_map[p]) for p in sorted(a_map.keys()) if p in b_map}
-        loaded_adapters.append((spec, pairs))
+        parsed = parse_adapter_dir(spec.adapter_dir, available_hf_keys=None, device="cpu")
+        loaded_adapters.append((spec, parsed))
 
     # Process base safetensors shards one at a time in sorted order
     shard_paths = sorted(src_root.glob("*.safetensors"), key=lambda p: p.name)
-    for shard_path in shard_paths:
-        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
-            metadata = f.metadata()
-            shard_keys = sorted(f.keys())
-            shard_key_set = set(shard_keys)
+    with torch.no_grad():
+        for shard_path in shard_paths:
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                metadata = f.metadata()
+                shard_keys = sorted(f.keys())
+                shard_key_set = set(shard_keys)
 
-            # Build per-base-key list of (spec, A, B) contributions for this shard
-            deltas_for_key: dict[str, list[tuple[_AdapterSpec, torch.Tensor, torch.Tensor]]] = {}
-            for spec, pairs in loaded_adapters:
-                for prefix, (a_t, b_t) in pairs.items():
-                    base_key = _lora_prefix_to_base_key(prefix, shard_key_set)
-                    if base_key is not None:
-                        deltas_for_key.setdefault(base_key, []).append((spec, a_t, b_t))
+                # Build per-base-key list of contributions for this shard in canonical order
+                lora_for_key: dict[str, list[tuple[_AdapterSpec, Any, Any, bool]]] = {}
+                delta_for_key: dict[str, list[tuple[_AdapterSpec, Any]]] = {}
 
-            out_tensors: dict[str, torch.Tensor] = {}
-            for key in shard_keys:
-                tensor = f.get_tensor(key)
-                contribs = deltas_for_key.get(key)
-                if contribs:
-                    acc = tensor.to(dtype=torch.float32)
-                    for spec, a_t, b_t in contribs:
-                        delta = torch.matmul(
-                            b_t.to(dtype=torch.float32),
-                            a_t.to(dtype=torch.float32),
-                        ) * (spec.weight * spec.scale)
-                        acc = acc + delta
-                    out_tensors[key] = acc.to(dtype=target_dtype).contiguous()
-                else:
-                    out_tensors[key] = tensor.to(dtype=target_dtype).contiguous() if tensor.is_floating_point() else tensor.contiguous()
+                for spec, parsed in loaded_adapters:
+                    for hf_key, (a_t, b_t, transpose_prod) in parsed.lora_pairs.items():
+                        matched = hf_key if hf_key in shard_key_set else _lora_prefix_to_base_key(
+                            hf_key[: -len(".weight")] if hf_key.endswith(".weight") else hf_key,
+                            shard_key_set,
+                        )
+                        if matched is not None:
+                            lora_for_key.setdefault(matched, []).append(
+                                (spec, a_t, b_t, transpose_prod)
+                            )
 
-        save_file(out_tensors, str(dst_root / shard_path.name), metadata=metadata)
+                    for hf_key, d_t in parsed.additive_deltas.items():
+                        if hf_key in shard_key_set:
+                            delta_for_key.setdefault(hf_key, []).append((spec, d_t))
+
+                out_tensors: dict[str, torch.Tensor] = {}
+                for key in shard_keys:
+                    tensor = f.get_tensor(key)
+                    l_contribs = lora_for_key.get(key)
+                    d_contribs = delta_for_key.get(key)
+
+                    if l_contribs or d_contribs:
+                        acc = tensor.to(device=merge_device, dtype=torch.float32)
+                        if l_contribs:
+                            for spec, a_t, b_t, transpose_prod in l_contribs:
+                                a_dev = a_t.to(device=merge_device, dtype=torch.float32)
+                                b_dev = b_t.to(device=merge_device, dtype=torch.float32)
+                                delta = compute_lora_delta(
+                                    a_dev,
+                                    b_dev,
+                                    scale=spec.weight * spec.scale,
+                                    transpose_product=transpose_prod,
+                                )
+                                if delta.shape == acc.shape:
+                                    acc = acc + delta
+                                elif delta.T.shape == acc.shape:
+                                    acc = acc + delta.T
+                                else:
+                                    raise ValueError(
+                                        f"LoRA delta shape {tuple(delta.shape)} incompatible with "
+                                        f"base tensor {key!r} shape {tuple(acc.shape)}"
+                                    )
+                        if d_contribs:
+                            for spec, d_t in d_contribs:
+                                d_dev = d_t.to(device=merge_device, dtype=torch.float32)
+                                if d_dev.shape != acc.shape:
+                                    raise ValueError(
+                                        f"Additive delta shape {tuple(d_dev.shape)} != "
+                                        f"base tensor {key!r} shape {tuple(acc.shape)}"
+                                    )
+                                acc = acc + d_dev * float(spec.weight)
+
+                        out_tensors[key] = acc.to(dtype=target_dtype).cpu().contiguous()
+                    else:
+                        out_tensors[key] = (
+                            tensor.to(dtype=target_dtype).contiguous()
+                            if tensor.is_floating_point()
+                            else tensor.contiguous()
+                        )
+
+            save_file(out_tensors, str(dst_root / shard_path.name), metadata=metadata)
 
     base_sha_after = checkpoint_sha256(dst_root)
     merged_lora_sha = _compute_merged_lora_sha256(specs)

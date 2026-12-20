@@ -14,6 +14,9 @@ ALLOWED_QUORUM_K = (8, 16, 32)  # any positive K is accepted; these are the plan
 
 DEFAULT_LORA_RANK = 16
 DEFAULT_LORA_ALPHA = 32
+MAX_LORA_RANK = 256
+
+# Legacy 7-module projection LoRA targets (format_version=1).
 LORA_TARGET_MODULES = (
     "q_proj",
     "k_proj",
@@ -22,6 +25,41 @@ LORA_TARGET_MODULES = (
     "gate_proj",
     "up_proj",
     "down_proj",
+)
+
+# Full-layer 2D LoRA targets (format_version=2): all 2D matrices including
+# input/output embeddings and reinjection projections (when present).
+FULL_LAYER_LORA_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "reinjection_proj",
+    "embed_tokens",
+    "lm_head",
+)
+
+# Prefix for direct additive parameter deltas (w_trained - w_base) stored inside
+# adapter_model.safetensors alongside 2D LoRA (A, B) pairs. Covers all 1D
+# RMSNorm weights, loop_adaln scales/shifts, prelude_reinjection_gate, and biases.
+DELTA_KEY_PREFIX = "delta."
+
+# Adapter schema version:
+#   1 = legacy 7-module PEFT LoRA only
+#   2 = unified full-layer 2D LoRA + direct additive deltas (100% parameter coverage)
+ADAPTER_FORMAT_VERSION = 2
+ADAPTER_TYPE_FULL_LAYER = "teutonic_full_layer_v2"
+
+# Validation bounds for untrusted miner submissions.
+MAX_ADAPTER_BYTES = 1024 * 1024 * 1024  # 1 GiB
+MAX_DELTA_L2_NORM = 1e4
+
+# Default vLLM worker extension class for in-VRAM collective_rpc weight swapping.
+VLLM_WEIGHT_SWAP_EXTENSION_CLS = (
+    "teutonic_m1.eval_server.vllm_weight_swap.TeutonicWeightSwapExtension"
 )
 
 ADAPTER_CONFIG_FILE = "adapter_config.json"

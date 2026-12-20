@@ -1,5 +1,17 @@
-"""Protocol module (Module C): crypto, quorum, Shapley & Pure LOO+LCB scoring, deterministic merge."""
+"""Protocol module (Module C): adapter contract, crypto, quorum, Shapley & Pure LOO+LCB scoring, deterministic merge."""
 
+from teutonic_m1.protocol.adapter import (
+    AdapterValidationResult,
+    ParameterCoverageReport,
+    ParsedAdapter,
+    VllmParamSlice,
+    classify_model_parameters,
+    compute_lora_delta,
+    is_allowed_delta_param_name,
+    parse_adapter_dir,
+    resolve_hf_param_to_vllm_slice,
+    validate_adapter,
+)
 from teutonic_m1.protocol.crypto import (
     CryptoError,
     commitment_hash,
@@ -28,23 +40,33 @@ from teutonic_m1.protocol.shapley import (
 )
 
 __all__ = [
+    "AdapterValidationResult",
     "CryptoError",
     "LooLcbEpochResult",
     "LooLcbMinerResult",
     "MockLedger",
+    "ParameterCoverageReport",
+    "ParsedAdapter",
     "QuorumError",
     "ScreenConfig",
+    "VllmParamSlice",
     "canonical_json_dumps",
     "checkpoint_sha256",
+    "classify_model_parameters",
     "commitment_hash",
+    "compute_lora_delta",
     "decrypt_lora",
     "encrypt_lora",
     "fallback_build_coalition",
     "generate_keypair",
     "inspect_adapter_weights",
+    "is_allowed_delta_param_name",
     "lora_weights_sha256",
     "merge_loras",
     "paired_doc_lcb",
+    "parse_adapter_dir",
+    "resolve_hf_param_to_vllm_slice",
     "score_epoch",
     "score_epoch_loo_lcb",
+    "validate_adapter",
 ]

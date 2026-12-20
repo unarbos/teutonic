@@ -1,7 +1,10 @@
-"""vLLM OpenAI multi-LoRA eval server launcher with B300 tuning and looped-model registration.
+"""vLLM OpenAI eval server launcher with dense weight-swap (collective_rpc) and multi-LoRA modes.
 
-CLI:
-    python -m teutonic_m1.eval_server.server --model <dir> --port 8000 [...tuning]
+Dense weight-swap mode (recommended for Mechanism 1, 100% parameter trainability):
+    python -m teutonic_m1.eval_server.server --model <dir> --port 8000 --weight-swap
+
+Legacy multi-LoRA mode:
+    python -m teutonic_m1.eval_server.server --model <dir> --port 8000 --enable-lora
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
 
 import requests
+
+from teutonic_m1 import config
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +44,66 @@ class ServerConfig:
     enable_prefix_caching: bool = False  # --no-enable-prefix-caching by default
     tensor_parallel_size: int = 1
     trust_remote_code: bool = False
+    weight_swap: bool = False
+    worker_extension_cls: Optional[str] = None
+    dev_mode: bool = False
     extra_args: list[str] = field(default_factory=list)
+
+    @classmethod
+    def dense_weight_swap(
+        cls,
+        model: str,
+        *,
+        host: str = "0.0.0.0",
+        port: int = 8000,
+        served_model_name: Optional[str] = None,
+        dtype: str = "bfloat16",
+        max_model_len: int = 4096,
+        max_num_batched_tokens: int = 32768,
+        gpu_memory_utilization: float = 0.55,
+        enforce_eager: bool = False,
+        enable_prefix_caching: bool = False,
+        tensor_parallel_size: int = 1,
+        trust_remote_code: bool = False,
+        worker_extension_cls: str = config.VLLM_WEIGHT_SWAP_EXTENSION_CLS,
+        extra_args: Optional[list[str]] = None,
+    ) -> ServerConfig:
+        """Build a dense vLLM ServerConfig wired for in-VRAM collective_rpc weight-swapping.
+
+        Note: gpu_memory_utilization defaults to 0.55 on a 288 GB B300 so ~69 GB is used for
+        live weights, ~69 GB for the base shadow copy in HBM3e, and ~90 GB for KV cache/activations.
+        """
+        return cls(
+            model=model,
+            host=host,
+            port=port,
+            served_model_name=served_model_name,
+            dtype=dtype,
+            max_model_len=max_model_len,
+            enable_lora=False,
+            max_num_batched_tokens=max_num_batched_tokens,
+            gpu_memory_utilization=gpu_memory_utilization,
+            enforce_eager=enforce_eager,
+            enable_prefix_caching=enable_prefix_caching,
+            tensor_parallel_size=tensor_parallel_size,
+            trust_remote_code=trust_remote_code,
+            weight_swap=True,
+            worker_extension_cls=worker_extension_cls,
+            dev_mode=True,
+            extra_args=list(extra_args or []),
+        )
 
 
 def build_vllm_env(
     base_env: Optional[Mapping[str, str]] = None,
+    *,
+    cfg: Optional[ServerConfig] = None,
 ) -> dict[str, str]:
-    """Return environment dict with runtime LoRA updating enabled."""
+    """Return environment dict for vLLM server (dev mode for weight-swap / runtime LoRA updating)."""
     env = dict(os.environ if base_env is None else base_env)
     env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+    if cfg is not None and (cfg.weight_swap or cfg.dev_mode):
+        env["VLLM_SERVER_DEV_MODE"] = "1"
     return env
 
 
@@ -75,11 +131,17 @@ def build_vllm_args(cfg: ServerConfig) -> list[str]:
     if cfg.served_model_name:
         args.extend(["--served-model-name", str(cfg.served_model_name)])
 
-    if cfg.enable_lora:
+    if cfg.enable_lora and not cfg.weight_swap:
         args.append("--enable-lora")
         args.extend(["--max-loras", str(cfg.max_loras)])
         args.extend(["--max-lora-rank", str(cfg.max_lora_rank)])
         args.extend(["--max-cpu-loras", str(cfg.max_cpu_loras)])
+
+    ext_cls = cfg.worker_extension_cls
+    if cfg.weight_swap and not ext_cls:
+        ext_cls = config.VLLM_WEIGHT_SWAP_EXTENSION_CLS
+    if ext_cls:
+        args.extend(["--worker-extension-cls", str(ext_cls)])
 
     if cfg.enforce_eager:
         args.append("--enforce-eager")
@@ -107,7 +169,8 @@ def build_vllm_command(
     """Build the full command to launch the vLLM eval server."""
     py = python_executable or sys.executable
     if use_wrapper:
-        return [py, "-m", "teutonic_m1.eval_server.server", *build_vllm_args(cfg)]
+        extra = ["--weight-swap"] if cfg.weight_swap else []
+        return [py, "-m", "teutonic_m1.eval_server.server", *extra, *build_vllm_args(cfg)]
     return [py, "-m", "vllm.entrypoints.openai.api_server", *build_vllm_args(cfg)]
 
 
@@ -170,13 +233,15 @@ def launch_server(
     cmd = build_vllm_command(
         cfg, python_executable=python_executable, use_wrapper=True
     )
-    full_env = build_vllm_env(env)
+    full_env = build_vllm_env(env, cfg=cfg)
     return subprocess.Popen(cmd, env=full_env, stdout=stdout, stderr=stderr)
 
 
 def run_server_in_process(cfg: ServerConfig) -> None:
     """Register the looped-model plugin and start vLLM's OpenAI API server in-process."""
     os.environ["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+    if cfg.weight_swap or cfg.dev_mode:
+        os.environ["VLLM_SERVER_DEV_MODE"] = "1"
     register_looped_model_plugin()
 
     try:
@@ -195,7 +260,7 @@ def run_server_in_process(cfg: ServerConfig) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Launch vLLM OpenAI multi-LoRA eval server for Teutonic Mechanism 1."
+        description="Launch vLLM OpenAI eval server (dense weight-swap or multi-LoRA) for Teutonic Mechanism 1."
     )
     parser.add_argument("--model", required=True, help="Path or HF repo of base model")
     parser.add_argument("--host", default="0.0.0.0")
@@ -236,6 +301,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--trust-remote-code", action="store_true", default=False)
     parser.add_argument(
+        "--weight-swap",
+        action="store_true",
+        default=False,
+        help="Run vLLM in dense mode (enable_lora=False) with in-VRAM collective_rpc weight-swap extension",
+    )
+    parser.add_argument(
+        "--worker-extension-cls",
+        default=None,
+        help="Custom vLLM worker extension qualname (auto-set when --weight-swap is passed)",
+    )
+    parser.add_argument(
+        "--dev-mode",
+        action="store_true",
+        default=False,
+        help="Set VLLM_SERVER_DEV_MODE=1 (auto-set when --weight-swap is passed)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
@@ -247,6 +329,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Optional[Sequence[str]] = None) -> tuple[ServerConfig, bool]:
     parser = build_arg_parser()
     ns, unknown = parser.parse_known_args(argv)
+    weight_swap = bool(ns.weight_swap)
+    enable_lora = False if weight_swap else bool(ns.enable_lora)
+    worker_ext = ns.worker_extension_cls
+    if weight_swap and not worker_ext:
+        worker_ext = config.VLLM_WEIGHT_SWAP_EXTENSION_CLS
+    dev_mode = bool(ns.dev_mode or weight_swap)
     cfg = ServerConfig(
         model=ns.model,
         host=ns.host,
@@ -254,7 +342,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> tuple[ServerConfig, bool
         served_model_name=ns.served_model_name,
         dtype=ns.dtype,
         max_model_len=ns.max_model_len,
-        enable_lora=ns.enable_lora,
+        enable_lora=enable_lora,
         max_loras=ns.max_loras,
         max_lora_rank=ns.max_lora_rank,
         max_cpu_loras=ns.max_cpu_loras,
@@ -264,6 +352,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> tuple[ServerConfig, bool
         enable_prefix_caching=ns.enable_prefix_caching,
         tensor_parallel_size=ns.tensor_parallel_size,
         trust_remote_code=ns.trust_remote_code,
+        weight_swap=weight_swap,
+        worker_extension_cls=worker_ext,
+        dev_mode=dev_mode,
         extra_args=list(unknown),
     )
     return cfg, bool(ns.dry_run)
@@ -273,9 +364,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg, dry_run = parse_args(argv)
     if dry_run:
+        resolved_env = build_vllm_env(cfg=cfg)
+        env_out = {
+            "VLLM_ALLOW_RUNTIME_LORA_UPDATING": resolved_env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"],
+        }
+        if "VLLM_SERVER_DEV_MODE" in resolved_env:
+            env_out["VLLM_SERVER_DEV_MODE"] = resolved_env["VLLM_SERVER_DEV_MODE"]
         info = {
             "command": build_vllm_command(cfg),
-            "env": {"VLLM_ALLOW_RUNTIME_LORA_UPDATING": build_vllm_env()["VLLM_ALLOW_RUNTIME_LORA_UPDATING"]},
+            "env": env_out,
         }
         print(json.dumps(info, indent=2, sort_keys=True))
         return 0

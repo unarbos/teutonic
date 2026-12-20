@@ -1,8 +1,14 @@
-"""Fast bf16/fp32 PyTorch LoRA trainer and mock miner driver (SPEC.md section 7).
+"""Fast bf16/fp32 PyTorch LoRA + full-layer trainer and mock miner driver (SPEC.md section 7).
 
-Trains PEFT/vLLM-compatible LoRA adapters (`adapter_config.json` +
-`adapter_model.safetensors`) on q/k/v/o/gate/up/down projections, supporting
-normal SFT training as well as adversarial poison modes (`ascent` and `noise`).
+Supports two modes:
+- **Full-layer mode** (full_layer=True, format_version=2 / teutonic_full_layer_v2):
+  Attaches LoRA (A, B) pairs to every 2D matrix (q/k/v/o_proj, gate/up/down_proj,
+  reinjection_proj, embed_tokens, lm_head) AND unfreezes every non-LoRA parameter
+  (all RMSNorm weights, loop_adaln scale/shift/norm, prelude_reinjection_gate, biases),
+  recording their exact additive deltas (delta.<param_name> = w_trained - w_base).
+  Achieves 100.0% parameter trainability in a single ~205 MB safetensors bundle.
+- **Legacy 7-module LoRA mode** (full_layer=False, format_version=1):
+  PEFT LoRA on q/k/v/o/gate/up/down projections only.
 
 Heavy dependencies (torch, transformers, peft, safetensors) are imported lazily
 inside functions so importing this module stays lightweight on CPU-only hosts.
@@ -22,6 +28,7 @@ import numpy as np
 
 from teutonic_m1 import config
 from teutonic_m1.contracts import LoraRef
+from teutonic_m1.protocol.adapter import classify_model_parameters
 
 if TYPE_CHECKING:
     from teutonic_m1.data.teutonic_dataset import EpochData
@@ -32,7 +39,7 @@ VALID_MODES = ("sft", "ascent", "noise")
 
 @dataclass
 class TrainResult:
-    """Result returned by `train_lora`."""
+    """Result returned by train_lora / train_full_layer."""
 
     lora_ref: LoraRef
     initial_loss: float
@@ -40,10 +47,13 @@ class TrainResult:
     steps: int
     mode: str
     loss_history: list[float] = field(default_factory=list)
+    full_layer: bool = False
+    trainable_params: int = 0
+    total_base_params: int = 0
 
 
 def adapter_weights_sha256(adapter_dir: str | Path) -> str:
-    """Return sha256 hex digest of `adapter_model.safetensors` bytes (SPEC.md section 3)."""
+    """Return sha256 hex digest of adapter_model.safetensors bytes (SPEC.md section 3)."""
     weights_path = Path(adapter_dir) / config.ADAPTER_WEIGHTS_FILE
     return hashlib.sha256(weights_path.read_bytes()).hexdigest()
 
@@ -114,7 +124,7 @@ def _find_matching_target_modules(
     model: Any,
     requested: Sequence[str],
 ) -> list[str]:
-    """Return the subset of requested target module leaf names present in `model`."""
+    """Return the subset of requested target module leaf names present in model."""
     leaf_names = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
     present = [m for m in requested if m in leaf_names]
     if not present:
@@ -125,17 +135,59 @@ def _find_matching_target_modules(
     return sorted(present)
 
 
+@dataclass
+class _FullLayerState:
+    """Tracks unfrozen non-LoRA base parameters and their original snapshots for delta extraction."""
+
+    # base_param_name -> (live_param_ref, base_fp32_cpu_snapshot, original_dtype)
+    delta_params: dict[str, tuple[Any, Any, Any]] = field(default_factory=dict)
+    total_base_params: int = 0
+    covered_base_params: int = 0
+
+
 def _attach_lora(
     base_model: Any,
     *,
     rank: int,
     alpha: int,
     target_modules: Sequence[str],
-) -> Any:
+    full_layer: bool = False,
+) -> tuple[Any, _FullLayerState]:
     import torch
     from peft import LoraConfig, get_peft_model
 
     matched = _find_matching_target_modules(base_model, target_modules)
+
+    fl_state = _FullLayerState()
+    base_param_map = dict(base_model.named_parameters())
+    fl_state.total_base_params = sum(int(p.numel()) for p in base_param_map.values())
+
+    delta_names: list[str] = []
+    if full_layer:
+        _lora_names, delta_names, report = classify_model_parameters(
+            base_model, lora_target_leaves=matched
+        )
+        fl_state.covered_base_params = report.trainable_params
+        if not report.is_full_coverage:
+            raise ValueError(
+                f"Full-layer training requires 100% parameter coverage, but "
+                f"{len(report.uncovered_names)} parameters are uncovered: "
+                f"{report.uncovered_names[:5]}"
+            )
+    else:
+        fl_state.covered_base_params = sum(
+            int(p.numel())
+            for n, p in base_param_map.items()
+            if n.endswith(".weight") and n[: -len(".weight")].rsplit(".", 1)[-1] in set(matched)
+        )
+
+    # Snapshot base non-LoRA parameters before PEFT wraps the model
+    delta_snapshots: dict[str, tuple[Any, Any]] = {}
+    if full_layer:
+        for dname in delta_names:
+            p = base_param_map[dname]
+            delta_snapshots[dname] = (p.detach().float().cpu().clone(), p.dtype)
+
     lora_cfg = LoraConfig(
         r=int(rank),
         lora_alpha=int(alpha),
@@ -145,21 +197,50 @@ def _attach_lora(
         task_type="CAUSAL_LM",
     )
     peft_model = get_peft_model(base_model, lora_cfg)
+
     # Keep trainable LoRA weights in fp32 for stable optimizer updates even under bf16 autocast.
-    for name, param in peft_model.named_parameters():
+    for _name, param in peft_model.named_parameters():
         if param.requires_grad:
             param.data = param.data.to(dtype=torch.float32)
-    return peft_model
+
+    # Unfreeze every delta parameter and keep in fp32 for exact delta tracking.
+    if full_layer:
+        peft_params = dict(peft_model.named_parameters())
+        for dname in delta_names:
+            peft_key = f"base_model.model.{dname}"
+            if peft_key not in peft_params:
+                raise KeyError(
+                    f"Expected unfrozen delta parameter {peft_key!r} inside PEFT model"
+                )
+            p = peft_params[peft_key]
+            snap_fp32, orig_dtype = delta_snapshots[dname]
+            p.data = p.data.to(dtype=torch.float32)
+            p.requires_grad_(True)
+            fl_state.delta_params[dname] = (p, snap_fp32, orig_dtype)
+
+    return peft_model, fl_state
+
+
+def _restore_delta_params_to_base(fl_state: _FullLayerState, *, restore_dtype: bool = False) -> None:
+    import torch
+
+    with torch.no_grad():
+        for _dname, (param, snap_fp32, orig_dtype) in fl_state.delta_params.items():
+            target_dtype = orig_dtype if restore_dtype else torch.float32
+            param.data = snap_fp32.to(device=param.device, dtype=target_dtype).clone()
+            if restore_dtype:
+                param.requires_grad_(False)
 
 
 def _reset_lora_weights(
     peft_model: Any,
+    fl_state: _FullLayerState,
     *,
     seed: int,
     mode: str,
     noise_std: float = 0.5,
 ) -> None:
-    """Deterministically re-initialize LoRA A/B weights in-place."""
+    """Deterministically re-initialize LoRA A/B weights (and restore/perturb delta params) in-place."""
     import torch
     import torch.nn as nn
 
@@ -167,35 +248,144 @@ def _reset_lora_weights(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
+    delta_param_ids = {id(p) for p, _, _ in fl_state.delta_params.values()}
+
     with torch.no_grad():
+        # First restore all delta params back to exact base snapshot
+        for _dname, (param, snap_fp32, _orig_dtype) in fl_state.delta_params.items():
+            if mode == "noise":
+                param.copy_(
+                    snap_fp32.to(device=param.device, dtype=param.dtype)
+                    + torch.randn_like(param) * float(noise_std)
+                )
+            else:
+                param.copy_(snap_fp32.to(device=param.device, dtype=param.dtype))
+
         for name, param in peft_model.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or id(param) in delta_param_ids:
                 continue
             if mode == "noise":
                 param.copy_(torch.randn_like(param) * float(noise_std))
-            elif "lora_A" in name:
+            elif "lora_A" in name or "lora_embedding_A" in name:
                 nn.init.kaiming_uniform_(param, a=math.sqrt(5))
-            elif "lora_B" in name:
+            elif "lora_B" in name or "lora_embedding_B" in name:
                 nn.init.zeros_(param)
 
 
-def _save_peft_adapter(peft_model: Any, out_dir: str | Path) -> str:
-    """Save PEFT-format adapter_config.json + adapter_model.safetensors and return sha256."""
+def _save_peft_adapter(
+    peft_model: Any,
+    out_dir: str | Path,
+    *,
+    full_layer: bool = False,
+    fl_state: Optional[_FullLayerState] = None,
+    save_dtype: str = "float32",
+) -> str:
+    """Save adapter_config.json + adapter_model.safetensors and return sha256.
+
+    In legacy mode (full_layer=False), delegates directly to peft_model.save_pretrained().
+    In full-layer mode (full_layer=True), writes canonical format_version=2 safetensors
+    containing:
+      - All 2D LoRA pairs normalized to base_model.model.<mod>.lora_A.weight [r, in]
+        and base_model.model.<mod>.lora_B.weight [out, r] (including embed_tokens & lm_head)
+      - All non-LoRA parameter deltas as delta.<param_name> = w_trained - w_base
+    """
+    import torch
+    from safetensors.torch import save_file
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    peft_model.save_pretrained(str(out_path), safe_serialization=True)
 
-    # Canonicalize adapter_config.json for deterministic output across runs.
-    cfg_path = out_path / config.ADAPTER_CONFIG_FILE
-    if cfg_path.exists():
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if isinstance(cfg.get("target_modules"), list):
-            cfg["target_modules"] = sorted(cfg["target_modules"])
-        cfg_path.write_text(
-            json.dumps(cfg, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+    if not full_layer:
+        peft_model.save_pretrained(str(out_path), safe_serialization=True)
+        cfg_path = out_path / config.ADAPTER_CONFIG_FILE
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg.get("target_modules"), list):
+                cfg["target_modules"] = sorted(cfg["target_modules"])
+            cfg_path.write_text(
+                json.dumps(cfg, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        return adapter_weights_sha256(out_path)
 
+    dtype_map = {
+        "float32": torch.float32,
+        "fp32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+    }
+    out_dtype = dtype_map[save_dtype]
+
+    # Collect PEFT LoRA state dict and canonicalize all keys (including lora_embedding_A/B -> lora_A/B.weight)
+    from peft import get_peft_model_state_dict
+
+    peft_sd = get_peft_model_state_dict(peft_model)
+    out_tensors: dict[str, torch.Tensor] = {}
+
+    emb_pairs: dict[str, dict[str, torch.Tensor]] = {}
+    for k, v in peft_sd.items():
+        if k.endswith(".lora_embedding_A"):
+            prefix = k[: -len(".lora_embedding_A")]
+            emb_pairs.setdefault(prefix, {})["A"] = v
+        elif k.endswith(".lora_embedding_B"):
+            prefix = k[: -len(".lora_embedding_B")]
+            emb_pairs.setdefault(prefix, {})["B"] = v
+        elif k.endswith(".lora_A.weight") or k.endswith(".lora_B.weight"):
+            out_tensors[k] = v.detach().to(device="cpu", dtype=out_dtype).contiguous()
+        elif k.endswith(".lora_A.default.weight"):
+            canon = k[: -len(".lora_A.default.weight")] + ".lora_A.weight"
+            out_tensors[canon] = v.detach().to(device="cpu", dtype=out_dtype).contiguous()
+        elif k.endswith(".lora_B.default.weight"):
+            canon = k[: -len(".lora_B.default.weight")] + ".lora_B.weight"
+            out_tensors[canon] = v.detach().to(device="cpu", dtype=out_dtype).contiguous()
+
+    # Convert PEFT embedding LoRA (lora_embedding_A [r, V], lora_embedding_B [H, r])
+    # to canonical (lora_A.weight [r, H] = emb_B.T, lora_B.weight [V, r] = emb_A.T)
+    # so B @ A = emb_A.T @ emb_B.T = (emb_B @ emb_A).T [V, H].
+    for prefix, pair in sorted(emb_pairs.items()):
+        a_canon = pair["B"].detach().transpose(0, 1).to(device="cpu", dtype=out_dtype).contiguous()
+        b_canon = pair["A"].detach().transpose(0, 1).to(device="cpu", dtype=out_dtype).contiguous()
+        out_tensors[f"{prefix}.lora_A.weight"] = a_canon
+        out_tensors[f"{prefix}.lora_B.weight"] = b_canon
+
+    # Extract exact additive deltas for all unfrozen non-LoRA parameters
+    delta_keys: list[str] = []
+    if fl_state is not None:
+        for dname in sorted(fl_state.delta_params.keys()):
+            param, snap_fp32, _orig_dtype = fl_state.delta_params[dname]
+            delta = (param.detach().float().cpu() - snap_fp32).to(dtype=out_dtype).contiguous()
+            key = f"{config.DELTA_KEY_PREFIX}{dname}"
+            out_tensors[key] = delta
+            delta_keys.append(dname)
+
+    sorted_out = {k: out_tensors[k] for k in sorted(out_tensors.keys())}
+    save_file(
+        sorted_out,
+        str(out_path / config.ADAPTER_WEIGHTS_FILE),
+        metadata={"format": "pt", "format_version": str(config.ADAPTER_FORMAT_VERSION)},
+    )
+
+    peft_cfg = peft_model.peft_config["default"]
+    target_mods = sorted(list(peft_cfg.target_modules)) if peft_cfg.target_modules else []
+    adapter_cfg = {
+        "adapter_type": config.ADAPTER_TYPE_FULL_LAYER,
+        "bias": "none",
+        "delta_keys": delta_keys,
+        "format_version": config.ADAPTER_FORMAT_VERSION,
+        "full_layer": True,
+        "lora_alpha": int(peft_cfg.lora_alpha),
+        "lora_dropout": float(peft_cfg.lora_dropout),
+        "peft_type": "LORA",
+        "r": int(peft_cfg.r),
+        "target_modules": target_mods,
+        "task_type": "CAUSAL_LM",
+    }
+    (out_path / config.ADAPTER_CONFIG_FILE).write_text(
+        json.dumps(adapter_cfg, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     return adapter_weights_sha256(out_path)
 
 
@@ -221,6 +411,7 @@ def _eval_batch_loss(
 
 def _train_peft_in_place(
     peft_model: Any,
+    fl_state: _FullLayerState,
     seqs: np.ndarray,
     *,
     out_dir: str | Path,
@@ -234,13 +425,15 @@ def _train_peft_in_place(
     seed: int,
     noise_std: float,
     grad_clip: float,
+    full_layer: bool = False,
+    save_dtype: str = "float32",
 ) -> TrainResult:
     import torch
 
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}; expected one of {VALID_MODES}")
 
-    _reset_lora_weights(peft_model, seed=seed, mode=mode, noise_std=noise_std)
+    _reset_lora_weights(peft_model, fl_state, seed=seed, mode=mode, noise_std=noise_std)
 
     n_seqs = seqs.shape[0]
     eff_batch = max(1, min(int(batch_size), n_seqs))
@@ -249,7 +442,9 @@ def _train_peft_in_place(
 
     if mode == "noise" or steps <= 0:
         final_loss = initial_loss
-        sha = _save_peft_adapter(peft_model, out_dir)
+        sha = _save_peft_adapter(
+            peft_model, out_dir, full_layer=full_layer, fl_state=fl_state, save_dtype=save_dtype
+        )
         return TrainResult(
             lora_ref=LoraRef(uid=uid, epoch=epoch, path=str(out_dir), sha256=sha),
             initial_loss=initial_loss,
@@ -257,10 +452,13 @@ def _train_peft_in_place(
             steps=0,
             mode=mode,
             loss_history=loss_history,
+            full_layer=full_layer,
+            trainable_params=fl_state.covered_base_params,
+            total_base_params=fl_state.total_base_params,
         )
 
-    lora_params = [p for p in peft_model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(lora_params, lr=float(lr), weight_decay=0.0)
+    trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.0)
     rng = np.random.default_rng(seed)
     use_bf16 = device.startswith("cuda")
 
@@ -287,11 +485,13 @@ def _train_peft_in_place(
         objective = loss if mode == "sft" else -loss
         objective.backward()
         if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(lora_params, float(grad_clip))
+            torch.nn.utils.clip_grad_norm_(trainable_params, float(grad_clip))
         optimizer.step()
 
     final_loss = _eval_batch_loss(peft_model, seqs, eff_batch, device)
-    sha = _save_peft_adapter(peft_model, out_dir)
+    sha = _save_peft_adapter(
+        peft_model, out_dir, full_layer=full_layer, fl_state=fl_state, save_dtype=save_dtype
+    )
     return TrainResult(
         lora_ref=LoraRef(uid=uid, epoch=epoch, path=str(out_dir), sha256=sha),
         initial_loss=initial_loss,
@@ -299,6 +499,9 @@ def _train_peft_in_place(
         steps=int(steps),
         mode=mode,
         loss_history=loss_history,
+        full_layer=full_layer,
+        trainable_params=fl_state.covered_base_params,
+        total_base_params=fl_state.total_base_params,
     )
 
 
@@ -322,8 +525,10 @@ def train_lora(
     epoch: int = 0,
     target_modules: Optional[Sequence[str]] = None,
     base_model: Optional[Any] = None,
+    full_layer: bool = False,
+    save_dtype: str = "float32",
 ) -> TrainResult:
-    """Train a single PEFT LoRA adapter and save it to `out_dir`."""
+    """Train a single adapter (legacy 7-module LoRA or full-layer v2) and save it to out_dir."""
     resolved_device = _resolve_device(device)
     seqs = _prepare_token_sequences(tokens, seq_len=seq_len)
 
@@ -337,11 +542,20 @@ def train_lora(
         for p in model.parameters():
             p.requires_grad_(False)
 
-    targets = list(target_modules) if target_modules is not None else list(config.LORA_TARGET_MODULES)
-    peft_model = _attach_lora(model, rank=rank, alpha=alpha, target_modules=targets)
+    if target_modules is not None:
+        targets = list(target_modules)
+    elif full_layer:
+        targets = list(config.FULL_LAYER_LORA_TARGET_MODULES)
+    else:
+        targets = list(config.LORA_TARGET_MODULES)
+
+    peft_model, fl_state = _attach_lora(
+        model, rank=rank, alpha=alpha, target_modules=targets, full_layer=full_layer
+    )
     try:
         return _train_peft_in_place(
             peft_model,
+            fl_state,
             seqs,
             out_dir=out_dir,
             uid=uid,
@@ -354,11 +568,26 @@ def train_lora(
             seed=seed,
             noise_std=noise_std,
             grad_clip=grad_clip,
+            full_layer=full_layer,
+            save_dtype=save_dtype,
         )
     finally:
-        # Unload PEFT wrapper if caller passed a reusable base_model
-        if base_model is not None and hasattr(peft_model, "unload"):
-            peft_model.unload()
+        if base_model is not None:
+            if full_layer:
+                _restore_delta_params_to_base(fl_state, restore_dtype=True)
+            if hasattr(peft_model, "unload"):
+                peft_model.unload()
+
+
+def train_full_layer(
+    base_dir: Optional[str | Path],
+    tokens: str | Path | np.ndarray,
+    out_dir: str | Path,
+    **kwargs: Any,
+) -> TrainResult:
+    """Convenience wrapper for train_lora(..., full_layer=True) (100% parameter trainability)."""
+    kwargs["full_layer"] = True
+    return train_lora(base_dir=base_dir, tokens=tokens, out_dir=out_dir, **kwargs)
 
 
 def train_mock_miners(
@@ -379,12 +608,10 @@ def train_mock_miners(
     grad_clip: float = 1.0,
     target_modules: Optional[Sequence[str]] = None,
     base_model: Optional[Any] = None,
+    full_layer: bool = False,
+    save_dtype: str = "float32",
 ) -> list[LoraRef]:
-    """Train N mock miners on disjoint slices from `epoch_data` plus optional poison LoRAs.
-
-    Loads the base model once and reuses it across all miners by resetting LoRA
-    weights between miners, avoiding repeated checkpoint loads.
-    """
+    """Train N mock miners on disjoint slices from epoch_data plus optional poison adapters."""
     poison_map = dict(poison or {})
     for uid, pmode in poison_map.items():
         if pmode not in ("ascent", "noise"):
@@ -404,8 +631,16 @@ def train_mock_miners(
         for p in model.parameters():
             p.requires_grad_(False)
 
-    targets = list(target_modules) if target_modules is not None else list(config.LORA_TARGET_MODULES)
-    peft_model = _attach_lora(model, rank=rank, alpha=alpha, target_modules=targets)
+    if target_modules is not None:
+        targets = list(target_modules)
+    elif full_layer:
+        targets = list(config.FULL_LAYER_LORA_TARGET_MODULES)
+    else:
+        targets = list(config.LORA_TARGET_MODULES)
+
+    peft_model, fl_state = _attach_lora(
+        model, rank=rank, alpha=alpha, target_modules=targets, full_layer=full_layer
+    )
     refs: list[LoraRef] = []
     try:
         for uid in range(int(n_miners)):
@@ -417,6 +652,7 @@ def train_mock_miners(
             miner_seed = int(seed) + 10007 * int(epoch_data.epoch) + 131 * uid
             res = _train_peft_in_place(
                 peft_model,
+                fl_state,
                 seqs,
                 out_dir=miner_out,
                 uid=uid,
@@ -429,17 +665,22 @@ def train_mock_miners(
                 seed=miner_seed,
                 noise_std=noise_std,
                 grad_clip=grad_clip,
+                full_layer=full_layer,
+                save_dtype=save_dtype,
             )
             refs.append(res.lora_ref)
     finally:
-        if base_model is not None and hasattr(peft_model, "unload"):
-            peft_model.unload()
+        if base_model is not None:
+            if full_layer:
+                _restore_delta_params_to_base(fl_state, restore_dtype=True)
+            if hasattr(peft_model, "unload"):
+                peft_model.unload()
 
     return refs
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Train a PEFT/vLLM-compatible LoRA adapter.")
+    p = argparse.ArgumentParser(description="Train a Mechanism 1 LoRA / full-layer adapter.")
     p.add_argument("--base", required=True, help="Path to base HF checkpoint directory")
     p.add_argument("--tokens", required=True, help="Path to .npy token array (1D or 2D)")
     p.add_argument("--out", required=True, help="Output directory for adapter files")
@@ -456,6 +697,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-clip", type=float, default=1.0, dest="grad_clip")
     p.add_argument("--uid", type=int, default=0)
     p.add_argument("--epoch", type=int, default=0)
+    p.add_argument(
+        "--full-layer",
+        action="store_true",
+        default=False,
+        help="Train 100%% of parameters (all 2D LoRA + 1D norm/AdaLN deltas, format v2)",
+    )
+    p.add_argument("--save-dtype", default="float32", choices=["float32", "bfloat16", "float16"])
     return p
 
 
@@ -478,6 +726,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         grad_clip=args.grad_clip,
         uid=args.uid,
         epoch=args.epoch,
+        full_layer=args.full_layer,
+        save_dtype=args.save_dtype,
     )
     print(
         json.dumps(
@@ -488,6 +738,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "sha256": res.lora_ref.sha256,
                 "mode": res.mode,
                 "steps": res.steps,
+                "full_layer": res.full_layer,
+                "trainable_params": res.trainable_params,
+                "total_base_params": res.total_base_params,
                 "initial_loss": round(res.initial_loss, 6),
                 "final_loss": round(res.final_loss, 6),
             }

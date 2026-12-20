@@ -7,8 +7,8 @@
 ## 0. TL;DR
 
 Teutonic Mechanism 1 trains a **35.015B-parameter looped dense language model**
-(`teutonic-looped-qwen-35b`) collaboratively via epochal **rank-16 LoRA**
-submissions. Each epoch:
+(`teutonic-looped-qwen-35b`) collaboratively via epochal **full-layer v2**
+submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive deltas). Each epoch:
 
 1. Fetch `latest.json` and download the current verified base checkpoint from
    Cloudflare R2.
@@ -53,13 +53,31 @@ submissions. Each epoch:
   `checkpoint_sha256`). Decrypted winning LoRAs are published at
   `loras/mech1/epoch_{e:04d}/`.
 
-## 3. LoRA Submission & Encryption Contract
+## 3. Full-Layer Adapter Submission & Encryption Contract (Format v2)
 
-- **Adapter type:** PEFT LoRA (`adapter_config.json` +
-  `adapter_model.safetensors`)
-- **Rank / Alpha:** `r = 16`, `lora_alpha = 32`
-- **Target modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`,
-  `gate_proj`, `up_proj`, `down_proj`
+- **Adapter type:** `teutonic_full_layer_v2` (`format_version = 2`, single
+  `adapter_config.json` + `adapter_model.safetensors` bundle, ~205 MB for 35B
+  at `r = 16` in bf16 — **100.0% parameter coverage**, 381/381 tensors):
+  1. **2D LoRA pairs** (`base_model.model.<mod>.lora_A.weight` `[r, in]` +
+     `lora_B.weight` `[out, r]`, `dW = (alpha / r) * (B @ A)`) on every 2D
+     matrix: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
+     `up_proj`, `down_proj`, `embed_tokens`, `lm_head` (and
+     `reinjection_proj` if present).
+  2. **Direct additive deltas** (`delta.<param_name> = w_trained - w_base`,
+     ~2.25 MB total in bf16) on every non-LoRA parameter: all `RMSNorm`
+     weights (`input_layernorm`, `post_attention_layernorm`,
+     `post_self_attn_layernorm`, `post_mlp_layernorm`, `model.norm`,
+     `model.loop_adaln_norm`), `model.prelude_reinjection_gate`,
+     `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
+- **Rank / Alpha:** `r = 16`, `lora_alpha = 32` (validator enforces
+  `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds)
+- **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
+  (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
+  vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
+  weight-swap worker extension (`--worker-extension-cls
+  teutonic_m1.eval_server.vllm_weight_swap.TeutonicWeightSwapExtension`,
+  `VLLM_SERVER_DEV_MODE=1`), guaranteeing bit-exact parity with GPU FP32
+  checkpoint merging.
 - **Encryption:** Deterministic tar of adapter directory encrypted with
   ephemeral-static X25519 + HKDF-SHA256 + AES-256-GCM to
   `validator_x25519_pubkey` from `latest.json`.

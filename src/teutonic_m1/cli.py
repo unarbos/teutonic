@@ -176,7 +176,7 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "run":
         from transformers import AutoTokenizer
         from teutonic_m1.data.teutonic_dataset import EpochSampler
-        from teutonic_m1.trainer.train_lora import TrainConfig, train_lora
+        from teutonic_m1.trainer.train_lora import train_full_layer
 
         latest = fetch_latest_manifest(args.r2_base_url)
         epoch = int(latest["current_epoch"])
@@ -197,17 +197,20 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
             epoch=epoch, uid=args.uid, n_sequences=args.steps, seq_len=args.seq_len
         )
 
-        print(f"[miner] Training rank-{config.DEFAULT_LORA_RANK} LoRA ({args.steps} steps)...", flush=True)
-        tcfg = TrainConfig(
-            base_checkpoint=str(ckpt_dir),
-            output_dir=str(lora_dir),
+        print(f"[miner] Training rank-{config.DEFAULT_LORA_RANK} full-layer adapter ({args.steps} steps)...", flush=True)
+        train_full_layer(
+            base_dir=str(ckpt_dir),
+            tokens=batch,
+            out_dir=str(lora_dir),
             rank=config.DEFAULT_LORA_RANK,
             alpha=config.DEFAULT_LORA_ALPHA,
             lr=args.lr,
             steps=args.steps,
             seed=args.seed,
+            uid=args.uid,
+            epoch=epoch,
+            save_dtype="bfloat16",
         )
-        train_lora(tcfg, batch)
 
         print(f"[miner] Encrypting LoRA to validator pubkey {vpub[:16]}...", flush=True)
         encrypt_lora(lora_dir, vpub, enc_path)
@@ -382,7 +385,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         from transformers import AutoTokenizer
         from teutonic_m1.data.teutonic_dataset import EpochSampler
         from teutonic_m1.eval_server.client import EvalClient
-        from teutonic_m1.eval_server.coalition import build_coalition_lora
+        from teutonic_m1.protocol.adapter import validate_adapter
         from teutonic_m1.protocol.merge import merge_loras
 
         work = args.work_dir.resolve()
@@ -421,49 +424,67 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint))
                 sampler = EpochSampler(seed=9000 + args.epoch, cache_dir=str(work / "r2_cache"), tokenizer=tok)
                 eval_seqs = sampler.sample_eval_slice(epoch=args.epoch, n_sequences=64, seq_len=512)
-                client = EvalClient(args.eval_server_url)
-
-                coal_dir = work / "coalitions" / f"epoch_{args.epoch}" / "full"
-                build_coalition_lora([r.path for r in refs], coal_dir)
-                coal_loss = client.loss(eval_seqs, lora_path=str(coal_dir))
-
-                loo_by_uid: dict[int, list[float]] = {}
+                # Strict full-layer adapter schema & numerical validation before scoring
+                valid_refs = []
                 for r in refs:
-                    others = [o.path for o in refs if o.uid != r.uid]
-                    if others:
-                        loo_dir = work / "coalitions" / f"epoch_{args.epoch}" / f"loo_{r.uid}"
-                        build_coalition_lora(others, loo_dir)
-                        loo_res = client.loss(eval_seqs, lora_path=str(loo_dir))
+                    vres = validate_adapter(r.path)
+                    if not vres.valid:
+                        rejected[r.uid] = f"invalid_adapter: {'; '.join(vres.errors[:3])}"
+                        print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
-                        loo_res = client.loss(eval_seqs, lora_path=None)
-                    loo_by_uid[r.uid] = loo_res.per_seq_nll
+                        valid_refs.append(r)
 
-                epoch_res = score_epoch_loo_lcb(
-                    [r.uid for r in refs],
-                    coal_loss.per_seq_nll,
-                    loo_by_uid,
-                    z=args.lcb_z,
-                    gain_scale=args.gain_scale,
-                )
-                lcb_scores = epoch_res.lcb_scores
+                if not valid_refs:
+                    lcb_scores = {}
+                else:
+                    client = EvalClient(args.eval_server_url, weight_swap=True)
+                    n_coal = len(valid_refs)
+                    full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
+                    coal_loss = client.loss_coalition(eval_seqs, full_weighted)
 
-                winners = [r for r in refs if epoch_res.reward_weights.get(r.uid, 0.0) > 0.0]
-                if winners:
-                    next_ckpt = work / "checkpoints" / f"epoch_{args.epoch + 1:04d}"
-                    w_map = {r.uid: epoch_res.reward_weights[r.uid] for r in winners}
-                    merge_loras(args.base_checkpoint, winners, w_map, next_ckpt, epoch=args.epoch)
-                    if not args.dry_run:
-                        store = R2ArtifactStore(R2Config.from_env(args.r2_env))
-                        m = store.publish_checkpoint(next_ckpt, args.epoch + 1)
-                        store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
-                        store.publish_latest_pointer(
-                            current_epoch=args.epoch + 1,
-                            checkpoint_sha256=m["checkpoint_sha256"],
-                            validator_x25519_pubkey=args.validator_pubkey,
-                            netuid=args.netuid,
-                            mecid=args.mecid,
-                            channel=args.channel,
+                    loo_by_uid: dict[int, list[float]] = {}
+                    for r in valid_refs:
+                        others = [o for o in valid_refs if o.uid != r.uid]
+                        if others:
+                            loo_weighted = [(o.path, 1.0 / len(others)) for o in others]
+                            loo_res = client.loss_coalition(eval_seqs, loo_weighted)
+                        else:
+                            loo_res = client.loss_coalition(eval_seqs, [])
+                        loo_by_uid[r.uid] = loo_res.per_seq_nll
+
+                    epoch_res = score_epoch_loo_lcb(
+                        [r.uid for r in valid_refs],
+                        coal_loss.per_seq_nll,
+                        loo_by_uid,
+                        z=args.lcb_z,
+                        gain_scale=args.gain_scale,
+                    )
+                    lcb_scores = epoch_res.lcb_scores
+
+                    winners = [r for r in valid_refs if epoch_res.reward_weights.get(r.uid, 0.0) > 0.0]
+                    if winners:
+                        next_ckpt = work / "checkpoints" / f"epoch_{args.epoch + 1:04d}"
+                        weighted_winners = [
+                            (r.path, epoch_res.reward_weights[r.uid]) for r in winners
+                        ]
+                        merge_loras(
+                            args.base_checkpoint,
+                            weighted_winners,
+                            next_ckpt,
+                            epoch=args.epoch,
                         )
+                        if not args.dry_run:
+                            store = R2ArtifactStore(R2Config.from_env(args.r2_env))
+                            m = store.publish_checkpoint(next_ckpt, args.epoch + 1)
+                            store.publish_loras(work / "published" / f"epoch_{args.epoch}", args.epoch)
+                            store.publish_latest_pointer(
+                                current_epoch=args.epoch + 1,
+                                checkpoint_sha256=m["checkpoint_sha256"],
+                                validator_x25519_pubkey=args.validator_pubkey,
+                                netuid=args.netuid,
+                                mecid=args.mecid,
+                                channel=args.channel,
+                            )
 
             kp = None if args.dry_run else _load_keypair(args.key_uri, args.keyfile)
             wres = ledger.set_epoch_weights(

@@ -1,11 +1,9 @@
-"""Exact rank-concatenated coalition LoRA construction with thin-QR + SVD compression.
+"""Exact rank-concatenated coalition LoRA + linear additive-delta construction.
 
-See SPEC.md section 5:
-  B_sum = [c1*(a1/r1)*B1, c2*(a2/r2)*B2, ...]
-  A_sum = [A1; A2; ...]
-  Output adapter has r = min(sum(r_i), max_lora_rank), alpha = r (scale 1).
-  When sum(r_i) > max_lora_rank, compress via thin QR on B_sum and A_sum^T
-  followed by SVD of the small core matrix, truncated to max_lora_rank.
+Supports both:
+- 2D LoRA pairs: B_sum = [c1*(a1/r1)*B1, ...], A_sum = [A1; ...], with thin-QR + SVD
+  compression when sum(r_i) > max_lora_rank.
+- Direct additive deltas (delta.<param_name>): exact linear sum sum_i c_i * delta_i.
 """
 
 from __future__ import annotations
@@ -21,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from teutonic_m1 import config
 from teutonic_m1.config import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE
 
 logger = logging.getLogger(__name__)
@@ -57,7 +56,6 @@ def _load_safetensors_fp64(weights_path: Path) -> dict[str, np.ndarray]:
         raw = np_load_file(str(weights_path))
         return {k: np.asarray(v, dtype=np.float64) for k, v in raw.items()}
     except TypeError:
-        # bfloat16 is not supported by safetensors.numpy; fall back to lazy torch
         import torch
         from safetensors.torch import load_file as pt_load_file
 
@@ -126,16 +124,13 @@ def _canonicalize_svd_signs(
 def _compress_low_rank(
     b_sum: np.ndarray, a_sum: np.ndarray, target_rank: int
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Compress B_sum @ A_sum to rank <= target_rank via thin QR + core SVD.
-
-    Returns (B_out, A_out, frob_error, frob_norm).
-    """
+    """Compress B_sum @ A_sum to rank <= target_rank via thin QR + core SVD."""
     out_dim, _ = b_sum.shape
     _, in_dim = a_sum.shape
 
     q_b, r_b = np.linalg.qr(b_sum, mode="reduced")
     q_a, r_a = np.linalg.qr(a_sum.T, mode="reduced")
-    core = r_b @ r_a.T  # shape [p, q] where p, q <= sum(r_i)
+    core = r_b @ r_a.T
 
     u, s, vt = np.linalg.svd(core, full_matrices=False)
     u, vt = _canonicalize_svd_signs(u, vt)
@@ -165,7 +160,7 @@ def build_coalition_with_info(
     *,
     dtype: str = "float32",
 ) -> CoalitionInfo:
-    """Build a coalition LoRA adapter and return detailed CoalitionInfo."""
+    """Build a coalition adapter (2D LoRA + linear additive deltas) and return CoalitionInfo."""
     if not members:
         raise ValueError("members must be non-empty")
     if max_lora_rank <= 0:
@@ -176,8 +171,10 @@ def build_coalition_with_info(
 
     loaded_members: list[dict[str, Any]] = []
     all_prefixes: set[str] = set()
+    all_delta_keys: set[str] = set()
     target_modules_union: set[str] = set()
     base_model_name: str | None = None
+    any_full_layer = False
 
     for adapter_dir_str, coeff in members:
         adapter_dir = Path(adapter_dir_str)
@@ -192,6 +189,9 @@ def build_coalition_with_info(
         if r <= 0:
             raise ValueError(f"Invalid rank r={r} in {cfg_path}")
 
+        if int(cfg.get("format_version", 1)) >= 2 or cfg.get("full_layer"):
+            any_full_layer = True
+
         if base_model_name is None and cfg.get("base_model_name_or_path"):
             base_model_name = str(cfg["base_model_name_or_path"])
 
@@ -203,7 +203,13 @@ def build_coalition_with_info(
 
         tensors = _load_safetensors_fp64(weights_path)
         pairs: dict[str, dict[str, np.ndarray]] = {}
+        deltas: dict[str, np.ndarray] = {}
         for key, arr in tensors.items():
+            if key.startswith(config.DELTA_KEY_PREFIX):
+                deltas[key] = arr
+                all_delta_keys.add(key)
+                any_full_layer = True
+                continue
             parsed = _parse_lora_key(key)
             if parsed is None:
                 continue
@@ -224,15 +230,15 @@ def build_coalition_with_info(
                 "scale": float(coeff) * (alpha / float(r)),
                 "sha256": _sha256_file(weights_path),
                 "pairs": pairs,
+                "deltas": deltas,
             }
         )
 
-    if not all_prefixes:
-        raise ValueError("No LoRA A/B tensor pairs found in any member adapter")
+    if not all_prefixes and not all_delta_keys:
+        raise ValueError("No LoRA A/B tensor pairs or delta tensors found in any member adapter")
 
     sorted_prefixes = sorted(all_prefixes)
 
-    # Determine uncompressed rank (max across modules; uniform in standard PEFT adapters)
     module_uncompressed_ranks: dict[str, int] = {}
     for prefix in sorted_prefixes:
         r_mod = sum(
@@ -242,9 +248,8 @@ def build_coalition_with_info(
         )
         module_uncompressed_ranks[prefix] = r_mod
 
-    uncompressed_rank = max(module_uncompressed_ranks.values())
+    uncompressed_rank = max(module_uncompressed_ranks.values()) if module_uncompressed_ranks else 0
     if uncompressed_rank == 0:
-        # All coefficients are zero: emit a valid rank-1 zero adapter
         r_out = 1
         compressed = False
     else:
@@ -257,43 +262,49 @@ def build_coalition_with_info(
     total_norm_sq = 0.0
 
     for prefix in sorted_prefixes:
-        active_b: list[np.ndarray] = []
-        active_a: list[np.ndarray] = []
+        b_blocks: list[np.ndarray] = []
+        a_blocks: list[np.ndarray] = []
         out_dim: int | None = None
         in_dim: int | None = None
 
         for m in loaded_members:
-            if prefix not in m["pairs"]:
+            ab = m["pairs"].get(prefix)
+            if ab is None:
                 continue
-            a_mat = m["pairs"][prefix]["A"]
-            b_mat = m["pairs"][prefix]["B"]
-            out_dim = b_mat.shape[0]
-            in_dim = a_mat.shape[1]
+            a_i = ab["A"]
+            b_i = ab["B"]
+            if out_dim is None:
+                out_dim = b_i.shape[0]
+                in_dim = a_i.shape[1]
+            elif b_i.shape[0] != out_dim or a_i.shape[1] != in_dim:
+                raise ValueError(
+                    f"Shape mismatch for {prefix}: expected ({out_dim}, {in_dim}), "
+                    f"got ({b_i.shape[0]}, {a_i.shape[1]}) in {m['path']}"
+                )
             if m["coeff"] == 0.0:
                 continue
-            active_b.append(m["scale"] * b_mat)
-            active_a.append(a_mat)
+            b_blocks.append(b_i * m["scale"])
+            a_blocks.append(a_i)
 
         assert out_dim is not None and in_dim is not None
-
-        if not active_b:
+        if not b_blocks:
             b_out = np.zeros((out_dim, r_out), dtype=np.float64)
             a_out = np.zeros((r_out, in_dim), dtype=np.float64)
             mod_err = 0.0
             mod_norm = 0.0
         else:
-            b_sum = np.concatenate(active_b, axis=1)  # [out_dim, R_mod]
-            a_sum = np.concatenate(active_a, axis=0)  # [R_mod, in_dim]
-            r_mod = a_sum.shape[0]
+            b_sum = np.concatenate(b_blocks, axis=1)
+            a_sum = np.concatenate(a_blocks, axis=0)
+            cur_rank = b_sum.shape[1]
 
-            if r_mod > r_out:
+            if cur_rank > r_out:
                 b_out, a_out, mod_err, mod_norm = _compress_low_rank(b_sum, a_sum, r_out)
             else:
-                if r_mod < r_out:
+                if cur_rank < r_out:
                     b_out = np.zeros((out_dim, r_out), dtype=np.float64)
                     a_out = np.zeros((r_out, in_dim), dtype=np.float64)
-                    b_out[:, :r_mod] = b_sum
-                    a_out[:r_mod, :] = a_sum
+                    b_out[:, :cur_rank] = b_sum
+                    a_out[:cur_rank, :] = a_sum
                 else:
                     b_out = b_sum
                     a_out = a_sum
@@ -302,46 +313,76 @@ def build_coalition_with_info(
 
         total_err_sq += mod_err * mod_err
         total_norm_sq += mod_norm * mod_norm
-        if mod_err > 0.0 or compressed:
-            per_module_error[prefix] = {
-                "frob_error": mod_err,
-                "frob_norm": mod_norm,
-                "rel_frob_error": (mod_err / mod_norm) if mod_norm > 0.0 else 0.0,
-            }
+        per_module_error[prefix] = {
+            "frob_error": mod_err,
+            "frob_norm": mod_norm,
+            "rel_frob_error": (mod_err / mod_norm) if mod_norm > 0.0 else 0.0,
+        }
 
         out_tensors[f"{prefix}.lora_A.weight"] = a_out
         out_tensors[f"{prefix}.lora_B.weight"] = b_out
 
+    # Linearly combine all direct additive deltas: delta_out = sum_i coeff_i * delta_i
+    for dkey in sorted(all_delta_keys):
+        acc: np.ndarray | None = None
+        for m in loaded_members:
+            arr = m["deltas"].get(dkey)
+            if arr is None:
+                continue
+            contrib = arr * m["coeff"]
+            if acc is None:
+                acc = contrib.copy()
+            else:
+                if contrib.shape != acc.shape:
+                    raise ValueError(
+                        f"Delta shape mismatch for {dkey}: {contrib.shape} vs {acc.shape} in {m['path']}"
+                    )
+                acc = acc + contrib
+        if acc is not None:
+            out_tensors[dkey] = acc
+
     frob_error = math.sqrt(total_err_sq)
-    frob_norm = math.sqrt(total_norm_sq)
-    rel_frob_error = (frob_error / frob_norm) if frob_norm > 0.0 else 0.0
+    total_norm = math.sqrt(total_norm_sq)
+    rel_frob_error = (frob_error / total_norm) if total_norm > 0.0 else 0.0
 
     weights_out = out_path / ADAPTER_WEIGHTS_FILE
     _save_safetensors(out_tensors, weights_out, dtype=dtype)
     adapter_sha256 = _sha256_file(weights_out)
 
+    if not target_modules_union:
+        for prefix in sorted_prefixes:
+            target_modules_union.add(prefix.rsplit(".", 1)[-1])
+
     adapter_cfg: dict[str, Any] = {
-        "bias": "none",
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "r": r_out,
         "lora_alpha": r_out,
         "lora_dropout": 0.0,
-        "peft_type": "LORA",
-        "r": r_out,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "inference_mode": True,
         "target_modules": sorted(target_modules_union),
-        "task_type": "CAUSAL_LM",
     }
+    if any_full_layer:
+        adapter_cfg["format_version"] = config.ADAPTER_FORMAT_VERSION
+        adapter_cfg["adapter_type"] = config.ADAPTER_TYPE_FULL_LAYER
+        adapter_cfg["full_layer"] = True
+        adapter_cfg["delta_keys"] = sorted(
+            k[len(config.DELTA_KEY_PREFIX) :] for k in all_delta_keys
+        )
     if base_model_name is not None:
         adapter_cfg["base_model_name_or_path"] = base_model_name
 
-    cfg_out = out_path / ADAPTER_CONFIG_FILE
-    cfg_out.write_text(
+    (out_path / ADAPTER_CONFIG_FILE).write_text(
         json.dumps(adapter_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 
     meta = {
         "adapter_sha256": adapter_sha256,
         "compressed": compressed,
-        "dtype": dtype,
         "frob_error": frob_error,
+        "full_layer": any_full_layer,
         "max_lora_rank": max_lora_rank,
         "members": [
             {
@@ -392,7 +433,7 @@ def build_coalition(
     *,
     dtype: str = "float32",
 ) -> str:
-    """Build a coalition LoRA adapter in out_dir and return str(out_dir)."""
+    """Build a coalition adapter in out_dir and return str(out_dir)."""
     info = build_coalition_with_info(
         members=members,
         out_dir=out_dir,
