@@ -54,6 +54,7 @@ class FakeWorker:
     """Simulates one weight-swap GPU worker: exclusive passes, deterministic losses."""
 
     registry: dict[str, "FakeWorker"] = {}
+    loaded_model: Optional[str] = None
     lock = threading.Lock()
 
     def __init__(self, url: str, *, weight_swap: bool = True, delay: float = 0.0,
@@ -80,7 +81,11 @@ class FakeWorker:
 
     def collective_rpc(self, method: str, **kw: Any) -> list[Any]:
         assert method == "get_weight_swap_status"
-        return [{"shadow_ready": self.shadow_ready, "active_coalition_sha256": self.active_sha}]
+        info: dict[str, Any] = {"shadow_ready": self.shadow_ready, "active_coalition_sha256": self.active_sha}
+        if FakeWorker.loaded_model is not None:
+            # Mimic a real worker reporting the base checkpoint it was launched with.
+            info["model_path"] = FakeWorker.loaded_model
+        return [info]
 
     def snapshot_base_weights(self) -> list[Any]:
         self.snapshots += 1
@@ -121,6 +126,7 @@ class FakeWorker:
 @pytest.fixture(autouse=True)
 def _reset_registry():
     FakeWorker.registry = {}
+    FakeWorker.loaded_model = None
     yield
 
 
@@ -305,6 +311,7 @@ def _install_mocks(monkeypatch: pytest.MonkeyPatch, n_miners: int, tmp_path: Pat
 
 
 def _run(tmp_path: Path, tag: str, url_args: list[str], *, state: bool = True, extra: list[str] | None = None) -> dict[str, Any]:
+    FakeWorker.loaded_model = str(tmp_path / "base")
     work = tmp_path / tag
     argv = (["--state-db", str(work / "state.db")] if state else ["--no-state-db"]) + [
         "run-epoch", "--epoch", "0", "--base-checkpoint", str(tmp_path / "base"),

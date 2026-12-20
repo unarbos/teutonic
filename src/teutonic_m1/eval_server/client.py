@@ -520,16 +520,66 @@ class EvalClientPool:
                 self._active_by_url[url] -= 1
             self._available.put(client)
 
-    def prepare_workers(self) -> dict[str, dict[str, Any]]:
+    def prepare_workers(
+        self,
+        expected_base_path: Optional[str | os.PathLike[str]] = None,
+        expected_base_sha: Optional[str] = None,
+    ) -> dict[str, dict[str, Any]]:
         """Check every worker: reuse an existing base shadow (``shadow_ready``) or snapshot it.
 
         Never re-snapshots a worker whose shadow is already ready (its live weights may hold a
         coalition mid-pass from another process otherwise, and re-cloning is wasteful). A worker
         that reports an active coalition is reset to base. Raises ``EvalPoolError`` if any worker
         is unreachable or unhealthy.
+
+        When ``expected_base_path`` and/or ``expected_base_sha`` are given, every worker must
+        report (via ``get_weight_swap_status``) that it has that base checkpoint loaded:
+        ``model_path`` must resolve to the same directory as ``expected_base_path``, and, when both
+        are known, the worker's ``base_sha256`` must equal ``expected_base_sha``. A worker that
+        does not report its loaded model, or reports a different one, raises ``EvalPoolError``
+        instead of silently scoring against a stale base checkpoint.
         """
         status: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
+        check_base = expected_base_path is not None or expected_base_sha is not None
+        exp_path_resolved: Optional[str] = None
+        if expected_base_path is not None:
+            exp_path_resolved = str(Path(expected_base_path).resolve())
+
+        def base_mismatch(url: str, info: dict[str, Any]) -> Optional[str]:
+            if not check_base:
+                return None
+            loaded = info.get("model_path_resolved") or info.get("model_path")
+            loaded_sha = info.get("base_sha256")
+            if exp_path_resolved is not None:
+                if not loaded:
+                    return (
+                        f"{url}: eval worker does not report its loaded model_path "
+                        f"(expected base checkpoint {exp_path_resolved}); restart the eval server "
+                        f"with the current code and --model {exp_path_resolved}"
+                    )
+                try:
+                    loaded_resolved = str(Path(str(loaded)).resolve())
+                except Exception:  # noqa: BLE001
+                    loaded_resolved = str(loaded)
+                if loaded_resolved != exp_path_resolved:
+                    return (
+                        f"{url}: eval worker has base checkpoint {loaded_resolved} loaded, but this "
+                        f"epoch's --base-checkpoint is {exp_path_resolved}; restart the eval servers "
+                        f"with --model {exp_path_resolved}"
+                    )
+            if expected_base_sha:
+                if exp_path_resolved is None and not loaded_sha:
+                    return (
+                        f"{url}: eval worker does not report its base_sha256 "
+                        f"(expected {expected_base_sha})"
+                    )
+                if loaded_sha and str(loaded_sha).lower() != str(expected_base_sha).lower():
+                    return (
+                        f"{url}: eval worker base checkpoint sha256 {loaded_sha} != expected "
+                        f"base checkpoint sha256 {expected_base_sha} (loaded model {loaded})"
+                    )
+            return None
 
         def check(client: Any) -> tuple[str, dict[str, Any], Optional[str]]:
             url = self._url_of(client)
@@ -544,6 +594,9 @@ class EvalClientPool:
                     info = dict(res[0]) if res and isinstance(res[0], dict) else {}
                 except Exception as exc:  # noqa: BLE001 - older servers may not expose status
                     info = {"status_error": f"{type(exc).__name__}: {exc}"}
+                mismatch = base_mismatch(url, info)
+                if mismatch:
+                    return url, info, mismatch
                 if not info.get("shadow_ready", False):
                     client.snapshot_base_weights()
                     info["snapshotted"] = True

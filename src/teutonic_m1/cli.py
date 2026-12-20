@@ -1693,10 +1693,20 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 else:
                     pool = EvalClientPool(eval_urls, weight_swap=True)
                     try:
-                        worker_status = pool.prepare_workers()
+                        from teutonic_m1.dashboard.live import base_checkpoint_sha256 as _base_ckpt_sha
+
+                        _expected_base = Path(args.base_checkpoint).resolve()
+                        _expected_base_sha = _base_ckpt_sha(_expected_base)
+                        # Refuse to score if any eval worker still has a stale base checkpoint loaded.
+                        worker_status = pool.prepare_workers(
+                            expected_base_path=_expected_base,
+                            expected_base_sha=_expected_base_sha,
+                        )
                         print(
                             f"[validator] Eval pool: {len(pool)} worker(s) {', '.join(pool.urls)} "
-                            f"(shadow_ready={[bool(v.get('shadow_ready') or v.get('snapshotted')) for v in worker_status.values()]})",
+                            f"(shadow_ready={[bool(v.get('shadow_ready') or v.get('snapshotted')) for v in worker_status.values()]}) "
+                            f"base={_expected_base} base_sha256={_expected_base_sha} "
+                            f"worker_models={sorted({str(v.get('model_path')) for v in worker_status.values()})}",
                             flush=True,
                         )
                         t_eval = time.monotonic()

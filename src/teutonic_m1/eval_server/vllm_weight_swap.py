@@ -209,14 +209,78 @@ class TeutonicWeightSwapExtension:
         self._ws_adapter_cache.clear()
         return {"evicted": n}
 
+    def _ws_loaded_model_path(self) -> Optional[str]:
+        """Return the ``--model`` path this vLLM worker was launched with (if discoverable)."""
+        candidates = [getattr(self, "model_config", None)]
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None:
+            candidates.append(getattr(vllm_config, "model_config", None))
+        for mc in candidates:
+            if mc is None:
+                continue
+            for attr in ("model", "model_weights"):
+                val = getattr(mc, attr, None)
+                if isinstance(val, (str, Path)) and str(val):
+                    return str(val)
+        override = getattr(self, "_ws_test_model_path", None)
+        if isinstance(override, (str, Path)) and str(override):
+            return str(override)
+        return None
+
+    @staticmethod
+    def _ws_read_base_sha256(model_path: Optional[str]) -> Optional[str]:
+        """Read the checkpoint SHA-256 recorded for ``model_path``.
+
+        Prefers ``merge_manifest.json`` (``merged_checkpoint_sha256`` / ``base_sha256_after``),
+        then ``checkpoint_manifest.json`` / ``manifest.json`` (``checkpoint_sha256``). Never
+        re-hashes the multi-GB shards.
+        """
+        if not model_path:
+            return None
+        root = Path(model_path)
+        if not root.is_dir():
+            return None
+        for name, keys in (
+            ("merge_manifest.json", ("merged_checkpoint_sha256", "base_sha256_after")),
+            ("checkpoint_manifest.json", ("checkpoint_sha256",)),
+            ("manifest.json", ("checkpoint_sha256",)),
+        ):
+            mp = root / name
+            if not mp.is_file():
+                continue
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - unreadable manifest: try the next one
+                continue
+            if isinstance(data, dict):
+                for k in keys:
+                    sha = data.get(k)
+                    if isinstance(sha, str) and sha:
+                        return sha
+        return None
+
     def get_weight_swap_status(self) -> dict[str, Any]:
-        """Return diagnostic status of the weight-swap worker extension."""
+        """Return diagnostic status of the weight-swap worker extension.
+
+        Includes the loaded base checkpoint (``model_path`` and its recorded ``base_sha256``)
+        so the validator can refuse to score against a stale base checkpoint.
+        """
         self._ws_ensure_state()
+        model_path = self._ws_loaded_model_path()
+        resolved = None
+        if model_path:
+            try:
+                resolved = str(Path(model_path).resolve())
+            except Exception:  # noqa: BLE001
+                resolved = model_path
         return {
             "shadow_ready": bool(self._ws_base_shadow),
             "shadow_tensors": len(self._ws_base_shadow),
             "cached_adapters": len(self._ws_adapter_cache),
             "active_coalition_sha256": self._ws_active_coalition_sha,
+            "model_path": model_path,
+            "model_path_resolved": resolved,
+            "base_sha256": self._ws_read_base_sha256(model_path),
         }
 
     def apply_coalition(
