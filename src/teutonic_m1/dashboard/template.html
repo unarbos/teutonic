@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Teutonic Mechanism {{MECH_ID}} Dashboard</title>
+  <title>Teutonic Mechanism 1 Dashboard</title>
   <link rel="icon" type="image/jpeg" href="favicon.png">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
@@ -141,11 +141,11 @@ tr:hover small{color:inherit}
     <div id="error" class="error-banner" role="alert" hidden>Dashboard refresh failed</div>
     <dl class="weight-grid">
       <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
-      <div><dt>QUORUM</dt><dd id="quorum">--</dd></div>
+      <div><dt id="quorum-label">WINDOW COMMITS</dt><dd id="quorum">--</dd></div>
       <div><dt>COALITION LOSS</dt><dd id="loss">--</dd></div>
-      <div><dt>TOTAL Δ</dt><dd id="delta">--</dd></div>
+      <div><dt>TOTAL Δ LOSS</dt><dd id="delta">--</dd></div>
       <div><dt>MERGED LORAS</dt><dd id="merged">--</dd></div>
-      <div><dt>POISON REJECTED</dt><dd id="poison">--</dd></div>
+      <div><dt>REJECTED</dt><dd id="poison">--</dd></div>
     </dl>
     <section id="mini-loss">
       <div class="section-heading"><h2>EPOCH-BY-EPOCH LOSS CURVE</h2><span id="mode"></span></div>
@@ -155,7 +155,7 @@ tr:hover small{color:inherit}
         <div id="mini-loss-tip" hidden></div>
       </div>
       <div class="table-wrap" id="epochs">
-        <table><thead><tr><th>Epoch</th><th>Pre-merge</th><th>Post-merge</th><th>Δ</th><th>Next fresh</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th></tr></thead>
+        <table><thead><tr><th>Epoch</th><th>Status</th><th>Coalition loss</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
         <tbody id="series"></tbody></table>
       </div>
     </section>
@@ -164,7 +164,7 @@ tr:hover small{color:inherit}
       <div id="progress"><div></div></div>
       <div id="cutoff"></div>
       <div class="table-wrap">
-        <table><thead><tr><th>UID</th><th>Commitment</th><th>Block</th><th>Submitted</th><th>Status</th></tr></thead>
+        <table><thead><tr><th>UID</th><th>Commitment</th><th>Block</th><th>Hotkey</th><th>Status</th></tr></thead>
         <tbody id="pending"></tbody></table>
       </div>
     </section>
@@ -172,6 +172,10 @@ tr:hover small{color:inherit}
       <div class="section-heading"><h2>LOO EVALUATIONS</h2><span id="eval-label"></span></div>
       <div id="eval-progress" role="progressbar" aria-label="Leave-one-out evaluation progress"><div></div></div>
       <div id="eval-meta"></div>
+      <div class="table-wrap" id="live-eval-wrap" hidden>
+        <table><thead><tr><th>UID</th><th>LOO Loss</th><th>LOO Gain (Δ)</th><th>Marginal LCB</th><th>Provisional Weight</th><th>Projected Merge</th></tr></thead>
+        <tbody id="live-eval-body"></tbody></table>
+      </div>
     </section>
     <section>
       <div class="section-heading history-heading-bar">
@@ -180,6 +184,7 @@ tr:hover small{color:inherit}
           <div class="history-filters" id="filters">
             <button aria-pressed="true" value="">ALL</button>
             <button aria-pressed="false" value="merged">MERGED</button>
+            <button aria-pressed="false" value="evaluating">EVALUATING</button>
             <button aria-pressed="false" value="screened_out">SCREENED OUT</button>
             <button aria-pressed="false" value="poison">POISON</button>
             <button aria-pressed="false" value="zero_reward">ZERO REWARD</button>
@@ -196,10 +201,10 @@ tr:hover small{color:inherit}
             <th data-key="uid"><button>UID</button></th>
             <th data-key="commitment"><button>COMMITMENT</button></th>
             <th data-key="status"><button>STATUS</button></th>
-            <th data-key="individual_loss"><button>INDIVIDUAL LOSS</button></th>
-            <th data-key="delta_vs_base"><button>Δ VS BASE</button></th>
-            <th data-key="shapley"><button>SHAPLEY φ</button></th>
-            <th data-key="reward_pct"><button>REWARD w (% OF M{{MECH_ID}} EMISSION)</button></th>
+            <th data-key="loo_loss"><button>LOO LOSS</button></th>
+            <th data-key="delta_vs_base"><button title="loo_loss − coalition_loss; positive = the miner lowers loss">LOO GAIN (Δ)</button></th>
+            <th data-key="marginal_lcb"><button>MARGINAL LCB</button></th>
+            <th data-key="reward_pct"><button>REWARD SHARE</button></th>
           </tr></thead>
           <tbody id="history"></tbody>
         </table>
@@ -214,6 +219,8 @@ const show = value => value ?? "--";
 const fixed = value => value == null ? "--" : value.toFixed(6);
 const signed = value => (value > 0 ? "+" : "") + fixed(value);
 const tone = value => value < 0 ? "good" : value > 0 ? "bad" : "";
+// LOO gain = loo_loss − coalition_loss: positive means the miner improves (lowers) loss.
+const gainTone = value => value > 0 ? "good" : value < 0 ? "bad" : "";
 const label = value => String(show(value)).replaceAll("_"," ").toUpperCase();
 function theme(value) {
   document.documentElement.dataset.theme = value;
@@ -245,8 +252,17 @@ function table(id, rows, draw, empty="NO RESULTS") {
 
 let data, filter = "", key = "epoch", direction = -1;
 const epochFilter = el("filter-epoch");
+function updateFilterPills() {
+  const present = new Set(data.history.map(r => r.status));
+  for (const b of el("filters").querySelectorAll("button")) {
+    if (!b.value) continue;
+    const legacy = ["screened_out","poison","rejected_late"].includes(b.value);
+    b.hidden = legacy && !present.has(b.value) && filter !== b.value;
+  }
+}
 function historyTable() {
   if (!data) return;
+  updateFilterPills();
   const rows = data.history.filter(r => (!filter || r.status === filter) &&
     (!epochFilter.value || String(r.epoch) === epochFilter.value));
   rows.sort((a,b) => {
@@ -261,18 +277,21 @@ function historyTable() {
     cell(tr,r.epoch);
     cell(tr,r.uid);
     hash(cell(tr),r.commitment);
-    const color = {merged:"good",poison:"bad",screened_out:"bad",zero_reward:"warn",rejected_late:"muted"};
-    const status = cell(tr,label(r.status), "verdict " + (color[r.status] || ""));
+    const color = {merged:"good",poison:"bad",screened_out:"bad",zero_reward:"warn",rejected_late:"muted",evaluating:"muted",closed:"muted",failed:"bad"};
+    const pendingEval = r.provisional === true || ["evaluating","closed","failed"].includes(r.status);
+    let statusText = label(r.status);
+    if (pendingEval && r.projected_merge != null) statusText += r.projected_merge ? " · MERGE" : " · DROP";
+    const status = cell(tr,statusText, "verdict " + (color[r.status] || ""));
     if (r.reject_reason) {
       const reason = document.createElement("small");
       reason.className = "mono";
       reason.textContent = r.reject_reason;
       status.append(reason);
     }
-    cell(tr,fixed(r.individual_loss));
-    cell(tr,signed(r.delta_vs_base),tone(r.delta_vs_base));
-    cell(tr,fixed(r.shapley));
-    cell(tr,r.reward_pct == null ? "--" : r.reward_pct.toFixed(2) + "%");
+    cell(tr,fixed(r.loo_loss ?? r.individual_loss));
+    cell(tr,signed(r.delta_vs_base),gainTone(r.delta_vs_base));
+    cell(tr,fixed(r.marginal_lcb ?? r.shapley));
+    cell(tr,r.reward_pct == null ? (pendingEval ? "pending" : "--") : r.reward_pct.toFixed(2) + "%" + (r.provisional ? " prov." : ""));
   });
 }
 epochFilter.onchange = historyTable;
@@ -293,9 +312,11 @@ for (const th of el("columns").cells) {
 
 function renderPending(p) {
   const n = p.commitments_count ?? p.n_pending ?? 0;
-  const quorum = n + " / " + show(p.k);
+  const fixedWin = p.window_mode === "fixed-window";
+  const targetN = p.target_commitments ?? p.k;
+  const quorum = fixedWin ? (n + " / ~" + show(targetN)) : (n + " / " + show(p.k));
   el("quorum").textContent = quorum;
-  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : " · Quorum ") + quorum
+  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : (fixedWin ? " · 30m Window (target ~" + show(targetN) + ") " : " · Quorum ")) + quorum
     + (p.status && p.status !== "collecting" ? " · " + label(p.status) : "");
   el("progress").firstElementChild.style.width = (p.k ? Math.min(100,100*n/p.k) : 0) + "%";
   el("cutoff").replaceChildren();
@@ -316,8 +337,8 @@ function renderPending(p) {
     cell(tr,r.uid);
     hash(cell(tr),r.commitment);
     cell(tr,r.block);
-    cell(tr,r.submitted_at);
-    cell(tr,label(r.status),"verdict");
+    hash(cell(tr),r.hotkey);
+    cell(tr,label(r.status === "pending" && p.status && p.status !== "collecting" ? "committed" : r.status),"verdict");
   },"NO PENDING COMMITMENTS");
 }
 
@@ -327,7 +348,7 @@ function fmtElapsed(sec) {
   const m = Math.floor(sec/60), r = sec % 60;
   return m ? m + "m " + String(r).padStart(2,"0") + "s" : r + "s";
 }
-function renderEval(e, p) {
+function renderEval(e, p, liveEval, rollingWeights) {
   e = e || {};
   const status = e.status || "idle";
   const done = e.completed || 0, total = e.total || 0;
@@ -336,6 +357,9 @@ function renderEval(e, p) {
   if (status === "idle") head = "Epoch " + show(epoch) + " · Idle";
   else if (status === "preparing") head = "Epoch " + show(epoch) + " · Preparing";
   else head = "Epoch " + show(epoch) + " · " + label(status) + " · Pass " + done + " / " + total;
+  if (liveEval && liveEval.rounds_completed) {
+    head += " · Round " + liveEval.rounds_completed + " (" + liveEval.n_docs + " docs)";
+  }
   el("eval-label").textContent = head;
   el("eval-progress").firstElementChild.style.width = (total ? Math.min(100,100*done/total) : 0) + "%";
   el("eval-progress").setAttribute("aria-valuenow", done);
@@ -345,13 +369,36 @@ function renderEval(e, p) {
   const evalSet = e.eval_seqs && e.eval_seq_len ? e.eval_seqs + "×" + e.eval_seq_len : "--";
   const running = (e.running_labels || []).join(", ");
   const items = [["Workers",workers],["Eval set",evalSet],["Status",label(status)],
-    ["Active passes", status === "evaluating" ? (e.active_workers ?? 0) : 0],["Elapsed",fmtElapsed(e.elapsed_s)]];
+    ["Active passes", status === "evaluating" ? (e.active_workers ?? 0) : 0],["Elapsed",fmtElapsed(liveEval ? liveEval.elapsed_s : e.elapsed_s)]];
+  if (liveEval && liveEval.budget_s) items.push(["Budget", fmtElapsed(liveEval.budget_s)]);
+  if (liveEval && liveEval.coalition_loss != null) items.push(["Live coalition loss", fixed(liveEval.coalition_loss)]);
+  if (rollingWeights && rollingWeights.window_size) {
+    const nw = rollingWeights.normalized_weights || {};
+    const parts = Object.entries(nw).filter(([,w]) => w > 0).sort((a,b) => b[1]-a[1])
+      .map(([uid,w]) => "UID " + uid + " " + (w*100).toFixed(2) + "%");
+    items.push(["Rolling weights (" + rollingWeights.window_size + "-ep avg)", parts.length ? parts.join(" · ") : "--"]);
+    if (rollingWeights.next_weights_at_utc) items.push(["Next set_weights", rollingWeights.next_weights_at_utc.slice(11,16) + " UTC"]);
+  }
   if (running) items.push(["Running", running]);
   for (const [name,value] of items) {
     const item = document.createElement("span"), b = document.createElement("b");
     b.textContent = show(value);
     item.append(name+" ",b);
     el("eval-meta").append(item);
+  }
+  const wrap = el("live-eval-wrap");
+  if (liveEval && Array.isArray(liveEval.miners) && liveEval.miners.length) {
+    wrap.hidden = false;
+    table("live-eval-body", liveEval.miners, (tr, m) => {
+      cell(tr, m.uid);
+      cell(tr, fixed(m.loo_loss));
+      cell(tr, signed(m.raw_delta), m.raw_delta > 0 ? "good" : (m.raw_delta < 0 ? "bad" : ""));
+      cell(tr, fixed(m.marginal_lcb));
+      cell(tr, m.provisional_weight != null ? (m.provisional_weight * 100).toFixed(2) + "%" : "--");
+      cell(tr, m.projected_merge ? "MERGE" : "DROP", "verdict");
+    }, "NO LIVE SCORES");
+  } else {
+    wrap.hidden = true;
   }
 }
 
@@ -461,9 +508,13 @@ function drawChart() {
     cursor.setAttribute("x1",x(i));
     cursor.setAttribute("x2",x(i));
     cursor.setAttribute("opacity",1);
-    tip.textContent = ["EPOCH "+r.epoch,"PRE-MERGE  "+fixed(r.eval_loss_before),
-      "COALITION  "+fixed(r.eval_loss_after_same_slice),"Δ "+signed(r.delta),
-      "NEXT FRESH "+fixed(r.next_eval_loss),"MERGED "+r.n_merged].join("\n");
+    const lines = ["EPOCH "+r.epoch+(epochUnfinished(r) ? " ("+label(r.status || "evaluating")+")" : ""),
+      "COALITION  "+fixed(r.coalition_loss ?? r.eval_loss_after_same_slice)];
+    const dp = epochDelta(r);
+    if (dp != null) lines.push("Δ VS PREV  "+signed(dp));
+    lines.push(mergedText(r), "COMMITTED "+show(r.n_committed));
+    if (epochNote(r)) lines.push(epochNote(r));
+    tip.textContent = lines.join("\n");
     tip.hidden = false;
     tip.style.left = Math.max(0,px+tip.offsetWidth+15>width ? px-tip.offsetWidth-12 : px+12)+"px";
     tip.style.top = "20px";
@@ -472,31 +523,58 @@ function drawChart() {
 }
 new ResizeObserver(drawChart).observe(chart);
 
+// Known incident: epoch 1 was evaluated on the stale epoch_0000 base (eval servers had not
+// reloaded the merged checkpoint), so its coalition loss is not comparable. Data left as recorded.
+const EPOCH_NOTES = {1: "Scored on a stale base checkpoint (eval servers had not reloaded the merged model); not comparable."};
+function epochNote(r) { return EPOCH_NOTES[r.epoch] || null; }
+function epochCoalition(r) { return r.coalition_loss ?? r.eval_loss_after_same_slice; }
+function epochDelta(r) {
+  if (r.delta != null) return r.delta;
+  const rows = (data && data.epochs) || [];
+  const i = rows.findIndex(x => x.epoch === r.epoch);
+  if (i <= 0) return null;
+  const prev = epochCoalition(rows[i-1]), cur = epochCoalition(r);
+  return prev == null || cur == null ? null : cur - prev;
+}
+function epochUnfinished(r) {
+  return r.finalized === false || (r.status != null && r.status !== "published");
+}
+function mergedCell(r) {
+  if (!epochUnfinished(r)) return r.n_merged;
+  return r.n_projected_merge != null ? label(r.status || "evaluating") + " (" + r.n_projected_merge + " proj.)" : label(r.status || "evaluating");
+}
+function mergedText(r) {
+  return "MERGED " + (epochUnfinished(r) ? mergedCell(r) : r.n_merged);
+}
 function render() {
   const n = data.network;
   hash(el("base"),n.base_sha256);
   el("current").textContent = "EPOCH "+show(n.current_epoch)+" / K "+show(n.k);
   el("epoch").textContent = show(n.current_epoch);
   el("loss").textContent = fixed(n.latest_loss);
-  el("delta").textContent = signed(n.total_delta);
-  el("delta").className = tone(n.total_delta);
+  let totalDelta = n.total_delta;
+  if (totalDelta == null && n.initial_loss != null && n.latest_loss != null) totalDelta = n.latest_loss - n.initial_loss;
+  el("delta").textContent = signed(totalDelta);
+  el("delta").className = tone(totalDelta);
   el("merged").textContent = show(n.merged_loras);
   el("poison").textContent = show(n.poison_rejected);
   el("mode").textContent = show(n.mode)+" · "+n.epochs_completed+" EPOCHS";
   drawChart();
   table("series",data.epochs,(tr,r) => {
-    cell(tr,r.epoch);
-    cell(tr,fixed(r.eval_loss_before));
-    cell(tr,fixed(r.eval_loss_after_same_slice));
-    cell(tr,signed(r.delta),tone(r.delta));
-    cell(tr,fixed(r.next_eval_loss));
+    const ep = cell(tr,r.epoch);
+    if (epochNote(r)) { ep.title = epochNote(r); ep.textContent = r.epoch + " *"; }
+    cell(tr,label(r.status || "published"),"verdict");
+    cell(tr,fixed(r.coalition_loss ?? r.eval_loss_after_same_slice));
+    const dp = epochDelta(r);
+    cell(tr,signed(dp),tone(dp));
     cell(tr,r.n_committed);
-    cell(tr,r.n_merged);
+    cell(tr,mergedCell(r));
     cell(tr,r.n_rejected);
     cell(tr,label(r.closed_by));
+    cell(tr,r.close_block);
   });
   renderPending(data.pending);
-  renderEval(data.eval_progress, data.pending);
+  renderEval(data.eval_progress, data.pending, data.live_eval, data.rolling_weights);
   const selected = epochFilter.value;
   epochFilter.replaceChildren(new Option("ALL EPOCHS",""));
   for (const r of data.epochs) epochFilter.add(new Option("EPOCH "+r.epoch,r.epoch));
@@ -544,7 +622,7 @@ async function refreshMarket() {
   } catch (error) {
     console.error(error);
   } finally {
-    setTimeout(refreshMarket, Math.max({{POLL_MS}}, 15000));
+    setTimeout(refreshMarket, Math.max(15000, 15000));
   }
 }
 refreshMarket();

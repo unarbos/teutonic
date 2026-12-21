@@ -185,6 +185,12 @@ class EvalProgress:
             }
 
 
+def _total_delta(initial: Optional[float], latest: Optional[float]) -> Optional[float]:
+    if initial is None or latest is None:
+        return None
+    return float(latest) - float(initial)
+
+
 def _commitment_row(c: Any, status: str = "pending") -> dict[str, Any]:
     sha = getattr(c, "sha256_prefix", None)
     return {
@@ -252,9 +258,20 @@ def build_live_dashboard(
         except Exception:  # noqa: BLE001
             db_epochs = {}
 
+    live_eval_epoch = _int((live_eval or {}).get("epoch"))
+    live_miners: dict[int, dict[str, Any]] = {}
+    if live_eval_epoch is not None:
+        for m in (live_eval or {}).get("miners") or []:
+            try:
+                live_miners[int(m["uid"])] = m
+            except (KeyError, TypeError, ValueError):
+                continue
+
     for e in sorted(db_epochs):
         row = db_epochs[e]
-        if row.get("status") != "published":
+        ep_status = row.get("status") or "open"
+        finalized = ep_status == "published"
+        if not finalized:
             # Also show an epoch whose eval finished but whose publish (e.g. set_weights) has not
             # succeeded yet, so its coalition loss is visible.
             try:
@@ -262,7 +279,10 @@ def build_live_dashboard(
                              for j in state_db.list_eval_jobs(e))
             except Exception:  # noqa: BLE001
                 scored = False
-            if not scored or row.get("status") not in ("evaluating", "failed", "closed"):
+            # An epoch that is being evaluated is shown even before its first coalition
+            # pass completes, so miners see it as EVALUATING rather than not at all.
+            in_eval = ep_status in ("evaluating", "failed", "closed")
+            if not in_eval or not (scored or ep_status == "evaluating" or live_eval_epoch == e):
                 continue
         subs = state_db.list_submissions(e)
         scores = {int(s["uid"]): s for s in state_db.list_scores(e)}
@@ -286,8 +306,17 @@ def build_live_dashboard(
                         loo_loss[int(key[len("left_out="):].split("|")[0])] = _num(j.get("mean_loss"))
                     except ValueError:
                         pass
+        live_here = (not finalized) and live_eval_epoch == e
+        if live_here and _num((live_eval or {}).get("coalition_loss")) is not None:
+            # Show the newest cumulative live coalition loss for the epoch being evaluated.
+            coal_loss = _num(live_eval.get("coalition_loss"))
+        n_projected = (sum(1 for m in live_miners.values() if m.get("projected_merge"))
+                       if live_here else None)
         epochs_rows.append({
             "epoch": e,
+            "status": ep_status,
+            "finalized": finalized,
+            "n_projected_merge": n_projected,
             "eval_tokens_count": (n_docs * eval_seq_len) if (n_docs and eval_seq_len) else n_docs,
             "eval_loss_before": None,
             "eval_loss_after_same_slice": coal_loss,
@@ -296,7 +325,8 @@ def build_live_dashboard(
             "delta": None,
             "next_eval_loss": None,
             "n_committed": len(subs),
-            "n_merged": n_merged,
+            # Not merged yet while the epoch is still evaluating: never show a misleading 0.
+            "n_merged": n_merged if finalized else None,
             "n_rejected": n_rej,
             "closed_by": row.get("close_reason"),
             "close_block": _int(row.get("close_block")),
@@ -312,10 +342,40 @@ def build_live_dashboard(
             reason = s.get("rejection_reason")
             if rejected:
                 st = "poison" if reason and ("norm" in reason or "non_finite" in reason) else "screened_out"
+            elif not finalized:
+                # Scores are only final once the epoch is published; until then the row is
+                # provisional and must never read as ZERO REWARD.
+                st = ep_status if ep_status != "open" else "evaluating"
             elif w > 0:
                 st = "merged"
             else:
                 st = "zero_reward"
+            delta = _num(sc.get("raw_delta"))
+            lcb = _num(sc.get("marginal_lcb"))
+            loo = loo_loss.get(uid)
+            projected: Optional[bool] = None
+            provisional = not finalized
+            if not finalized:
+                # No final weights yet: blank rather than a misleading 0%.
+                w_out: Optional[float] = None
+                lm = live_miners.get(uid) if live_here else None
+                if lm is not None:
+                    pw = _num(lm.get("provisional_weight"))
+                    if pw is None:
+                        pw = _num(lm.get("reward_weight"))
+                    w_out = pw
+                    if _num(lm.get("raw_delta")) is not None:
+                        delta = _num(lm.get("raw_delta"))
+                    if _num(lm.get("marginal_lcb")) is not None:
+                        lcb = _num(lm.get("marginal_lcb"))
+                    if _num(lm.get("loo_loss")) is not None:
+                        loo = _num(lm.get("loo_loss"))
+                    if lm.get("projected_merge") is not None:
+                        projected = bool(lm.get("projected_merge"))
+                    elif lcb is not None:
+                        projected = lcb > 0
+            else:
+                w_out = w
             history.append({
                 "epoch": e,
                 "uid": uid,
@@ -325,17 +385,19 @@ def build_live_dashboard(
                 "status": st,
                 "reject_reason": reason,
                 "individual_loss": None,
-                "loo_loss": loo_loss.get(uid),
+                "loo_loss": loo,
                 "coalition_loss": coal_loss,
                 "base_loss": None,
-                "delta_vs_base": _num(sc.get("raw_delta")),
+                "delta_vs_base": delta,
                 "shapley": None,
-                "marginal_lcb": _num(sc.get("marginal_lcb")),
-                "reward_weight": w,
-                "reward_pct": 100.0 * w,
-                "merged": (not rejected) and w > 0,
+                "marginal_lcb": lcb,
+                "reward_weight": w_out,
+                "reward_pct": None if w_out is None else 100.0 * w_out,
+                "provisional": provisional,
+                "projected_merge": projected,
+                "merged": finalized and (not rejected) and w > 0,
                 "rejected": rejected,
-                "merge_weight": w,
+                "merge_weight": w if finalized else w_out,
                 "lora_sha256": s.get("actual_sha256") or s.get("committed_sha256"),
                 "weight_u16": _int(sc.get("weight_u16")),
             })
@@ -366,8 +428,8 @@ def build_live_dashboard(
     for er in epochs_rows:
         if er.get("base_sha256_after"):
             net_base = er["base_sha256_after"]
-    epochs_completed = len(epochs_rows)
-    merged_total = sum(er["n_merged"] for er in epochs_rows)
+    merged_total = sum(er["n_merged"] or 0 for er in epochs_rows)
+    epochs_completed = sum(1 for er in epochs_rows if er.get("finalized", True))
     poison_total = sum(er["n_rejected"] for er in epochs_rows)
 
     display_epoch = epoch
@@ -422,7 +484,12 @@ def build_live_dashboard(
             "window_mode": window_mode,
             "epoch_duration_blocks": eff_window_blocks,
             "target_commitments": eff_target,
-            "total_delta": None,
+            # Loss change from the first published coalition to the latest (live) coalition;
+            # negative = loss went down.
+            "total_delta": _total_delta(
+                next((er["coalition_loss"] for er in epochs_rows
+                      if er.get("finalized", True) and er.get("coalition_loss") is not None), None),
+                live_coal_loss if live_coal_loss is not None else latest_completed_loss),
             "merged_loras": merged_total,
             "poison_rejected": poison_total,
         },
