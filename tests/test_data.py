@@ -277,3 +277,63 @@ def test_offline_sampler_disjoint_and_deterministic(tmp_path: Path):
     for split, ids in ep0.doc_ids.items():
         assert not seen.intersection(ids), f"Overlap in {split}"
         seen.update(ids)
+
+
+def test_r2_client_retries_429_and_503_with_backoff(tmp_path: Path) -> None:
+    manifest_url, base_sess = _build_mock_r2_fixture(n_shards=1, docs_per_shard=4)
+    calls = {"doc_429": 0}
+    sleeps: list[float] = []
+
+    class _FlakySession:
+        def get(self, url: str, headers=None, timeout: float = 30.0, stream: bool = False):
+            if headers and "Range" in headers and calls["doc_429"] < 2:
+                calls["doc_429"] += 1
+                resp = _FakeResponse(429 if calls["doc_429"] == 1 else 503, b"rate limited")
+                resp.headers = {"Retry-After": "1.5"} if calls["doc_429"] == 1 else {}
+                return resp
+            return base_sess.get(url, headers=headers, timeout=timeout, stream=stream)
+
+    client = TeutonicR2Client(
+        cache_dir=tmp_path / "cache",
+        manifest_url=manifest_url,
+        session=_FlakySession(),
+        max_retries=4,
+        backoff_base=0.2,
+        backoff_max=5.0,
+        sleep_fn=sleeps.append,
+    )
+    shards = client.load_shard_pairs()
+    doc_id, text = client.fetch_document(shards[0], 0)
+    assert doc_id
+    assert text
+    assert calls["doc_429"] == 2
+    assert len(sleeps) == 2
+    assert sleeps[0] == 1.5
+    assert 0.4 <= sleeps[1] <= 0.55
+
+
+def test_r2_client_raises_after_exhausting_429_retries(tmp_path: Path) -> None:
+    manifest_url, base_sess = _build_mock_r2_fixture(n_shards=1, docs_per_shard=2)
+    sleeps: list[float] = []
+
+    class _Always429DocSession:
+        def get(self, url: str, headers=None, timeout: float = 30.0, stream: bool = False):
+            if headers and "Range" in headers:
+                resp = _FakeResponse(429, b"rate limited")
+                resp.headers = {}
+                return resp
+            return base_sess.get(url, headers=headers, timeout=timeout, stream=stream)
+
+    client = TeutonicR2Client(
+        cache_dir=tmp_path / "cache",
+        manifest_url=manifest_url,
+        session=_Always429DocSession(),
+        max_retries=2,
+        backoff_base=0.1,
+        backoff_max=1.0,
+        sleep_fn=sleeps.append,
+    )
+    shards = client.load_shard_pairs()
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        client.fetch_document(shards[0], 0)
+    assert len(sleeps) == 2

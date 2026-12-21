@@ -13,6 +13,9 @@ import io
 import json
 import os
 import pickle
+import random
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -23,6 +26,10 @@ import numpy as np
 from teutonic_m1 import config
 
 DEFAULT_USER_AGENT = "teutonic-m1/0.0.1"
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_HTTP_MAX_RETRIES = 8
+DEFAULT_HTTP_BACKOFF_BASE = 0.5
+DEFAULT_HTTP_BACKOFF_MAX = 20.0
 
 
 @dataclass(frozen=True)
@@ -186,6 +193,10 @@ class TeutonicR2Client:
         session: Optional[Any] = None,
         timeout: float = 60.0,
         verify_sha256: bool = True,
+        max_retries: int = DEFAULT_HTTP_MAX_RETRIES,
+        backoff_base: float = DEFAULT_HTTP_BACKOFF_BASE,
+        backoff_max: float = DEFAULT_HTTP_BACKOFF_MAX,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -193,6 +204,10 @@ class TeutonicR2Client:
         self.base_url = _base_url_from_manifest(manifest_url)
         self.timeout = float(timeout)
         self.verify_sha256 = bool(verify_sha256)
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base = float(backoff_base)
+        self.backoff_max = float(backoff_max)
+        self._sleep_fn = sleep_fn
         self._session = session
         self._shard_pairs: Optional[list[ShardPair]] = None
         self._index_cache: dict[str, np.ndarray] = {}
@@ -205,6 +220,84 @@ class TeutonicR2Client:
             s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
             self._session = s
         return self._session
+
+    def _retry_delay(self, attempt: int, retry_after: Optional[str] = None) -> float:
+        if retry_after:
+            try:
+                val = float(retry_after.strip())
+                if val >= 0:
+                    return min(self.backoff_max, val)
+            except (TypeError, ValueError):
+                pass
+        base = min(self.backoff_max, self.backoff_base * (2 ** attempt))
+        jitter = random.uniform(0.0, min(0.25, base * 0.25)) if base > 0 else 0.0
+        return min(self.backoff_max, base + jitter)
+
+    def _get_with_retry(
+        self,
+        url: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        stream: bool = False,
+    ) -> Any:
+        try:
+            import requests
+
+            transient_exc: tuple[type[BaseException], ...] = (
+                requests.RequestException,
+                ConnectionError,
+                TimeoutError,
+            )
+        except Exception:
+            transient_exc = (ConnectionError, TimeoutError)
+
+        sess = self._get_session()
+        for attempt in range(self.max_retries + 1):
+            try:
+                kwargs: dict[str, Any] = {"timeout": self.timeout}
+                if headers is not None:
+                    kwargs["headers"] = headers
+                if stream:
+                    kwargs["stream"] = True
+                resp = sess.get(url, **kwargs)
+            except transient_exc as exc:
+                if attempt >= self.max_retries:
+                    raise
+                delay = self._retry_delay(attempt)
+                print(
+                    f"[teutonic_dataset] transient error fetching {url} "
+                    f"(attempt {attempt + 1}/{self.max_retries + 1}): {exc}; "
+                    f"retrying in {delay:.2f}s",
+                    file=sys.stderr,
+                )
+                self._sleep_fn(delay)
+                continue
+
+            status = getattr(resp, "status_code", 0)
+            if status in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                resp_headers = getattr(resp, "headers", None) or {}
+                retry_after = (
+                    resp_headers.get("Retry-After")
+                    or resp_headers.get("retry-after")
+                )
+                if hasattr(resp, "close"):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                delay = self._retry_delay(attempt, retry_after=retry_after)
+                print(
+                    f"[teutonic_dataset] HTTP {status} fetching {url} "
+                    f"(attempt {attempt + 1}/{self.max_retries + 1}); "
+                    f"retrying in {delay:.2f}s",
+                    file=sys.stderr,
+                )
+                self._sleep_fn(delay)
+                continue
+
+            resp.raise_for_status()
+            return resp
+        raise RuntimeError(f"Unreachable retry loop exit for {url}")
 
     def _manifest_cache_key(self) -> str:
         return _sha256_hex(self.manifest_url.encode("utf-8"))[:16]
@@ -230,10 +323,7 @@ class TeutonicR2Client:
                 raw = Path(self.manifest_url).read_bytes()
                 _atomic_write_bytes(manifest_path, raw)
             else:
-                resp = self._get_session().get(
-                    self.manifest_url, timeout=self.timeout, stream=True
-                )
-                resp.raise_for_status()
+                resp = self._get_with_retry(self.manifest_url, stream=True)
                 tmp = manifest_path.with_suffix(f".json.tmp.{os.getpid()}")
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
                 with tmp.open("wb") as f:
@@ -273,8 +363,7 @@ class TeutonicR2Client:
 
         if not raw:
             url = urljoin(self.base_url, shard.index_path)
-            resp = self._get_session().get(url, timeout=self.timeout)
-            resp.raise_for_status()
+            resp = self._get_with_retry(url)
             raw = resp.content
             if self.verify_sha256 and shard.index_sha256:
                 actual = _sha256_hex(raw)
@@ -344,10 +433,7 @@ class TeutonicR2Client:
         if raw is None:
             url = urljoin(self.base_url, shard.text_path)
             range_header = f"bytes={byte_offset}-{byte_offset + byte_length - 1}"
-            resp = self._get_session().get(
-                url, headers={"Range": range_header}, timeout=self.timeout
-            )
-            resp.raise_for_status()
+            resp = self._get_with_retry(url, headers={"Range": range_header})
             if resp.status_code == 206:
                 raw = resp.content
             elif resp.status_code == 200:
