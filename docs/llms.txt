@@ -137,7 +137,7 @@ idle:
 ## SN3 Emission Split
 
 SN3 subnet emission weights (`SubtensorModule.SubnetEmissionWeights`, order
-burn / recycle / owner / validator / miner) currently allocate **20% to miners**,
+burn / recycle / owner / validator / miner) currently allocate **25% to miners**,
 ~5.39% to validators, and the remainder (~69.61%) to burn. Check the live value
 on finney before relying on it.
 
@@ -164,7 +164,7 @@ on finney before relying on it.
     `current_checkpoint_sha256`, `latest_full_snapshot_epoch`, `full_snapshots`,
     and the ordered chain of epoch `merge_manifest.json` pointers.
 - **Periodic background full-checkpoint snapshots:** Every 4 epochs by default
-  (`--snapshot-every-epochs 16`), the validator spawns a detached background
+  (`--snapshot-every-epochs 4`), the validator spawns a detached background
   upload of the full 66 GB `checkpoints/mech1/epoch_{e:04d}/` snapshot +
   `checkpoint_manifest.json` and then marks `full_snapshot_available: true`
   in `published/chain_index.json` so late-joining miners only replay at most
