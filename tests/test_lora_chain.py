@@ -349,26 +349,7 @@ def test_background_snapshot_trigger_and_lockfile(tmp_path: Path, monkeypatch: p
     assert "--epoch" in captured["cmd"] and "16" in captured["cmd"]
     assert "--lock-file" in captured["cmd"]
 
-    # publish-snapshot exits cleanly (0) without uploading when lockfile is held
-    lock_file = tmp_path / "snapshot.lock"
-    with open(lock_file, "a+", encoding="utf-8") as holder:
-        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            rc = validator_main(
-                [
-                    "publish-snapshot",
-                    "--epoch",
-                    "16",
-                    "--checkpoint-dir",
-                    str(tmp_path / "epoch_0016"),
-                    "--lock-file",
-                    str(lock_file),
-                ]
-            )
-            assert rc == 0
-        finally:
-            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
-
+    # publish-snapshot blocks on a held lockfile (serialized uploads); covered in test_snapshot_retention.py
 
 def test_mark_snapshot_available_preserves_newer_latest_epoch() -> None:
     fake = _FakeS3Client()

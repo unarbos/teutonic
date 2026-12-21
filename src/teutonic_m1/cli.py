@@ -597,7 +597,25 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--checkpoint-dir", type=Path, required=True)
     p_snap.add_argument("--epoch", type=int, required=True)
     p_snap.add_argument("--workers", type=int, default=4)
-    p_snap.add_argument("--lock-file", type=Path, default=None, help="Optional flock path to prevent overlapping snapshot uploads")
+    p_snap.add_argument(
+        "--lock-file",
+        type=Path,
+        default=None,
+        help=(
+            "flock path serializing snapshot uploads (blocking: waits for any running upload). "
+            "Default: /root/validator_work/snapshot-upload.lock if /root/validator_work exists, "
+            "else ./snapshot-upload.lock"
+        ),
+    )
+    p_snap.add_argument(
+        "--keep-full-snapshots",
+        type=int,
+        default=2,
+        help=(
+            "After publishing, prune older intermediate full snapshots on R2, keeping Epoch 0 plus the "
+            "newest N non-zero snapshots (default 2; 0 disables pruning)"
+        ),
+    )
 
     p_pre = sub.add_parser(
         "publish-presigned",
@@ -738,8 +756,15 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         help="Explicit eval seed for OFFLINE/DRY-RUN testing only (requires --dry-run; never used on live runs)",
     )
     p_ep.add_argument(
-        "--snapshot-every-epochs", type=int, default=16,
-        help="Spawn a detached background full-checkpoint R2 snapshot every N epochs (default 16; 0 disables)",
+        "--snapshot-every-epochs", type=int, default=4,
+        help="Spawn a detached background full-checkpoint R2 snapshot every N epochs (default 4; 0 disables)",
+    )
+    p_ep.add_argument(
+        "--keep-full-snapshots", type=int, default=2,
+        help=(
+            "Background snapshots prune older intermediate full snapshots on R2, keeping Epoch 0 plus the "
+            "newest N non-zero snapshots (default 2; 0 disables pruning)"
+        ),
     )
     p_ep.add_argument(
         "--snapshot-log-dir", type=Path, default=None,
@@ -1173,6 +1198,7 @@ def spawn_background_snapshot(
     workers: int = 4,
     log_dir: Optional[Path] = None,
     lock_file: Optional[Path] = None,
+    keep_full_snapshots: int = 2,
 ) -> dict[str, Any]:
     """Launch a detached background `publish-snapshot` process with lockfile protection."""
     resolved_log_dir = _default_snapshot_log_dir(work_dir, log_dir)
@@ -1197,6 +1223,7 @@ def spawn_background_snapshot(
         "--checkpoint-dir", str(checkpoint_dir),
         "--workers", str(workers),
         "--lock-file", str(lock_path),
+        "--keep-full-snapshots", str(int(keep_full_snapshots)),
     ])
 
     with open(log_path, "ab") as lf:
@@ -1273,25 +1300,59 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "publish-snapshot":
-        lock_fd = None
-        if args.lock_file is not None:
-            args.lock_file.parent.mkdir(parents=True, exist_ok=True)
-            lock_fd = open(args.lock_file, "a+", encoding="utf-8")
+        lock_path = args.lock_file
+        if lock_path is None:
+            root_work = Path("/root/validator_work")
+            try:
+                root_work_ok = root_work.is_dir()
+            except OSError:
+                root_work_ok = False
+            lock_path = (root_work / "snapshot-upload.lock") if root_work_ok else Path("snapshot-upload.lock")
+        lock_path = Path(lock_path)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = open(lock_path, "a+", encoding="utf-8")
+        try:
+            # Blocking exclusive lock: queued snapshot uploads serialize instead of overlapping.
             try:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print(
-                    f"[snapshot] Another snapshot upload holds {args.lock_file}; skipping epoch {args.epoch}",
-                    flush=True,
-                )
-                lock_fd.close()
-                return 0
-        try:
+                print(f"[snapshot] waiting for snapshot_upload.lock ({lock_path}) before epoch {args.epoch}", flush=True)
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            print(f"[snapshot] Acquired {lock_path} for epoch {args.epoch}", flush=True)
             cfg = R2Config.from_env(args.r2_env)
             store = R2ArtifactStore(cfg)
+            # Skip stale uploads: never let an older queued snapshot supersede a newer published one.
+            try:
+                cur_idx = store.get_json(CHAIN_INDEX_KEY) or {}
+                latest_snap = int(cur_idx.get("latest_full_snapshot_epoch", 0) or 0)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[snapshot] WARNING: could not read chain_index.json: {type(exc).__name__}: {exc}", flush=True)
+                latest_snap = 0
+            if int(args.epoch) < latest_snap:
+                print(
+                    f"[snapshot] Skipping epoch {args.epoch}: a newer full snapshot (epoch {latest_snap}) "
+                    f"is already published",
+                    flush=True,
+                )
+                return 0
             print(f"[snapshot] Starting full checkpoint upload for epoch {args.epoch} from {args.checkpoint_dir}", flush=True)
             manifest = store.publish_checkpoint(args.checkpoint_dir, args.epoch, max_workers=args.workers)
             idx = store.mark_snapshot_available(args.epoch, checkpoint_sha256=manifest["checkpoint_sha256"])
+            keep = int(getattr(args, "keep_full_snapshots", 2))
+            prune_info: Optional[dict[str, Any]] = None
+            if keep > 0:
+                try:
+                    prune_info = store.prune_full_snapshots(keep_full_snapshots=keep)
+                    for err in prune_info.get("errors", []):
+                        print(f"[snapshot] WARNING: prune: {err}", flush=True)
+                    if prune_info.get("pruned"):
+                        print(
+                            f"[snapshot] Pruned old full snapshots {prune_info['pruned']} (kept {prune_info.get('kept')})",
+                            flush=True,
+                        )
+                        idx = store.get_json(CHAIN_INDEX_KEY) or idx
+                except Exception as exc:  # noqa: BLE001 - pruning must never fail a published snapshot
+                    print(f"[snapshot] WARNING: snapshot pruning failed: {type(exc).__name__}: {exc}", flush=True)
             print(
                 json.dumps(
                     {
@@ -1300,6 +1361,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         "checkpoint_sha256": manifest["checkpoint_sha256"],
                         "latest_full_snapshot_epoch": idx.get("latest_full_snapshot_epoch"),
                         "full_snapshots": idx.get("full_snapshots"),
+                        "pruned_full_snapshots": (prune_info or {}).get("pruned", []),
                     },
                     indent=2,
                     sort_keys=True,
@@ -1308,11 +1370,10 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 0
         finally:
-            if lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                finally:
-                    lock_fd.close()
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fd.close()
 
     if args.cmd == "publish-presigned":
         public_store = R2ArtifactStore(R2Config.from_env(args.r2_env))
@@ -1891,6 +1952,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     mecid=args.mecid,
                                     channel=args.channel,
                                     log_dir=args.snapshot_log_dir,
+                                    keep_full_snapshots=args.keep_full_snapshots,
                                 )
                                 print(
                                     f"[validator] Spawned background full-checkpoint snapshot for epoch {next_epoch} "

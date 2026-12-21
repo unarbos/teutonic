@@ -47,6 +47,22 @@ def loras_prefix(epoch: int) -> str:
 
 CHAIN_INDEX_KEY = "published/chain_index.json"
 
+# Never deleted by full-snapshot pruning (audit artifacts, LoRA deltas, pointers).
+_PRUNE_PROTECTED_NAMES = frozenset(
+    {
+        "merge_manifest.json",
+        "eval_results.json",
+        "eval_audit.json",
+        "per_doc_losses.json",
+        "weights.json",
+        "live_scores.json",
+        "submissions_manifest.json",
+        "chain_index.json",
+        "latest.json",
+        "dashboard.json",
+    }
+)
+
 
 def published_prefix(epoch: int) -> str:
     if epoch < 0:
@@ -679,6 +695,117 @@ class R2ArtifactStore:
             self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
 
         return idx
+
+    def prune_full_snapshots(self, *, keep_full_snapshots: int = 2) -> dict[str, Any]:
+        """Delete old intermediate full-checkpoint snapshots from R2 (best-effort).
+
+        Always keeps Epoch 0 (genesis) plus the newest keep_full_snapshots non-zero full
+        snapshots. For every other snapshot epoch e only the files listed in
+        checkpoints/mech1/epoch_{e:04d}/checkpoint_manifest.json (plus that manifest) are
+        deleted; audit artifacts and LoRA files under published/ or loras/ are never
+        touched. published/epoch_{e-1:04d}/merge_manifest.json (the merge that produced
+        checkpoint e) and the matching chain_index.json row get
+        full_snapshot_available: false, and e is removed from full_snapshots.
+        keep_full_snapshots <= 0 disables pruning.
+        """
+        keep = int(keep_full_snapshots)
+        result: dict[str, Any] = {"keep_full_snapshots": keep, "pruned": [], "kept": [], "errors": []}
+        if keep <= 0:
+            result["disabled"] = True
+            return result
+
+        idx = self.get_json(CHAIN_INDEX_KEY)
+        if not idx:
+            return result
+        snaps: set[int] = {0}
+        for s in idx.get("full_snapshots", []):
+            try:
+                snaps.add(int(s))
+            except (TypeError, ValueError):
+                pass
+        non_zero = sorted(s for s in snaps if s > 0)
+        kept = {0} | set(non_zero[-keep:])
+        candidates = [s for s in non_zero if s not in kept]
+        result["kept"] = sorted(kept)
+        if not candidates:
+            return result
+
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pruned: list[int] = []
+        for e in candidates:
+            prefix = checkpoint_prefix(e) + "/"
+            manifest_key = f"{prefix}checkpoint_manifest.json"
+            try:
+                manifest = self.get_json(manifest_key)
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append(f"epoch {e}: read {manifest_key}: {type(exc).__name__}: {exc}")
+                continue
+            deleted: list[str] = []
+            failed = False
+            if manifest is not None:
+                for entry in manifest.get("files", []) or []:
+                    rel = str(entry.get("path", "")) if isinstance(entry, dict) else str(entry)
+                    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                        continue
+                    name = rel.rsplit("/", 1)[-1]
+                    if name in _PRUNE_PROTECTED_NAMES or rel.startswith("submissions/"):
+                        continue
+                    key = f"{prefix}{rel}"
+                    try:
+                        self.delete_object(key)
+                        deleted.append(key)
+                    except Exception as exc:  # noqa: BLE001
+                        failed = True
+                        result["errors"].append(f"epoch {e}: delete {key}: {type(exc).__name__}: {exc}")
+                if not failed:
+                    try:
+                        self.delete_object(manifest_key)
+                        deleted.append(manifest_key)
+                    except Exception as exc:  # noqa: BLE001
+                        failed = True
+                        result["errors"].append(f"epoch {e}: delete {manifest_key}: {type(exc).__name__}: {exc}")
+            if failed:
+                continue
+
+            # The merge manifest describing checkpoint e is published/epoch_{e-1}/merge_manifest.json.
+            try:
+                mm_key = published_merge_manifest_key(e - 1)
+                mm = self.get_json(mm_key)
+                if mm is not None and int(mm.get("next_epoch", e)) == e:
+                    mm["full_snapshot_available"] = False
+                    mm["updated_at_utc"] = now_utc
+                    self.upload_json(mm_key, mm, cache_control="no-cache, must-revalidate")
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append(f"epoch {e}: merge_manifest update: {type(exc).__name__}: {exc}")
+            pruned.append(e)
+            result.setdefault("deleted_keys", {})[str(e)] = deleted
+
+        if pruned:
+            try:
+                idx = self.get_json(CHAIN_INDEX_KEY) or idx
+                pruned_set = set(pruned)
+                remaining = sorted(s for s in snaps if s not in pruned_set)
+                idx["full_snapshots"] = remaining
+                for row in idx.get("epochs", []):
+                    if isinstance(row, dict):
+                        try:
+                            if int(row.get("next_epoch", -1)) in pruned_set:
+                                row["full_snapshot_available"] = False
+                        except (TypeError, ValueError):
+                            pass
+                prev_latest = int(idx.get("latest_full_snapshot_epoch", 0) or 0)
+                latest_snap = prev_latest if prev_latest not in pruned_set else (remaining[-1] if remaining else 0)
+                idx["latest_full_snapshot_epoch"] = latest_snap
+                idx["latest_full_snapshot_prefix"] = checkpoint_prefix(latest_snap)
+                idx["latest_full_snapshot_manifest_url"] = self.public_url(
+                    f"{checkpoint_prefix(latest_snap)}/checkpoint_manifest.json"
+                )
+                idx["updated_at_utc"] = now_utc
+                self.upload_json(CHAIN_INDEX_KEY, idx, cache_control="no-cache, must-revalidate")
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append(f"chain_index update: {type(exc).__name__}: {exc}")
+        result["pruned"] = pruned
+        return result
 
     def publish_epoch_submissions(
         self,
