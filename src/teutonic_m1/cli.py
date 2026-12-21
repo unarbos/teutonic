@@ -1810,7 +1810,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     opposing_res = screen_opposing_pairs(
                         [(int(r.uid), r.path) for r in valid_refs],
                         cosine_threshold=float(args.opposing_cosine_threshold),
-                        max_workers=max(1, min(args.download_workers, len(valid_refs))),
+                        max_workers=1,
                     )
                     for match in opposing_res.opposing_pairs:
                         print(
