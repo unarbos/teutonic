@@ -704,6 +704,9 @@ class R2ArtifactStore:
                 if not sha:
                     sha = sha256_file(lp)
                 upload_tasks.append((lp, obj_key))
+            size_bytes = item.get("size_bytes")
+            if size_bytes is None and local_path is not None and Path(local_path).is_file():
+                size_bytes = Path(local_path).stat().st_size
             manifest_rows.append(
                 {
                     "uid": uid,
@@ -712,6 +715,7 @@ class R2ArtifactStore:
                     "public_url": self.public_url(obj_key),
                     "sha256": str(sha or ""),
                     "commit_block": None if item.get("commit_block") is None else int(item["commit_block"]),
+                    "size_bytes": None if size_bytes is None else int(size_bytes),
                 }
             )
 

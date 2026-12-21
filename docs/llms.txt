@@ -67,12 +67,48 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **Per-Epoch Submitted LoRAs Manifest (published immediately at eval start):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/submissions_manifest.json
 - **Per-Epoch Real-Time Eval Scores (updated every round):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/live_scores.json
 - **Per-Epoch Merge Manifest & Winning Deltas:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/merge_manifest.json
+- **Per-Epoch Final Eval Results (full reproducible record, written at epoch finalization):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_results.json
+- **Per-Epoch Eval Audit (eval seed, seed block + block hash, per-round eval doc lists):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_audit.json
+- **Per-Epoch Eval Document IDs:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl
+- **Per-Epoch Per-Document Losses (coalition + every LOO, per round and cumulative):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/per_doc_losses.json
+- **Per-Epoch Rolling Weights Snapshot (+ Finney tx hash when set_weights ran):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/weights.json
+- **Mirror of `latest.json`:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/latest.json
 - **Per-Epoch Pre-Signed URL Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/manifest.json
 - **Per-Miner Encrypted Pre-Signed URL Mailbox:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/{hotkey}.json
 - **Private Submissions Bucket (no public access):** `teutonic-mech1-submissions` (validator-read-only; miners write solely via their per-epoch pre-signed `PUT` URL)
 - **Genesis `epoch_0000` Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
 - **Dataset Manifest (`teutonic-text`):** https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
 - **Source Repository:** https://github.com/unarbos/teutonic
+
+## Public Audit Artifacts (every epoch, public R2)
+
+All Mechanism 1 artifacts are public on https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev.
+`latest.json` (mirrored at `published/latest.json`) and `published/chain_index.json`
+carry an `epoch_artifacts` map, and every epoch entry in `chain_index.json` links its
+own artifacts directly.
+
+| When | Artifact | Contents |
+|---|---|---|
+| Eval start (window close) | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Every verified submitted LoRA, released immediately |
+| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | {uid, hotkey, object_key, public_url, sha256, commit_block, size_bytes} per submission, close_block, base_checkpoint_sha256 |
+| Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |
+| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, projected_merge |
+| Finalization | `published/epoch_{e:04d}/eval_results.json` | window, base + next checkpoint sha256, eval seed provenance, rounds completed, docs/tokens, cumulative coalition loss, per-round coalition + LOO metrics, every miner (commit_block, lora_sha256, size_bytes, lora_url, loo_loss, raw_delta, se, t_stat, marginal_lcb, normalized_weight, merged, merge_weight), merged UIDs, merge manifest URL, rolling weights snapshot and Finney weights_tx_hash when set_weights ran in that epoch |
+| Finalization | `published/epoch_{e:04d}/eval_audit.json (final)` | adds eval_docs links per round, per_doc_losses_url, eval_results_url |
+| Finalization | `published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl` | the exact eval documents (doc_id) sampled for each round, in order |
+| Finalization | `published/epoch_{e:04d}/per_doc_losses.json` | per-sequence NLL for the coalition and each leave-one-out pass, per round and cumulative, so LCB/SE/t-stats can be recomputed |
+| Finalization | `published/epoch_{e:04d}/weights.json` | rolling 10-epoch weights computed at that epoch, whether set_weights ran, Finney tx hash + block, full weight-submission history |
+| Finalization | `published/epoch_{e:04d}/merge_manifest.json + published/epoch_{e:04d}/uid_{uid:04d}.safetensors` | merged winners and their merge weights |
+
+Epochs 0-3 were backfilled to this layout (Epochs 0-1 ran before immediate
+submission release and live scores existed).
+
+## SN3 Emission Split
+
+SN3 subnet emission weights (`SubtensorModule.SubnetEmissionWeights`, order
+burn / recycle / owner / validator / miner) currently allocate **20% to miners**,
+~5.39% to validators, and the remainder (~74.61%) to burn. Check the live value
+on finney before relying on it.
 
 ## 2. Genesis Checkpoint & Model Contract
 
@@ -151,8 +187,11 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
 - **On-chain SHA-256 commitment (finney spec 600):**
   - Pallet / call: `Commitments.set_commitment_to`
   - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channel 1 commit-burn curve:
-    `min_burn = 0.001 TAO`, `max_burn = 10 TAO`, `increase_mult = 1.01`,
-    `half_life = 1300` blocks, so the price drifts smoothly across epochs;
+    `min_burn = 0.001 TAO`, `max_burn = 10 TAO`, `increase_mult = 1.09`
+    (+9% per commitment), `half_life = 150` blocks (the price halves after one
+    30-minute epoch with no commitments). The curve is tuned so the commitment
+    rate converges to ~8 commitments per 30-minute (150-block) epoch: 8 commits
+    per epoch hold the price flat, fewer let it decay, more push it up;
     channels 2–4 have `min_burn = 0.20 TAO`, `half_life = 32`;
     channel 0 has `min_burn = 0.95 TAO`)
   - Compact payload format: `m1:<epoch>:<sha256_hex_64>:<object_key>`
@@ -263,7 +302,7 @@ the commit cutoff. The seed is derived from the finney block hash of `close_bloc
 where `eval_seed_block` = `close_block` by default. Because that block does not exist
 until the cutoff has passed, no miner can compute the eval set in advance and train on it
 (the old `seed=9000 + epoch` was public and predictable). After close, anyone can verify
-the eval set from the published `loras/mech1/epoch_XXXX/eval_audit.json` (also embedded as
+the eval set from `published/epoch_XXXX/eval_audit.json` (legacy copy: `loras/mech1/epoch_XXXX/eval_audit.json`) (also embedded as
 `eval_audit` in `published_manifest.json`), which records `close_block`, `eval_seed_block`,
 `eval_seed_block_hash`, `eval_seed`, `eval_seqs`, and `eval_seq_len`. The same values are
 persisted in the SQLite `epochs` table and reused unchanged after a validator restart.

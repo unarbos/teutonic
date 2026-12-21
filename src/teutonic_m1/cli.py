@@ -1623,6 +1623,14 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             seed_info = _resolve_eval_seed(args, ledger, state_db)
             eval_seed = int(seed_info["eval_seed"])
             audit_path = _write_eval_audit(args, ledger, public_store, seed_info)
+            if not args.dry_run:
+                try:
+                    from teutonic_m1.storage.publication import publish_eval_audit_start
+
+                    _audit_doc = json.loads(Path(audit_path).read_text(encoding="utf-8"))
+                    publish_eval_audit_start(public_store, args.epoch, _audit_doc)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[validator] WARNING: published eval_audit.json upload failed: {exc}", flush=True)
             print(
                 f"[validator] Epoch {args.epoch} eval seed {eval_seed} "
                 f"(source={seed_info.get('eval_seed_source')}, seed_block={seed_info.get('eval_seed_block')}, "
@@ -1645,16 +1653,18 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 tok = AutoTokenizer.from_pretrained(str(args.base_checkpoint), trust_remote_code=True)
                 sampler = EpochSampler(seed=eval_seed, cache_dir=str(work / "r2_cache"), tokenizer=tok)
                 used_eval_docs: set = set()
+                eval_doc_ids_by_round: dict[int, list[str]] = {}
 
                 def _sample_round(round_idx: int) -> list[list[int]]:
                     if hasattr(sampler, "sample_eval_round"):
-                        seqs, _ = sampler.sample_eval_round(
+                        seqs, _picked = sampler.sample_eval_round(
                             epoch=args.epoch,
                             round_index=round_idx,
                             eval_tokens=args.eval_seqs * args.eval_seq_len,
                             seq_len=args.eval_seq_len,
                             used_docs=used_eval_docs,
                         )
+                        eval_doc_ids_by_round[int(round_idx)] = [str(x) for x in (_picked or [])]
                         return seqs
                     ep_data = sampler.sample_epoch(
                         epoch=args.epoch,
@@ -1664,6 +1674,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         seq_len=args.eval_seq_len,
                     )
                     eval_seqs = ep_data.eval_token_lists()
+                    _ids = getattr(ep_data, "eval_doc_ids", None)
+                    if _ids:
+                        eval_doc_ids_by_round[int(round_idx)] = [str(x) for x in _ids]
                     return eval_seqs
 
                 # Strict full-layer adapter schema & numerical validation before scoring
@@ -1950,6 +1963,40 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         state_db.upsert_score(args.epoch, int(uid), weight_u16=int(w))
 
             if state_db is not None and not args.dry_run:
+                # Full public audit record: eval_results.json, eval_audit.json (+ eval doc ids),
+                # per_doc_losses.json, weights.json, and artifact links in latest.json / chain_index.json.
+                try:
+                    from teutonic_m1.dashboard.live import base_checkpoint_sha256 as _pub_base_sha
+                    from teutonic_m1.storage.publication import db_epoch_list, publish_epoch_artifacts
+
+                    try:
+                        _audit_final = json.loads(Path(audit_path).read_text(encoding="utf-8"))
+                    except Exception:  # noqa: BLE001
+                        _audit_final = None
+                    _pub = publish_epoch_artifacts(
+                        state_db,
+                        public_store,
+                        args.epoch,
+                        local_dir=work / "published" / f"epoch_{args.epoch:04d}",
+                        index_epochs=sorted(set(db_epoch_list(state_db)) | {int(args.epoch)}),
+                        audit=_audit_final,
+                        eval_docs=locals().get("eval_doc_ids_by_round") or {},
+                        base_checkpoint_sha256=_pub_base_sha(args.base_checkpoint),
+                        rolling_info=rolling_info,
+                        weights_result=wres,
+                        rejected=rejected,
+                        lcb_z=args.lcb_z,
+                        gain_scale=args.gain_scale,
+                        eval_seq_len=args.eval_seq_len,
+                        status="published",
+                    )
+                    print(
+                        f"[validator] Published epoch {args.epoch} audit artifacts: "
+                        + ", ".join(sorted(_pub["uploaded"])),
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - publication must never fail the epoch
+                    print(f"[validator] WARNING: epoch audit artifact publication failed: {exc}", flush=True)
                 state_db.update_epoch(args.epoch, status="published")
 
             print(
