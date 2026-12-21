@@ -19,7 +19,7 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    intervening epochs and replay the deterministic FP32 -> bf16 merge locally,
    verifying `merged_checkpoint_sha256` at every step. Fresh miners start from
    the latest periodic full snapshot (genesis `epoch_0000`, plus background
-   snapshots every 16 epochs).
+   snapshots every 4 epochs).
 3. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
    high-signal data / optimizer).
 4. Fetch your epoch's encrypted pre-signed R2 `PUT` URL from
@@ -52,7 +52,7 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    LoRAs (`<= 0`) are dropped automatically. Each epoch publishes winning LoRA deltas
    (`published/epoch_{e:04d}/uid_{uid:04d}.safetensors`), `merge_manifest.json`, and
    updated `published/chain_index.json` + `latest.json`, with full 66 GB snapshots
-   every 16 epochs in the background. On-chain `SubtensorModule.set_weights` runs
+   every 4 epochs in the background. On-chain `SubtensorModule.set_weights` runs
    **every hour** (~2 epochs) using the **rolling 10-epoch average** of per-epoch
    normalized weights (missing an epoch counts as `0`), normalized across positive UIDs.
 
@@ -138,7 +138,7 @@ idle:
 
 SN3 subnet emission weights (`SubtensorModule.SubnetEmissionWeights`, order
 burn / recycle / owner / validator / miner) currently allocate **20% to miners**,
-~5.39% to validators, and the remainder (~74.61%) to burn. Check the live value
+~5.39% to validators, and the remainder (~69.61%) to burn. Check the live value
 on finney before relying on it.
 
 ## 2. Genesis Checkpoint & Model Contract
@@ -163,7 +163,7 @@ on finney before relying on it.
   - Chain index: `published/chain_index.json` listing `current_epoch`,
     `current_checkpoint_sha256`, `latest_full_snapshot_epoch`, `full_snapshots`,
     and the ordered chain of epoch `merge_manifest.json` pointers.
-- **Periodic background full-checkpoint snapshots:** Every 16 epochs by default
+- **Periodic background full-checkpoint snapshots:** Every 4 epochs by default
   (`--snapshot-every-epochs 16`), the validator spawns a detached background
   upload of the full 66 GB `checkpoints/mech1/epoch_{e:04d}/` snapshot +
   `checkpoint_manifest.json` and then marks `full_snapshot_available: true`
