@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
-from teutonic_m1.protocol.loo_lcb import score_epoch_loo_lcb
+from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_loo_lcb
 from teutonic_m1.storage.r2 import (
     CHAIN_INDEX_KEY,
     published_delta_key,
@@ -350,7 +350,17 @@ def build_epoch_publication(
                 str(k): float(v) for k, v in (rolling_info.get("normalized_weights") or {}).items()
             },
         }
-    elif own_sub is not None:
+    if rolling is None:
+        try:
+            rw = compute_rolling_weights(state_db, current_epoch=ep, window_epochs=10)
+            rolling = {
+                "window_epochs": rw.get("window_epochs"),
+                "window_size": rw.get("window_size"),
+                "normalized_weights": {str(k): float(v) for k, v in (rw.get("normalized_weights") or {}).items()},
+            }
+        except Exception:  # noqa: BLE001
+            rolling = None
+    if rolling is None and own_sub is not None:
         rolling = {
             "window_epochs": list(
                 range(int(own_sub["window_start_epoch"]), int(own_sub["window_end_epoch"]) + 1)
