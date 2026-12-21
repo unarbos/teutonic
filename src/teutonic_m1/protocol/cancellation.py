@@ -16,6 +16,16 @@ from teutonic_m1.protocol.adapter import parse_adapter_dir
 
 # The sum must retain at most 1% of the individual updates' squared norms.
 MAX_RESIDUAL_FRACTION = 0.01
+# Scale-aware opposing-pair screen: a pair whose effective updates point strongly against
+# each other (cosine < -0.9) is rejected when BOTH updates are large. Attackers tuned the
+# residual just above 0.01 (Epoch 23 uids 685/713 and Epoch 26 uids 1171/1173, residual
+# 0.010001, cosine -0.99). Across Epochs 0-27 the most opposing pair of legitimate
+# submissions had cosine -0.666, and the smallest attack norm was 49.75 (Epoch 25), so a
+# floor of 25.0 on the smaller norm leaves legitimate submissions untouched and keeps
+# small opposing adapters (the reason the magnitude-blind -0.5 cosine screen was removed)
+# from being used to knock out a peer.
+MAX_OPPOSING_COSINE = -0.9
+MIN_LARGE_OPPOSING_NORM = 25.0
 # Bound work on adversarially dense epochs. A complete binary search for 16
 # updates visits at most 131071 nodes, before pruning.
 MAX_SEARCH_NODES = 131_072
@@ -150,6 +160,31 @@ def cancelling_adapters(refs: Sequence[LoraRef]) -> dict[int, str]:
                 reasons.setdefault(
                     uid, f"invalid_adapter: cancelling update with uid={peer}, residual={residual:.6g}"
                 )
+    # Scale-aware opposing pairs, only among submissions the residual pair screen kept, so an
+    # already-rejected cancelling adapter cannot drag an opposing bystander out with it.
+    opposing: dict[int, str] = {}
+    for i, j in combinations([u for u in adapters if u not in reasons], 2):
+        energy = dots[i, i] + dots[j, j]
+        if not math.isfinite(energy) or energy <= 0:
+            continue
+        residual = max(0.0, 1.0 + 2.0 * dots[i, j] / energy)
+        if dots[i, i] <= 0 or dots[j, j] <= 0:
+            continue
+        norm_i, norm_j = math.sqrt(dots[i, i]), math.sqrt(dots[j, j])
+        cosine = dots[i, j] / (norm_i * norm_j)
+        if (
+            math.isfinite(cosine)
+            and cosine < MAX_OPPOSING_COSINE
+            and min(norm_i, norm_j) >= MIN_LARGE_OPPOSING_NORM
+        ):
+            for uid, peer in ((i, j), (j, i)):
+                opposing.setdefault(
+                    uid,
+                    f"invalid_adapter: opposing large-norm pair with uid={peer}, cosine={cosine:.6g}, "
+                    f"residual={residual:.6g}",
+                )
+    for uid, reason in opposing.items():
+        reasons.setdefault(uid, reason)
     # Remove pair matches first. A cancelling pair plus a small valid update
     # can also satisfy the group threshold, even if the latter is unrelated.
     remaining = [uid for uid in adapters if uid not in reasons and dots[uid, uid] > 0]

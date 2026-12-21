@@ -452,7 +452,8 @@ def test_rescreen_neutralizes_stale_scores_from_same_epoch(tmp_path, monkeypatch
 
 def test_group_screen_excludes_only_participating_uids(tmp_path, monkeypatch):
     _install_mocks(monkeypatch, 5, tmp_path)
-    for uid, value in enumerate([50., -30., -20., 1., 2.], start=1):
+    # Scaled by 0.1 so every norm is below MIN_LARGE_OPPOSING_NORM and the k-way group screen is exercised.
+    for uid, value in enumerate([5., -3., -2., 0.1, 0.2], start=1):
         _write_delta(tmp_path / "adapters" / f"uid_{uid}", value)
     result = _run(tmp_path, "group", ["--eval-server-url", URLS8[0]])
     with ValidatorStateStore(result["db"]) as db:
@@ -471,9 +472,9 @@ def test_cancellation_group_screen_keeps_non_cancelling_negative_dos_victim(tmp_
     _install_mocks(monkeypatch, 7, tmp_path)
     vectors = {
         # 3-way cancelling group: residual = 25 / 3625 = 0.0069 <= 0.01 (caught by cancelling_adapters)
-        1: [50.0, 0.0, 0.0],
-        2: [-30.0, 0.0, 0.0],
-        3: [-15.0, 0.0, 0.0],
+        1: [5.0, 0.0, 0.0],
+        2: [-3.0, 0.0, 0.0],
+        3: [-1.5, 0.0, 0.0],
         # Mismatched negative pair (residual = 0.615 > 0.01): NOT rejected pre-eval (no magnitude-blind -0.5 DoS)
         4: [0.0, 50.0, 0.0],
         5: [0.0, -10.0, 0.0],

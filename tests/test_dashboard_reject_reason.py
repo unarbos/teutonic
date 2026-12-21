@@ -18,6 +18,7 @@ CASES = [
     ("invalid_adapter: cancelling update with uid=273, residual=0", "cancelling pair (uid 273)"),
     ("invalid_adapter: cancelling group uids=[1, 2, 3], residual=0.0069", "cancelling group"),
     ("opposing_pair_negative_cosine: uid=2 cos=-1.0", "opposing pair"),
+    ("invalid_adapter: opposing large-norm pair with uid=1173, cosine=-0.99, residual=0.010001", "opposing pair"),
     ("download failed: 404 Not Found", "download failed"),
     ("invalid_adapter: sha " + "c" * 64 + " bad", "sha bad"),
     ("invalid_adapter: " + "x" * 60, "x" * 35 + "\u2026"),

@@ -252,9 +252,13 @@ def test_continuous_eval_rounds_tightens_lcb_and_respects_budget() -> None:
             elif "uid1" in paths:
                 # LOO(uid2) = only uid1 -> much LOWER loss (uid2 was poisoned!)
                 losses = [4.7 + (0.02 if i % 2 == 0 else -0.02) for i in range(n)]
+            elif not paths:
+                # Bare base: standalone solos are uid1 alone (4.7) and uid2 alone (5.15 - 0.05),
+                # both below base, so both pass the standalone gate and enter the coalition.
+                losses = [5.15 + (0.02 if i % 2 == 0 else -0.02) for i in range(n)]
             else:
                 # LOO(uid1) = only uid2 -> HIGHER loss (uid1 was helpful!)
-                losses = [5.15 + (0.02 if i % 2 == 0 else -0.02) for i in range(n)]
+                losses = [5.10 + (0.02 if i % 2 == 0 else -0.02) for i in range(n)]
             return SimpleNamespace(mean_nll=sum(losses) / len(losses), per_seq_nll=losses)
 
     # Injectable fake clock: each round takes 400s; budget is 1000s -> should run rounds 0 and 1 (800s),

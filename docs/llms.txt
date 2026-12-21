@@ -271,7 +271,8 @@ burn to UID 0**:
 
 1. **Full coalition vs. leave-one-out (fixed `1/N` weights):** Score the full
    epoch coalition `S`, where every screened submission has weight `1/N`
-   (`N` = number of screened submissions), and each leave-one-out model
+   (`N` = number of submissions in the LOO coalition, i.e. the
+   screened submissions that passed the standalone gate in item 5), and each leave-one-out model
    `W_loo(i) = W_base + sum_{j != i} (1/N) * dW_j` on the exact same held-out
    documents from `teutonic-text`. The remaining `N-1` adapters keep weight
    `1/N`; they are **not** rescaled to `1/(N-1)`, so a miner's delta reflects
@@ -289,18 +290,24 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
-5. **Standalone per-file eval gate (coalition scale `1/N`):** On the round-0
-   eval documents, the validator evaluates the bare base (`loss(base)`) and
-   each screened submission on its own at coalition scale,
-   `W_solo(i) = W_base + (1/N) * dW_i`. Submission `i` passes only if both
-   means are finite and `solo_loss_i < base_loss`. A submission that fails
-   gets pay weight `0` and merge weight `0` (the other submissions' pay
-   weights are not renormalized), even if its leave-one-out LCB was positive.
-   A submission's standalone result depends only on its own update and the
-   base, so no other file can knock it out through this gate. These `1 + N`
-   extra passes run in the same parallel batch as the round-0 coalition and
-   leave-one-out passes and are crash-resumable in `eval_jobs` (job types
-   `base` and `solo`). Results are published as `base_loss` under
+5. **Standalone per-file eval gate, applied BEFORE leave-one-out:** On the
+   round-0 eval documents, the validator first evaluates the bare base
+   (`loss(base)`) and each screened submission on its own at
+   `W_solo(i) = W_base + (1/N) * dW_i`, where `N` is the number of screened
+   submissions before this gate. Submission `i` passes only if both means are
+   finite and `solo_loss_i < base_loss`. Every submission that fails
+   (`solo_delta <= 0`) is **dropped from the coalition before** the coalition
+   and leave-one-out passes run, so it cannot inflate a partner's
+   leave-one-out delta (the Epoch 26 cancelling-pair pattern, where a
+   solo-failing `Y - X` stayed in the coalition and made leaving out `Y + X`
+   look valuable). The `M` passing submissions form the LOO coalition with
+   fixed weights `1/M` (coalition and every leave-one-out model); `M = 1`
+   compares against the bare base, and `M = 0` skips coalition/LOO and pays
+   nobody. Solo-failed submissions stay visible with pay weight `0` and
+   their `solo_loss`, `solo_delta` and `solo_passed: false`. A submission's
+   standalone result depends only on its own update and the base, so no other
+   file can knock it out through this gate. The `1 + N` standalone passes are
+   crash-resumable in `eval_jobs` (job types `base` and `solo`). Results are published as `base_loss` under
    `standalone_gate` plus per-miner `solo_loss`,
    `solo_delta = base_loss - solo_loss`, and `solo_passed` in
    `live_scores.json`, `eval_results.json`, and `eval_audit.json`.
@@ -308,7 +315,8 @@ burn to UID 0**:
    - Incentive pay weights (`normalized_weight`) remain normalized for rolling
      10-epoch on-chain weights, while each winner's **merge weight** is capped
      at the coalition evaluation scale: `merge_weight_i = min(pay_weight_i, 1/N)`
-     where `N` is the number of screened submissions in the coalition. This
+     where `N` is the number of submissions in the LOO coalition (the `M`
+     submissions that passed the standalone gate). This
      prevents a single winning adapter evaluated at `1/N` from overshooting by
      `N×` on merge. `merge_manifest.json` records the exact `weight` used for
      deterministic LoRA-chain replay (alongside `pay_weight`).
@@ -341,6 +349,15 @@ scores from an unscreened retry of the same epoch are zeroed).
   after 131,072 search nodes per epoch (covering the complete search tree
   for up to 16 remaining updates; if the budget runs out, the validator logs
   a warning and applies only confirmed matches).
+- **Scale-aware opposing pairs:** Among submissions kept by the residual
+  pair screen, a pair is also rejected when its effective updates are strongly
+  opposed, `cosine < -0.9`, **and** both updates are large,
+  `min(||X_a||, ||X_b||) >= 25.0`. This catches pairs tuned to sit just above
+  the 1% residual cutoff (Epoch 23 UIDs 685/713 and Epoch 26 UIDs 1171/1173,
+  both cosine -0.99, residual 0.010001). The norm floor keeps small opposing
+  adapters from knocking out a peer. Replayed over Epochs 0-28 it newly
+  rejects only those two attack pairs. Rejections are recorded as
+  `invalid_adapter: opposing large-norm pair with uid=..., cosine=..., residual=...`.
 - Note: the earlier magnitude-blind `-0.5` pairwise cosine screen was removed
   to eliminate a DoS vector where an attacker submits an arbitrary negative
   copy of an honest miner. Oversized adapters are rejected at validation by

@@ -1096,6 +1096,97 @@ def run_eval_passes_parallel(
     return results
 
 
+class _EmptyEpochResult:
+    """Epoch result when no submission passes the standalone gate (M == 0): nothing is scored or paid."""
+
+    coalition_uids: list[int] = []
+    coalition_mean_loss: float = 0.0
+    burn_weight: float = 1.0
+    results: dict[int, Any] = {}
+
+    def __init__(self) -> None:
+        self.coalition_uids = []
+        self.results = {}
+
+    @property
+    def lcb_scores(self) -> dict[int, float]:
+        return {}
+
+    @property
+    def reward_weights(self) -> dict[int, float]:
+        return {}
+
+
+def run_standalone_prefilter(
+    *,
+    pool: Any,
+    valid_refs: list[Any],
+    eval_seqs: list[list[int]],
+    epoch: int,
+    state_db: Any = None,
+    max_attempts: int = 3,
+    progress: Any = None,
+    on_progress: Optional[Any] = None,
+    eval_seq_len: int = 0,
+) -> dict[str, Any]:
+    """Standalone per-file gate run BEFORE coalition/LOO scoring.
+
+    Evaluates the bare base and ``base + (1/N) * dW_i`` for every eligible submission on the
+    round-0 docs, with ``N`` = the pre-solo eligible count, so each solo result depends only on
+    that file and the base. Every submission with ``solo_passed == False`` (solo_delta <= 0) is
+    removed from ``valid_refs`` in place, so the LOO coalition is formed only by the M
+    solo-passing files. Returns the standalone summary (all eligible files, including failures).
+    """
+    n_eligible = len(valid_refs)
+    jobs: list[tuple[Any, str, str, Any]] = [("base", "base", "base", [])]
+    for r in valid_refs:
+        jobs.append((("solo", int(r.uid)), "solo", f"solo={int(r.uid)}", [(r.path, 1.0 / n_eligible)]))
+    if progress is not None:
+        progress.start(
+            epoch,
+            len(jobs),
+            total_workers=len(pool),
+            eval_seqs=len(eval_seqs),
+            eval_seq_len=eval_seq_len,
+        )
+        if on_progress is not None:
+            on_progress()
+    res = run_eval_passes_parallel(
+        pool,
+        jobs,
+        eval_seqs,
+        epoch=epoch,
+        state_db=state_db,
+        max_attempts=max_attempts,
+        progress=progress,
+        on_progress=on_progress,
+    )
+    standalone = summarize_standalone_gate(
+        res["base"],
+        {int(r.uid): res[("solo", int(r.uid))] for r in valid_refs},
+    )
+    rows = standalone["miners"]
+    passed = [r for r in valid_refs if rows[str(int(r.uid))]["solo_passed"]]
+    failed = sorted(int(r.uid) for r in valid_refs if not rows[str(int(r.uid))]["solo_passed"])
+    standalone.update({
+        "n_eligible": int(n_eligible),
+        "solo_scale": "1/N",
+        "n_coalition": len(passed),
+        "coalition_scale": "1/M",
+        "solo_failed_uids": failed,
+        "coalition_uids": [int(r.uid) for r in passed],
+    })
+    if failed:
+        print(
+            f"[validator] Standalone gate (1/N={1.0 / n_eligible:.6f}, round-0 docs) epoch {epoch}: "
+            f"dropping solo-failed uids={failed} before coalition/LOO; "
+            f"coalition M={len(passed)} of N={n_eligible}",
+            flush=True,
+        )
+    valid_refs[:] = passed
+    return standalone
+
+
 def run_continuous_eval_rounds(
     *,
     pool: Any,
@@ -1125,22 +1216,46 @@ def run_continuous_eval_rounds(
     import datetime as _dt
 
     hk_map = hotkeys_by_uid or {}
+    standalone: dict[str, Any] = {}
+    round0_seqs: Optional[list[list[int]]] = None
+    t_start = float(clock())
+    if standalone_enabled and valid_refs:
+        # Phase A: standalone per-file gate BEFORE coalition/LOO scoring. base and every
+        # base + (1/N) * dW_i run on the round-0 docs, where N is the pre-solo eligible count,
+        # so each solo result depends only on that file and the base. Files that fail
+        # (solo_loss >= base_loss) are removed from ``valid_refs`` in place, so the coalition
+        # and every leave-one-out pass below only contain the M solo-passing files, at 1/M.
+        round0_seqs = sample_round_fn(0)
+        standalone = run_standalone_prefilter(
+            pool=pool,
+            valid_refs=valid_refs,
+            eval_seqs=round0_seqs,
+            epoch=epoch,
+            state_db=state_db,
+            max_attempts=max_attempts,
+            progress=progress,
+            on_progress=on_progress,
+            eval_seq_len=eval_seq_len,
+        )
+
     uids = [int(r.uid) for r in valid_refs]
     n_coal = len(valid_refs)
-    full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs]
+    full_weighted = [(r.path, 1.0 / n_coal) for r in valid_refs] if n_coal else []
     full_key = coalition_key_for(r.uid for r in valid_refs)
 
     cum_coal_losses: list[float] = []
     cum_loo_losses: dict[int, list[float]] = {u: [] for u in uids}
-    standalone: dict[str, Any] = {}
-    t_start = float(clock())
     round_idx = 0
     epoch_res: Any = None
     live_scores: dict[str, Any] = {}
 
-    while True:
-        t_round = float(clock())
-        eval_seqs = sample_round_fn(round_idx)
+    while n_coal > 0:
+        # Round 0 includes the standalone gate that ran on the same docs.
+        t_round = t_start if round_idx == 0 else float(clock())
+        if round_idx == 0 and round0_seqs is not None:
+            eval_seqs = round0_seqs  # same round-0 docs as the standalone gate
+        else:
+            eval_seqs = sample_round_fn(round_idx)
         key_prefix = "" if round_idx == 0 else f"round={round_idx}|"
         jobs: list[tuple[Any, str, str, Any]] = [
             ("coalition", "coalition", f"{key_prefix}{full_key}", full_weighted)
@@ -1156,12 +1271,6 @@ def run_continuous_eval_rounds(
                 f"{key_prefix}left_out={r.uid}|{coalition_key_for(o.uid for o in others)}|loo_weight=1/N",
                 loo_weighted,
             ))
-        if round_idx == 0 and standalone_enabled:
-            # Standalone per-file gate on the round-0 docs: base, and base + (1/N) * dW_i for each i.
-            jobs.append(("base", "base", "base", []))
-            for r in valid_refs:
-                jobs.append((("solo", int(r.uid)), "solo", f"solo={int(r.uid)}", [(r.path, 1.0 / n_coal)]))
-
         if progress is not None:
             progress.start(
                 epoch,
@@ -1187,12 +1296,6 @@ def run_continuous_eval_rounds(
         cum_coal_losses.extend(float(x) for x in pass_results["coalition"])
         for u in uids:
             cum_loo_losses[u].extend(float(x) for x in pass_results[u])
-        if round_idx == 0 and standalone_enabled and "base" in pass_results:
-            standalone = summarize_standalone_gate(
-                pass_results["base"],
-                {u: pass_results[("solo", u)] for u in uids},
-            )
-
         epoch_res = score_epoch_loo_lcb(
             uids,
             cum_coal_losses,
@@ -1251,6 +1354,10 @@ def run_continuous_eval_rounds(
                 "scale": "1/N",
                 "base_loss": standalone["base_loss"],
                 "rule": "solo_loss < base_loss (mean over round-0 docs)",
+                "coalition_scale": "1/M",
+                "n_eligible": int(standalone.get("n_eligible", n_coal)),
+                "n_coalition": int(n_coal),
+                "solo_failed_uids": list(standalone.get("solo_failed_uids", [])),
             },
             "n_docs": int(n_docs),
             "n_tokens": int(n_docs * int(eval_seq_len)),
@@ -1269,6 +1376,40 @@ def run_continuous_eval_rounds(
         est_next_s = max(round_elapsed_s * 1.15, 60.0)
         if remaining_s < est_next_s:
             break
+
+    if n_coal == 0:
+        import datetime as _dt
+
+        epoch_res = _EmptyEpochResult()
+        elapsed = max(0.0, float(clock()) - t_start)
+        base_loss = standalone.get("base_loss") if standalone else None
+        live_scores = {
+            "schema_version": 1,
+            "epoch": int(epoch),
+            "round": 0,
+            "rounds_completed": 0,
+            "round_elapsed_s": round(elapsed, 1),
+            "elapsed_s": round(elapsed, 1),
+            "budget_s": round(max(0.0, float(eval_budget_seconds)), 1),
+            "remaining_s": 0.0,
+            "coalition_loss": None if base_loss is None else float(base_loss),
+            "standalone_gate": None if not standalone else {
+                "round": 0,
+                "scale": "1/N",
+                "base_loss": standalone["base_loss"],
+                "rule": "solo_loss < base_loss (mean over round-0 docs)",
+                "coalition_scale": "1/M",
+                "n_eligible": int(standalone.get("n_eligible", 0)),
+                "n_coalition": 0,
+                "solo_failed_uids": list(standalone.get("solo_failed_uids", [])),
+            },
+            "n_docs": 0,
+            "n_tokens": 0,
+            "updated_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "miners": [],
+        }
+        if on_round_complete is not None:
+            on_round_complete(live_scores, epoch_res)
 
     if standalone:
         live_scores["standalone"] = standalone
@@ -2050,7 +2191,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             print(
                                 f"[validator] Epoch {args.epoch} round {live_payload['round']} done "
                                 f"({live_payload['n_docs']} docs, {live_payload['n_tokens']} tok, "
-                                f"coalition_loss={live_payload['coalition_loss']:.6f}, "
+                                f"coalition_loss={'n/a' if live_payload['coalition_loss'] is None else format(live_payload['coalition_loss'], '.6f')}, "
                                 f"elapsed={live_payload['elapsed_s']:.1f}s/{live_payload['budget_s']:.0f}s)",
                                 flush=True,
                             )
@@ -2066,6 +2207,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     live_scores_url=live_scores_url,
                                 )
 
+                        eligible_refs = list(valid_refs)
                         epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_continuous_eval_rounds(
                             pool=pool,
                             valid_refs=valid_refs,
@@ -2096,6 +2238,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             flush=True,
                         )
                         standalone_final = live_scores_final.pop("standalone", None) or {}
+                        # valid_refs is now the LOO coalition: the M solo-passing files (at 1/M).
+                        solo_dropped_refs = [r for r in eligible_refs if r.uid not in {v.uid for v in valid_refs}]
                         gated_reward_weights = apply_standalone_gate(epoch_res.reward_weights, standalone_final)
                         solo_failed = sorted(
                             int(u) for u, row in (standalone_final.get("miners") or {}).items()
@@ -2136,11 +2280,12 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     lcb_scores = epoch_res.lcb_scores
                     if state_db is not None:
                         full_key = coalition_key_for(r.uid for r in valid_refs)
-                        state_db.complete_eval_job(
-                            args.epoch, "coalition", full_key,
-                            mean_loss=float(epoch_res.coalition_mean_loss),
-                            per_doc_losses=cum_coal_losses,
-                        )
+                        if valid_refs:
+                            state_db.complete_eval_job(
+                                args.epoch, "coalition", full_key,
+                                mean_loss=float(epoch_res.coalition_mean_loss),
+                                per_doc_losses=cum_coal_losses,
+                            )
                         for r in valid_refs:
                             others = [o for o in valid_refs if o.uid != r.uid]
                             loo_key = f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}|loo_weight=1/N"
@@ -2154,6 +2299,15 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 args.epoch, uid, hotkey=hk_by_uid.get(int(uid)),
                                 raw_delta=float(mr.mean_delta), marginal_lcb=float(mr.lcb),
                                 normalized_weight=float(gated_reward_weights.get(int(uid), 0.0)),
+                                status="computed",
+                            )
+                        # Solo-failed files never entered the coalition: keep them visible with
+                        # zero pay (their solo_loss/solo_delta/solo_passed stay in the published
+                        # standalone_gate, rebuilt from the base/solo eval_jobs).
+                        for r in solo_dropped_refs:
+                            state_db.upsert_score(
+                                args.epoch, int(r.uid), hotkey=hk_by_uid.get(int(r.uid)),
+                                raw_delta=0.0, marginal_lcb=0.0, normalized_weight=0.0,
                                 status="computed",
                             )
 

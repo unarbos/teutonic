@@ -84,8 +84,8 @@ def test_three_way_lora_cancellation_keeps_unrelated_updates(tmp_path):
 
 def test_group_and_pair_in_same_epoch_with_bystander(tmp_path):
     refs = [adapter(tmp_path, uid, delta=vector) for uid, vector in [
-        (1, [50, 0]), (2, [-30, 0]), (3, [-15, 0]),
-        (4, [0, 100]), (5, [0, -100]), (6, [0, 1]),
+        (1, [5, 0]), (2, [-3, 0]), (3, [-1.5, 0]),
+        (4, [0, 10]), (5, [0, -10]), (6, [0, 0.1]),
     ]]
     rejected = cancelling_adapters(refs)
     assert set(rejected) == {1, 2, 3, 4, 5}
@@ -94,7 +94,7 @@ def test_group_and_pair_in_same_epoch_with_bystander(tmp_path):
 
 
 def test_no_near_cancellation_or_zero_energy_false_positives(tmp_path):
-    refs = [adapter(tmp_path, i, delta=[v]) for i, v in enumerate([50, -30, -10, 0, 0])]
+    refs = [adapter(tmp_path, i, delta=[v]) for i, v in enumerate([5, -3, -1, 0, 0])]
     assert cancelling_adapters(refs) == {}
 
 
@@ -120,7 +120,7 @@ def test_group_search_limit_preserves_pair_screen(tmp_path, monkeypatch, caplog)
     from teutonic_m1.protocol import cancellation
 
     refs = [adapter(tmp_path, uid, delta=v) for uid, v in enumerate([
-        [1, 0], [-1, 0], [0, 50], [0, -30], [0, -20]
+        [1, 0], [-1, 0], [0, 5], [0, -3], [0, -2]
     ])]
     monkeypatch.setattr(cancellation, "MAX_SEARCH_NODES", 1)
     assert set(cancelling_adapters(refs)) == {0, 1}
