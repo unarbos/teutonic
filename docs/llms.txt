@@ -205,6 +205,17 @@ on finney before relying on it.
      `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
 - **Rank / Alpha:** `r = 16`, `lora_alpha = 32` (validator enforces
   `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds).
+- **Pre-eval opposing-pair negative-cosine screen:** Before coalition
+  evaluation starts, the validator computes the exact pairwise effective
+  parameter-delta cosine similarity `cos(dW_i, dW_j)` across all verified
+  submissions in the epoch, covering **both** 2D LoRA updates
+  (`dW = (alpha / r) * (B @ A)`, computed via exact rotation-invariant
+  Frobenius inner products across any ranks) and direct additive `delta.*`
+  tensors (such as `delta.model.norm.weight`). Whenever any pair `(i, j)`
+  has `cos(dW_i, dW_j) <= -0.5` (configurable via
+  `--opposing-cosine-threshold`), **both** submissions are rejected before
+  coalition evaluation with reason `opposing_pair_negative_cosine` (and
+  recorded in `validator_state.db` and `eval_results.json`).
 - **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
   (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
   vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
@@ -273,6 +284,11 @@ burn to UID 0**:
 **Game-theoretic properties:**
 - **Exact clones & Sybil copies score 0** (removing one copy leaves the other
   in `S \ {i}`, so `delta_{i,d} = 0`).
+- **Opposing-adapter pairs are rejected pre-eval:** Colluding cancelling
+  pairs (`dW_j ≈ -c * dW_i`) across 2D LoRA layers or `delta.*` tensors
+  with effective parameter-delta `cos(dW_i, dW_j) <= -0.5` have **both**
+  submissions rejected before coalition scoring, preventing leave-one-out
+  cancellation exploits and checkpoint poisoning.
 - **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
   negative marginal contribution), making spam strictly negative EV under the
   commitment burn.

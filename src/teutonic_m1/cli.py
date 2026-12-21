@@ -28,6 +28,7 @@ from teutonic_m1.crypto.presigned import (
     load_ed25519_signing_key,
 )
 from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_loo_lcb, should_submit_weights
+from teutonic_m1.protocol.opposing_screen import screen_opposing_pairs
 from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
     CHAIN_INDEX_KEY,
@@ -732,6 +733,15 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--max-submission-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
     p_ep.add_argument("--lcb-z", type=float, default=2.0)
     p_ep.add_argument("--gain-scale", type=float, default=0.05)
+    p_ep.add_argument(
+        "--opposing-cosine-threshold",
+        type=float,
+        default=config.DEFAULT_OPPOSING_PAIR_COSINE_THRESHOLD,
+        help=(
+            "Pre-eval opposing-pair cosine similarity threshold: reject both submissions "
+            "when effective parameter-delta cos(dW_i, dW_j) <= threshold (default -0.5)"
+        ),
+    )
     p_ep.add_argument(
         "--eval-max-attempts", type=int, default=3,
         help="Max attempts per coalition/LOO eval job (counted across restarts) before failing",
@@ -1794,17 +1804,50 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
+                # Pre-eval opposing-pair negative-cosine screen (rejects cancelling LOO exploit pairs)
+                if len(valid_refs) >= 2:
+                    t_screen = time.monotonic()
+                    opposing_res = screen_opposing_pairs(
+                        [(int(r.uid), r.path) for r in valid_refs],
+                        cosine_threshold=float(args.opposing_cosine_threshold),
+                        max_workers=max(1, min(args.download_workers, len(valid_refs))),
+                    )
+                    for match in opposing_res.opposing_pairs:
+                        print(
+                            f"[validator] Opposing pair detected: uid={match.uid_a} vs uid={match.uid_b} "
+                            f"cos={match.cosine:.6f} <= {opposing_res.threshold:.3f} "
+                            f"(lora_dot={match.lora_dot:.4e}, delta_dot={match.delta_dot:.4e})",
+                            flush=True,
+                        )
+                    if opposing_res.rejected:
+                        for uid, reason in opposing_res.rejected.items():
+                            rejected[uid] = reason
+                            print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
+                        kept_set = set(opposing_res.kept_uids)
+                        valid_refs = [r for r in valid_refs if int(r.uid) in kept_set]
+                    print(
+                        f"[validator] Opposing-pair screen ({len(opposing_res.pairwise_cosines)} pairs, "
+                        f"threshold={opposing_res.threshold:.3f}): {len(opposing_res.rejected)} rejected, "
+                        f"{len(valid_refs)} kept in {time.monotonic() - t_screen:.2f}s",
+                        flush=True,
+                    )
+
                 hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
                     for uid, reason in rejected.items():
-                        if str(reason).startswith("invalid_adapter"):
+                        if str(reason).startswith(("invalid_adapter", "opposing_pair_negative_cosine")):
                             state_db.upsert_submission(
                                 args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
                                 verification_status="rejected", rejection_reason=reason,
                             )
 
                 if not valid_refs:
-                    print(f"[validator] Epoch {args.epoch}: 0 valid adapters after schema check.", flush=True)
+                    print(
+                        f"[validator] Epoch {args.epoch}: 0 valid adapters after pre-eval validation/screening.",
+                        flush=True,
+                    )
+                    if state_db is not None and base_sha:
+                        state_db.update_epoch(args.epoch, next_checkpoint_sha256=base_sha)
                 else:
                     pool = EvalClientPool(eval_urls, weight_swap=True)
                     try:

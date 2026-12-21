@@ -31,6 +31,12 @@ from teutonic_m1.protocol.merge import (
     checkpoint_sha256,
     merge_loras,
 )
+from teutonic_m1.protocol.opposing_screen import (
+    OpposingPairMatch,
+    OpposingScreenResult,
+    compute_effective_delta_inner_product,
+    screen_opposing_pairs,
+)
 from teutonic_m1.protocol.quorum import MockLedger, QuorumError
 from teutonic_m1.protocol.shapley import (
     ScreenConfig,
@@ -45,6 +51,8 @@ __all__ = [
     "LooLcbEpochResult",
     "LooLcbMinerResult",
     "MockLedger",
+    "OpposingPairMatch",
+    "OpposingScreenResult",
     "ParameterCoverageReport",
     "ParsedAdapter",
     "QuorumError",
@@ -54,6 +62,7 @@ __all__ = [
     "checkpoint_sha256",
     "classify_model_parameters",
     "commitment_hash",
+    "compute_effective_delta_inner_product",
     "compute_lora_delta",
     "decrypt_lora",
     "encrypt_lora",
@@ -68,5 +77,6 @@ __all__ = [
     "resolve_hf_param_to_vllm_slice",
     "score_epoch",
     "score_epoch_loo_lcb",
+    "screen_opposing_pairs",
     "validate_adapter",
 ]

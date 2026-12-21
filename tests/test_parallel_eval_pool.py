@@ -301,6 +301,18 @@ def _install_mocks(monkeypatch: pytest.MonkeyPatch, n_miners: int, tmp_path: Pat
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: _Tok()))
     monkeypatch.setattr(ds, "EpochSampler", _Sampler)
     monkeypatch.setattr(adapter_mod, "validate_adapter", lambda p, **k: _VR())
+    from teutonic_m1.protocol.opposing_screen import OpposingScreenResult
+    monkeypatch.setattr(
+        cli,
+        "screen_opposing_pairs",
+        lambda subs, **k: OpposingScreenResult(
+            kept_uids=tuple(int(u) for u, _ in subs),
+            rejected={},
+            opposing_pairs=(),
+            pairwise_cosines={},
+            threshold=float(k.get("cosine_threshold", -0.5)),
+        ),
+    )
     import teutonic_m1.protocol.merge as merge_mod
 
     def fake_merge(base: Any, weighted: Any, out: Any, **kw: Any) -> None:

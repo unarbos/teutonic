@@ -56,6 +56,8 @@ ADAPTER_TYPE_FULL_LAYER = "teutonic_full_layer_v2"
 # Validation bounds for untrusted miner submissions.
 MAX_ADAPTER_BYTES = 1024 * 1024 * 1024  # 1 GiB
 MAX_DELTA_L2_NORM = 1e4
+# Pre-eval opposing-pair negative-cosine screen: reject both UIDs when cos(dW_i, dW_j) <= threshold.
+DEFAULT_OPPOSING_PAIR_COSINE_THRESHOLD = -0.5
 
 # Default vLLM worker extension class for in-VRAM collective_rpc weight swapping.
 VLLM_WEIGHT_SWAP_EXTENSION_CLS = (
