@@ -270,17 +270,27 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
-**Opposing updates.** Before forming the coalition, the validator screens
-all schema-valid submissions in the epoch. For each pair of effective updates
-X and Y, it computes the ratio `||X + Y||² / (||X||² + ||Y||²)` across all
-scaled LoRA products and direct deltas. When the denominator is positive and
-the ratio is at most 0.01, both submissions are excluded from evaluation and
-merging. The rejection reason records a matching UID and the ratio. This
-prevents two large opposing updates from receiving credit solely because
-removing one leaves the other unopposed.
+**Opposing updates.** Before forming the evaluation coalition, the validator
+checks whether submissions cancel each other. Each update includes its scaled
+LoRA products and direct deltas. For any group with positive total energy,
+the residual fraction is `||sum(X_i)||² / sum(||X_i||²)`. A fraction at or
+below 0.01 qualifies. For example, three updates along the same direction
+with multipliers +50, −30 and −15 leave a residual of 25/3625 (0.69%).
+None of the three pairs would qualify on its own.
 
-This rule can exclude an honest submission paired with its inverse. It
-does not detect every coordinated group or guarantee zero scores for copies.
+The validator excludes matching pairs first. Among the remaining submissions
+it excludes members of qualifying groups of three or more that contain no
+qualifying proper subset. This avoids rejecting extra UIDs simply because
+they were added to an already cancelling group. Each rejection records the
+matching UIDs and residual. Excluded submissions do not enter evaluation
+or merging.
+
+The group search reuses the pairwise inner products and stops after 131,072
+search nodes per epoch. This covers the entire search tree for up to 16
+remaining updates. Larger groups can also be detected. If the budget runs
+out, the validator logs a warning and applies only confirmed matches.
+The screen cannot infer intent, so an honest submission can still be
+excluded alongside opposing updates. It does not detect same-direction copies.
 
 ## 5. Miner & Validator CLI Quickstart
 

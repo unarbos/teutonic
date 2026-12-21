@@ -2,22 +2,105 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import defaultdict
 from itertools import combinations, combinations_with_replacement
 from typing import Sequence
 
+import numpy as np
+
 from teutonic_m1.contracts import LoraRef
 from teutonic_m1.protocol.adapter import parse_adapter_dir
 
 
-# Require the pair's sum to retain at most 1% of their separate squared norms.
-# Unlike cosine alone, this also requires comparable update magnitudes.
+# The sum must retain at most 1% of the individual updates' squared norms.
 MAX_RESIDUAL_FRACTION = 0.01
+# Bound work on adversarially dense epochs. A complete binary search for 16
+# updates visits at most 131071 nodes, before pruning.
+MAX_SEARCH_NODES = 131_072
+
+
+def _cancelling_groups(uids: list[int], gram: np.ndarray) -> dict[int, str]:
+    """Search the effective-update Gram matrix for groups of three or more."""
+    energy = gram.diagonal().copy()
+    # The margin of S is ||sum(S)||² - threshold * sum(||x||² for x in S).
+    # A nonempty group qualifies when this margin is nonpositive.
+    diagonal = (1 - MAX_RESIDUAL_FRACTION) * energy
+    cross = 2 * gram
+    np.fill_diagonal(cross, 0)
+    # Even including every negative interaction, a nonnegative marginal
+    # cost means the member can be dropped without losing cancellation.
+    active = np.flatnonzero(diagonal + np.minimum(cross, 0).sum(axis=1) < 0)
+    if len(active) < 3:
+        return {}
+
+    # Resolve ties by UID so input order cannot affect screening.
+    order = sorted(active.tolist(), key=lambda i: (-energy[i], uids[i]))
+    cross = cross[np.ix_(order, order)]
+    diagonal = diagonal[order]
+    energy = energy[order]
+    uids = [uids[i] for i in order]
+    # For every suffix, lower-bound the remaining internal interactions by
+    # assuming all negative cross terms are present and all positive ones absent.
+    negative = np.minimum(cross, 0)
+    suffix = np.cumsum(negative[:, ::-1], axis=1)[:, ::-1]
+    matches: dict[int, str] = {}
+    groups: dict[int, list[int]] = defaultdict(list)
+    # costs[i] is the change in margin from adding i to the chosen subset.
+    stack = [(0, (), 0.0, diagonal)]
+    visits = 0
+    while stack:
+        if visits >= MAX_SEARCH_NODES:
+            logging.getLogger(__name__).warning(
+                "Cancellation search reached %d nodes; group screening incomplete", visits
+            )
+            break
+        visits += 1
+        k, chosen, margin, costs = stack.pop()
+        if chosen and margin <= 0:
+            # Removing any member must take the group back above the threshold.
+            # Never sweep a small unrelated update into a cancelling group.
+            if len(chosen) >= 3 and all(margin - costs[i] > 0 for i in chosen):
+                # Exclusion-first traversal visits proper subsets first. Single
+                # removals alone cannot detect two bystanders masking each other.
+                mask = sum(1 << i for i in chosen)
+                groups[len(chosen)].append(mask)
+                if all(uids[i] in matches for i in chosen):
+                    continue
+                if any(
+                    mask & smaller == smaller
+                    for size, masks in groups.items() if size < len(chosen)
+                    for smaller in masks
+                ):
+                    continue
+                total = math.fsum(energy[i] for i in chosen)
+                residual = max(0.0, MAX_RESIDUAL_FRACTION + margin / total)
+                group = sorted(uids[i] for i in chosen)
+                reason = f"invalid_adapter: cancelling group uids={group}, residual={residual:.6g}"
+                for uid in group:
+                    matches.setdefault(uid, reason)
+                if len(matches) == len(uids):
+                    break
+            continue
+        if k == len(uids) or len(chosen) + len(uids) - k < 3:
+            continue
+        # A chosen member that cannot help even in the best remaining subset
+        # would be removable. No minimal cancelling group exists on this branch.
+        if any(costs[i] + suffix[i, k] >= 0 for i in chosen):
+            continue
+        # Each remaining cross term is counted in two rows, hence the half.
+        lower = costs[k:] + 0.5 * suffix[k:, k]
+        if margin + np.minimum(lower, 0).sum() > 0:
+            continue
+        if costs[k] + suffix[k, k] < 0:
+            stack.append((k + 1, chosen + (k,), margin + costs[k], costs + cross[k]))
+        stack.append((k + 1, chosen, margin, costs))
+    return matches
 
 
 def cancelling_adapters(refs: Sequence[LoraRef]) -> dict[int, str]:
-    """Return rejection reasons for all members of cancelling pairs, independent of order."""
+    """Return rejection reasons for members of cancelling pairs and groups, independent of order."""
     if len(refs) < 2:
         return {}
 
@@ -67,4 +150,10 @@ def cancelling_adapters(refs: Sequence[LoraRef]) -> dict[int, str]:
                 reasons.setdefault(
                     uid, f"invalid_adapter: cancelling update with uid={peer}, residual={residual:.6g}"
                 )
+    # Remove pair matches first. A cancelling pair plus a small valid update
+    # can also satisfy the group threshold, even if the latter is unrelated.
+    remaining = [uid for uid in adapters if uid not in reasons and dots[uid, uid] > 0]
+    if len(remaining) >= 3:
+        gram = np.array([[dots[min(i, j), max(i, j)] for j in remaining] for i in remaining])
+        reasons.update(_cancelling_groups(remaining, gram))
     return reasons

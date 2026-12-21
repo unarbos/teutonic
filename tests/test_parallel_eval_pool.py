@@ -444,3 +444,17 @@ def test_rescreen_neutralizes_stale_scores_from_same_epoch(tmp_path, monkeypatch
     assert len(result["scores"]) == 2
     for row in result["scores"]:
         assert row["normalized_weight"] == row["marginal_lcb"] == 0.0
+
+
+def test_group_screen_excludes_only_participating_uids(tmp_path, monkeypatch):
+    _install_mocks(monkeypatch, 5, tmp_path)
+    for uid, value in enumerate([50., -30., -20., 1., 2.], start=1):
+        _write_delta(tmp_path / "adapters" / f"uid_{uid}", value)
+    result = _run(tmp_path, "group", ["--eval-server-url", URLS8[0]])
+    with ValidatorStateStore(result["db"]) as db:
+        for uid in (1, 2, 3):
+            row = db.get_submission(0, uid)
+            assert row["verification_status"] == "rejected"
+            assert "uids=[1, 2, 3]" in row["rejection_reason"]
+    assert {row["uid"] for row in result["scores"]} == {4, 5}
+    assert len(result["jobs"]) == 3
