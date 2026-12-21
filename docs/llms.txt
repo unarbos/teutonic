@@ -108,7 +108,7 @@ own artifacts directly.
 | Eval start (window close) | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Every verified submitted LoRA, released immediately |
 | Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | {uid, hotkey, object_key, public_url, sha256, commit_block, size_bytes} per submission, close_block, base_checkpoint_sha256 |
 | Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |
-| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, provisional_merge_weight, projected_merge |
+| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, provisional_merge_weight, projected_merge, solo_loss, solo_delta, solo_passed; plus standalone_gate.base_loss |
 | Finalization | `published/epoch_{e:04d}/eval_results.json` | window, base + next checkpoint sha256, eval seed provenance, rounds completed, docs/tokens, cumulative coalition loss, per-round coalition + LOO metrics, every miner (commit_block, lora_sha256, size_bytes, lora_url, loo_loss, raw_delta, se, t_stat, marginal_lcb, normalized_weight, merged, merge_weight), merged UIDs, merge manifest URL, rolling weights snapshot and Finney weights_tx_hash when set_weights ran in that epoch |
 | Finalization | `published/epoch_{e:04d}/eval_audit.json (final)` | adds eval_docs links per round, per_doc_losses_url, eval_results_url |
 | Finalization | `published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl` | the exact eval documents (doc_id) sampled for each round, in order |
@@ -269,9 +269,14 @@ Mechanism 1 scores screened adapters using **Pure Leave-One-Out (VCG) marginal
 contribution + paired document-level Lower Confidence Bound (LCB) + surplus
 burn to UID 0**:
 
-1. **Full coalition vs. leave-one-out:** Score the full epoch coalition `S`
-   and each `S \ {i}` on the exact same held-out documents from
-   `teutonic-text`.
+1. **Full coalition vs. leave-one-out (fixed `1/N` weights):** Score the full
+   epoch coalition `S`, where every screened submission has weight `1/N`
+   (`N` = number of screened submissions), and each leave-one-out model
+   `W_loo(i) = W_base + sum_{j != i} (1/N) * dW_j` on the exact same held-out
+   documents from `teutonic-text`. The remaining `N-1` adapters keep weight
+   `1/N`; they are **not** rescaled to `1/(N-1)`, so a miner's delta reflects
+   removing its own update rather than rescaling everyone else's. When
+   `N = 1`, the leave-one-out model is the bare base checkpoint.
 2. **Paired per-document deltas:**
    `delta_{i,d} = loss_d(S \ {i}) - loss_d(S)`
    (cancels document-difficulty variance).
@@ -284,7 +289,22 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
-5. **Merge weight bound (`1/N` coalition scale) & post-merge eval gate:**
+5. **Standalone per-file eval gate (coalition scale `1/N`):** On the round-0
+   eval documents, the validator evaluates the bare base (`loss(base)`) and
+   each screened submission on its own at coalition scale,
+   `W_solo(i) = W_base + (1/N) * dW_i`. Submission `i` passes only if both
+   means are finite and `solo_loss_i < base_loss`. A submission that fails
+   gets pay weight `0` and merge weight `0` (the other submissions' pay
+   weights are not renormalized), even if its leave-one-out LCB was positive.
+   A submission's standalone result depends only on its own update and the
+   base, so no other file can knock it out through this gate. These `1 + N`
+   extra passes run in the same parallel batch as the round-0 coalition and
+   leave-one-out passes and are crash-resumable in `eval_jobs` (job types
+   `base` and `solo`). Results are published as `base_loss` under
+   `standalone_gate` plus per-miner `solo_loss`,
+   `solo_delta = base_loss - solo_loss`, and `solo_passed` in
+   `live_scores.json`, `eval_results.json`, and `eval_audit.json`.
+6. **Merge weight bound (`1/N` coalition scale) & post-merge eval gate:**
    - Incentive pay weights (`normalized_weight`) remain normalized for rolling
      10-epoch on-chain weights, while each winner's **merge weight** is capped
      at the coalition evaluation scale: `merge_weight_i = min(pay_weight_i, 1/N)`
@@ -294,7 +314,8 @@ burn to UID 0**:
      deterministic LoRA-chain replay (alongside `pay_weight`).
    - Before committing `epoch_{e+1}`, the validator evaluates `loss(base)` and
      `loss(base + sum_i merge_weight_i * dW_i)` on the exact same round-0 eval
-     documents. The merge is committed **only if** both losses are finite and
+     documents (reusing the round-0 `base_loss` from the standalone gate, so
+     only the merged candidate is evaluated again). The merge is committed **only if** both losses are finite and
      `loss(merged) < loss(base)`. Otherwise the merge is skipped cleanly
      (`merge_skipped: true`, `winning_deltas: []`, `next_checkpoint == base`).
 

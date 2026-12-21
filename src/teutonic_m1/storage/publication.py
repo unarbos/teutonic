@@ -127,6 +127,18 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
     has_later_rounds = any(_parse_job_key(str(j["job_type"]), str(j["coalition_key"]))[0] for j in jobs)
     rounds: dict[int, dict[str, Any]] = {}
     cumulative: dict[str, Any] = {"coalition": None, "loo": {}}
+    standalone_base: Optional[list[float]] = None
+    standalone_solo: dict[int, list[float]] = {}
+    for job in jobs:
+        jt0 = str(job["job_type"])
+        if jt0 == "base":
+            standalone_base = _job_losses(job)
+            continue
+        if jt0 == "solo":
+            k = str(job["coalition_key"])
+            if k.startswith("solo="):
+                standalone_solo[int(k[len("solo="):])] = _job_losses(job)
+            continue
     for job in jobs:
         jt = str(job["job_type"])
         rnd, left_out, coalition = _parse_job_key(jt, str(job["coalition_key"]))
@@ -165,7 +177,13 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
                 for u in sorted({u for r in order for u in rounds[r]["loo"]})
             },
         }
-    return {"rounds": rounds, "cumulative": cumulative}
+    standalone = None
+    if standalone_base is not None:
+        from teutonic_m1.cli import summarize_standalone_gate
+        standalone = summarize_standalone_gate(standalone_base, standalone_solo)
+        standalone["round"] = 0
+        standalone["scale"] = "1/N"
+    return {"rounds": rounds, "cumulative": cumulative, "standalone": standalone}
 
 
 def _score(coal: list[float], loo: dict[int, list[float]], z: float, gain_scale: float) -> Any:
@@ -210,6 +228,19 @@ def _weights_records(state_db: Any, epoch: int) -> tuple[Optional[dict[str, Any]
     return (own[-1] if own else None), subs
 
 
+
+def _standalone_fields(standalone: Optional[dict[str, Any]], uid: int) -> dict[str, Any]:
+    if not standalone:
+        return {}
+    row = (standalone.get("miners") or {}).get(str(int(uid)))
+    if not row:
+        return {}
+    return {
+        "solo_loss": row.get("solo_loss"),
+        "solo_delta": row.get("solo_delta"),
+        "solo_passed": row.get("solo_passed"),
+    }
+
 def build_epoch_publication(
     state_db: Any,
     store: Any,
@@ -232,6 +263,7 @@ def build_epoch_publication(
     links = epoch_artifact_links(store, ep)
     jobs = collect_eval_jobs(state_db, ep)
     rounds, cum = jobs["rounds"], jobs["cumulative"]
+    standalone = jobs.get("standalone")
     submissions = state_db.list_submissions(ep)
     scores = {int(s["uid"]): s for s in state_db.list_scores(ep)}
     rejected = {int(k): str(v) for k, v in (rejected or {}).items()}
@@ -313,6 +345,7 @@ def build_epoch_publication(
                     store.public_url(published_delta_key(ep, uid)) if uid in merged_weights else None
                 ),
                 "evaluated": evaluated,
+                **_standalone_fields(standalone, uid),
             }
         )
     for uid in sorted(rejected):
@@ -437,6 +470,12 @@ def build_epoch_publication(
         "n_docs": n_docs,
         "n_tokens": n_docs * int(eval_seq_len),
         "coalition_loss": (sum(cum_coal) / n_docs) if n_docs else None,
+        "standalone_gate": None if not standalone else {
+            "round": 0,
+            "scale": "1/N",
+            "base_loss": standalone.get("base_loss"),
+            "rule": "solo_loss < base_loss (mean over round-0 docs)",
+        },
         "rounds": rounds_out,
         "miners": miners_out,
         "merged_uids": sorted(int(m["uid"]) for m in miners_out if m.get("merged")),
@@ -474,6 +513,13 @@ def build_epoch_publication(
     ]
     audit_out["per_doc_losses_url"] = links["per_doc_losses_url"] if cum_coal else None
     audit_out["eval_results_url"] = links["eval_results_url"]
+    if standalone:
+        audit_out["standalone_gate"] = {
+            "round": 0,
+            "scale": "1/N",
+            "base_loss": standalone.get("base_loss"),
+            "miners": standalone.get("miners"),
+        }
     audit_out["submissions_manifest_url"] = links["submissions_manifest_url"]
     audit_out["updated_at_utc"] = _now()
 

@@ -93,6 +93,7 @@ def evaluate_post_merge_gate(
     pool: Any,
     eval_seqs: list[list[int]],
     weighted_winners: Sequence[tuple[Any, float]],
+    known_base_loss: Optional[float] = None,
 ) -> dict[str, Any]:
     '''Evaluate base vs merged candidate on the exact same eval slice before committing a merge.
 
@@ -114,7 +115,11 @@ def evaluate_post_merge_gate(
         res = pool.loss_coalition(eval_seqs, adapters)
         return float(res.mean_nll)
 
-    if len(pool) >= 2:
+    if known_base_loss is not None:
+        # Reuse the base loss already evaluated on these same round-0 docs by the standalone gate.
+        base_loss = float(known_base_loss)
+        cand_loss = _eval_one(list(weighted_winners))
+    elif len(pool) >= 2:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="merge-gate") as ex:
             f_base = ex.submit(_eval_one, [])
             f_cand = ex.submit(_eval_one, list(weighted_winners))
@@ -1031,7 +1036,13 @@ def run_eval_passes_parallel(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     def _label(job: tuple[Any, str, str, Any]) -> str:
-        return "coalition" if job[1] == "coalition" else f"loo:uid={job[0]}"
+        if job[1] == "coalition":
+            return "coalition"
+        if job[1] == "base":
+            return "base"
+        if job[1] == "solo":
+            return f"solo:uid={job[0][1]}"
+        return f"loo:uid={job[0]}"
 
     def _one(job: tuple[Any, str, str, Any]) -> tuple[Any, list[float]]:
         job_id, job_type, key, weighted = job
@@ -1048,6 +1059,10 @@ def run_eval_passes_parallel(
             if resumed:
                 if job_type == "coalition":
                     print(f"[validator] Resumed completed coalition eval {key} from state_db", flush=True)
+                elif job_type == "base":
+                    print("[validator] Resumed completed base eval from state_db", flush=True)
+                elif job_type == "solo":
+                    print(f"[validator] Resumed completed standalone eval for uid={job_id[1]} from state_db", flush=True)
                 else:
                     print(f"[validator] Resumed completed LOO eval for uid={job_id} from state_db", flush=True)
             return job_id, per_doc
@@ -1099,6 +1114,7 @@ def run_continuous_eval_rounds(
     on_progress: Optional[Any] = None,
     max_rounds: Optional[int] = None,
     clock: Any = time.monotonic,
+    standalone_enabled: bool = True,
 ) -> tuple[Any, dict[str, Any], list[float], dict[int, list[float]]]:
     """Run continuous multi-round coalition + LOO eval passes until the time budget is reached.
 
@@ -1116,6 +1132,7 @@ def run_continuous_eval_rounds(
 
     cum_coal_losses: list[float] = []
     cum_loo_losses: dict[int, list[float]] = {u: [] for u in uids}
+    standalone: dict[str, Any] = {}
     t_start = float(clock())
     round_idx = 0
     epoch_res: Any = None
@@ -1130,13 +1147,20 @@ def run_continuous_eval_rounds(
         ]
         for r in valid_refs:
             others = [o for o in valid_refs if o.uid != r.uid]
-            loo_weighted = [(o.path, 1.0 / len(others)) for o in others] if others else []
+            # Fixed 1/N LOO: the remaining N-1 adapters keep their coalition weight 1/N
+            # (W_loo(i) = W_base + sum_{j != i} (1/N) * dW_j); N == 1 leaves the bare base.
+            loo_weighted = [(o.path, 1.0 / n_coal) for o in others] if others else []
             jobs.append((
                 r.uid,
                 "loo",
-                f"{key_prefix}left_out={r.uid}|{coalition_key_for(o.uid for o in others)}",
+                f"{key_prefix}left_out={r.uid}|{coalition_key_for(o.uid for o in others)}|loo_weight=1/N",
                 loo_weighted,
             ))
+        if round_idx == 0 and standalone_enabled:
+            # Standalone per-file gate on the round-0 docs: base, and base + (1/N) * dW_i for each i.
+            jobs.append(("base", "base", "base", []))
+            for r in valid_refs:
+                jobs.append((("solo", int(r.uid)), "solo", f"solo={int(r.uid)}", [(r.path, 1.0 / n_coal)]))
 
         if progress is not None:
             progress.start(
@@ -1163,6 +1187,11 @@ def run_continuous_eval_rounds(
         cum_coal_losses.extend(float(x) for x in pass_results["coalition"])
         for u in uids:
             cum_loo_losses[u].extend(float(x) for x in pass_results[u])
+        if round_idx == 0 and standalone_enabled and "base" in pass_results:
+            standalone = summarize_standalone_gate(
+                pass_results["base"],
+                {u: pass_results[("solo", u)] for u in uids},
+            )
 
         epoch_res = score_epoch_loo_lcb(
             uids,
@@ -1181,10 +1210,13 @@ def run_continuous_eval_rounds(
         now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         miners_rows = []
+        solo_rows = standalone.get("miners", {}) if standalone else {}
         for u in sorted(uids):
             mr = epoch_res.results[u]
-            miners_rows.append(
-                {
+            solo = solo_rows.get(str(u)) or solo_rows.get(u)
+            passed = True if solo is None else bool(solo["solo_passed"])
+            pay = float(mr.reward_weight) if passed else 0.0
+            row = {
                     "uid": int(u),
                     "hotkey": str(hk_map.get(int(u), "")),
                     "loo_loss": float(mr.loo_mean_loss),
@@ -1192,11 +1224,17 @@ def run_continuous_eval_rounds(
                     "se": float(mr.se),
                     "t_stat": float(mr.t_stat),
                     "marginal_lcb": float(mr.lcb),
-                    "provisional_weight": float(mr.reward_weight),
-                    "provisional_merge_weight": float(min(mr.reward_weight, 1.0 / max(1, n_coal))) if mr.reward_weight > 0.0 else 0.0,
-                    "projected_merge": bool(mr.lcb > 0.0),
-                }
-            )
+                    "provisional_weight": pay,
+                    "provisional_merge_weight": float(min(pay, 1.0 / max(1, n_coal))) if pay > 0.0 else 0.0,
+                    "projected_merge": bool(mr.lcb > 0.0) and passed,
+            }
+            if solo is not None:
+                row.update({
+                    "solo_loss": solo["solo_loss"],
+                    "solo_delta": solo["solo_delta"],
+                    "solo_passed": passed,
+                })
+            miners_rows.append(row)
 
         live_scores = {
             "schema_version": 1,
@@ -1208,6 +1246,12 @@ def run_continuous_eval_rounds(
             "budget_s": round(budget_s, 1),
             "remaining_s": round(remaining_s, 1),
             "coalition_loss": float(epoch_res.coalition_mean_loss),
+            "standalone_gate": None if not standalone else {
+                "round": 0,
+                "scale": "1/N",
+                "base_loss": standalone["base_loss"],
+                "rule": "solo_loss < base_loss (mean over round-0 docs)",
+            },
             "n_docs": int(n_docs),
             "n_tokens": int(n_docs * int(eval_seq_len)),
             "updated_at_utc": now_utc,
@@ -1226,7 +1270,46 @@ def run_continuous_eval_rounds(
         if remaining_s < est_next_s:
             break
 
+    if standalone:
+        live_scores["standalone"] = standalone
     return epoch_res, live_scores, cum_coal_losses, cum_loo_losses
+
+
+def summarize_standalone_gate(
+    base_losses: Sequence[float],
+    solo_losses_by_uid: dict[int, Sequence[float]],
+) -> dict[str, Any]:
+    """Standalone per-file gate at coalition scale 1/N on the round-0 eval docs.
+
+    solo_delta_i = base_loss - solo_loss_i; passes iff both means are finite and solo_loss_i < base_loss.
+    """
+    import math as _m
+
+    def _mean(xs: Sequence[float]) -> float:
+        xs = [float(x) for x in xs]
+        return (sum(xs) / len(xs)) if xs else float("nan")
+
+    base_loss = _mean(base_losses)
+    miners: dict[str, Any] = {}
+    for uid, losses in solo_losses_by_uid.items():
+        solo = _mean(losses)
+        passed = bool(_m.isfinite(base_loss) and _m.isfinite(solo) and solo < base_loss)
+        miners[str(int(uid))] = {
+            "solo_loss": solo if _m.isfinite(solo) else None,
+            "solo_delta": (base_loss - solo) if (_m.isfinite(base_loss) and _m.isfinite(solo)) else None,
+            "solo_passed": passed,
+        }
+    return {"base_loss": base_loss if _m.isfinite(base_loss) else None, "miners": miners}
+
+
+def apply_standalone_gate(reward_weights: dict[int, float], standalone: dict[str, Any]) -> dict[int, float]:
+    """Zero the pay weight of every submission that fails the standalone per-file gate (no renormalization)."""
+    rows = (standalone or {}).get("miners", {})
+    out: dict[int, float] = {}
+    for uid, w in reward_weights.items():
+        row = rows.get(str(int(uid)))
+        out[int(uid)] = float(w) if (row is None or row.get("solo_passed")) else 0.0
+    return out
 
 
 def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: int) -> Optional[Any]:
@@ -2012,9 +2095,21 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             f"in {time.monotonic() - t_eval:.1f}s",
                             flush=True,
                         )
+                        standalone_final = live_scores_final.pop("standalone", None) or {}
+                        gated_reward_weights = apply_standalone_gate(epoch_res.reward_weights, standalone_final)
+                        solo_failed = sorted(
+                            int(u) for u, row in (standalone_final.get("miners") or {}).items()
+                            if not row.get("solo_passed")
+                        )
+                        if standalone_final:
+                            print(
+                                f"[validator] Standalone per-file gate (1/N, round-0 docs) epoch {args.epoch}: "
+                                f"base_loss={standalone_final.get('base_loss')} failed={solo_failed}",
+                                flush=True,
+                            )
                         merge_weight_cap = 1.0 / float(max(1, len(valid_refs)))
                         merge_weights = compute_bounded_merge_weights(
-                            epoch_res.reward_weights, len(valid_refs)
+                            gated_reward_weights, len(valid_refs)
                         )
                         winners = [r for r in valid_refs if merge_weights.get(r.uid, 0.0) > 0.0]
                         weighted_winners = [(r.path, merge_weights[r.uid]) for r in winners]
@@ -2022,7 +2117,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         if winners:
                             t_gate = time.monotonic()
                             post_merge_gate = evaluate_post_merge_gate(
-                                pool, round0_eval_seqs, weighted_winners
+                                pool, round0_eval_seqs, weighted_winners,
+                                known_base_loss=standalone_final.get("base_loss"),
                             )
                             print(
                                 f"[validator] Post-merge eval gate for epoch {args.epoch}: "
@@ -2047,7 +2143,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         )
                         for r in valid_refs:
                             others = [o for o in valid_refs if o.uid != r.uid]
-                            loo_key = f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}"
+                            loo_key = f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}|loo_weight=1/N"
                             state_db.complete_eval_job(
                                 args.epoch, "loo", loo_key,
                                 mean_loss=float(epoch_res.results[r.uid].loo_mean_loss),
@@ -2057,7 +2153,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             state_db.upsert_score(
                                 args.epoch, uid, hotkey=hk_by_uid.get(int(uid)),
                                 raw_delta=float(mr.mean_delta), marginal_lcb=float(mr.lcb),
-                                normalized_weight=float(epoch_res.reward_weights.get(uid, 0.0)),
+                                normalized_weight=float(gated_reward_weights.get(int(uid), 0.0)),
                                 status="computed",
                             )
 
@@ -2151,7 +2247,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "object_key": published_delta_key(args.epoch, int(r.uid)),
                                     "sha256": str(r.sha256),
                                     "weight": float(merge_weights[r.uid]),
-                                    "pay_weight": float(epoch_res.reward_weights[r.uid]),
+                                    "pay_weight": float(gated_reward_weights.get(int(r.uid), 0.0)),
                                 }
                                 for r in sorted(winners, key=lambda x: int(x.uid))
                             ]

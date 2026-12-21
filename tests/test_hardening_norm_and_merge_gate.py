@@ -237,7 +237,7 @@ def test_run_epoch_merge_gate_accepts_and_caps_merge_weight_vs_skips_regression(
     monkeypatch.setattr(
         cli,
         "evaluate_post_merge_gate",
-        lambda pool, seqs, ww: {"accepted": True, "base_loss": 3.5, "candidate_merged_loss": 3.2, "reason": None},
+        lambda pool, seqs, ww, **kw: {"accepted": True, "base_loss": 3.5, "candidate_merged_loss": 3.2, "reason": None},
     )
     _run(tmp_path, "accept", ["--eval-server-url", URLS8[0]])
     assert len(merge_calls) == 1
@@ -250,7 +250,7 @@ def test_run_epoch_merge_gate_accepts_and_caps_merge_weight_vs_skips_regression(
     monkeypatch.setattr(
         cli,
         "evaluate_post_merge_gate",
-        lambda pool, seqs, ww: {
+        lambda pool, seqs, ww, **kw: {
             "accepted": False,
             "base_loss": 3.5,
             "candidate_merged_loss": 9.33,

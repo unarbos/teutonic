@@ -115,7 +115,7 @@ class FakeWorker:
             # deterministic loss depending on coalition membership and eval tokens
             acc = 0.0
             for p, w in key:
-                acc += (int(hashlib.sha256(p.encode()).hexdigest()[:6], 16) % 1000) / 1000.0 * w
+                acc -= (int(hashlib.sha256(p.encode()).hexdigest()[:6], 16) % 1000) / 1000.0 * w  # adapters improve loss
             per = [2.0 + acc + 0.001 * (sum(seq) % 7) + 0.0001 * i for i, seq in enumerate(token_ids)]
             return LossResult(mean_nll=sum(per) / len(per), n_tokens=len(per), per_seq_nll=per)
         finally:
@@ -351,7 +351,10 @@ def test_run_epoch_multi_url_matches_single_url(tmp_path: Path, monkeypatch: pyt
     multi_calls = dict(FakeWorker.registry)
 
     assert single["jobs"] == multi["jobs"]
-    assert len(multi["jobs"]) == 7  # coalition + 6 LOO
+    coal_loo = [j for j in multi["jobs"] if j["job_type"] in ("coalition", "loo")]
+    assert len(coal_loo) == 7  # coalition + 6 LOO
+    assert len([j for j in multi["jobs"] if j["job_type"] == "solo"]) == 6
+    assert len([j for j in multi["jobs"] if j["job_type"] == "base"]) == 1
     assert single["scores"] == multi["scores"]
     assert single["audit"] == multi["audit"] and multi["audit"] is not None
     assert "Eval pool: 8 worker(s)" in out
@@ -361,7 +364,7 @@ def test_run_epoch_multi_url_matches_single_url(tmp_path: Path, monkeypatch: pyt
     used = [u for u, w in multi_calls.items() if w.calls]
     assert len(used) > 1
     assert all(w.max_active <= 1 for w in multi_calls.values())
-    assert len(single_calls[URLS8[0]].calls) == 9  # 7 coalition+LOO + 2 post-merge gate passes
+    assert len(single_calls[URLS8[0]].calls) == 15  # 7 coalition+LOO + 1 base + 6 solo + 1 post-merge candidate (base reused)
 
 
 def test_run_epoch_repeated_flag_and_no_state_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -385,14 +388,14 @@ def test_run_epoch_crash_resume_skips_completed_jobs(tmp_path: Path, monkeypatch
     first = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     assert all(j["status"] == "completed" for j in first["jobs"])
     calls_before = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_before == 8  # 6 coalition+LOO + 2 post-merge gate passes
+    assert calls_before == 13  # 6 coalition+LOO + 1 base + 5 solo + 1 post-merge candidate (base reused)
     # Simulate restart: epoch failed previously, rerun same work dir/state db
     capsys.readouterr()
     second = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     out = capsys.readouterr().out
     calls_after = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_after == 2  # 0 coalition+LOO GPU passes re-run; only 2 post-merge gate passes
-    assert out.count("Resumed completed") == 6
+    assert calls_after == 1  # 0 coalition/LOO/base/solo GPU passes re-run; only the post-merge candidate pass
+    assert out.count("Resumed completed") == 12  # 6 coalition+LOO + base + 5 solo
     assert first["jobs"] == second["jobs"] and first["scores"] == second["scores"]
 
 
@@ -430,7 +433,8 @@ def test_run_epoch_screens_cancelling_updates_before_eval(tmp_path, monkeypatch,
             assert row["verification_status"] == "rejected"
             assert f"cancelling update with uid={3 - uid}" in row["rejection_reason"]
     assert {row["uid"] for row in result["scores"]} == set(range(3, count + 1))
-    assert len(result["jobs"]) == (3 if count == 4 else 0)
+    jobs_cl = [j for j in result["jobs"] if j["job_type"] in ("coalition", "loo")]
+    assert len(jobs_cl) == (3 if count == 4 else 0)
 
 
 def test_rescreen_neutralizes_stale_scores_from_same_epoch(tmp_path, monkeypatch):
@@ -457,7 +461,7 @@ def test_group_screen_excludes_only_participating_uids(tmp_path, monkeypatch):
             assert row["verification_status"] == "rejected"
             assert "uids=[1, 2, 3]" in row["rejection_reason"]
     assert {row["uid"] for row in result["scores"]} == {4, 5}
-    assert len(result["jobs"]) == 3
+    assert len([j for j in result["jobs"] if j["job_type"] in ("coalition", "loo")]) == 3
 
 
 def test_cancellation_group_screen_keeps_non_cancelling_negative_dos_victim(tmp_path, monkeypatch):
@@ -500,4 +504,4 @@ def test_cancellation_group_screen_keeps_non_cancelling_negative_dos_victim(tmp_
     assert scores_by_uid[1]["normalized_weight"] == 0.0
     assert scores_by_uid[2]["normalized_weight"] == 0.0
     assert {4, 5, 6, 7}.issubset(scores_by_uid.keys())
-    assert len(result["jobs"]) == 5  # coalition + 4 LOO
+    assert len([j for j in result["jobs"] if j["job_type"] in ("coalition", "loo")]) == 5  # coalition + 4 LOO
