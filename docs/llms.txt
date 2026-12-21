@@ -205,17 +205,21 @@ on finney before relying on it.
      `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
 - **Rank / Alpha:** `r = 16`, `lora_alpha = 32` (validator enforces
   `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds).
-- **Pre-eval opposing-pair negative-cosine screen:** Before coalition
-  evaluation starts, the validator computes the exact pairwise effective
-  parameter-delta cosine similarity `cos(dW_i, dW_j)` across all verified
-  submissions in the epoch, covering **both** 2D LoRA updates
-  (`dW = (alpha / r) * (B @ A)`, computed via exact rotation-invariant
-  Frobenius inner products across any ranks) and direct additive `delta.*`
-  tensors (such as `delta.model.norm.weight`). Whenever any pair `(i, j)`
-  has `cos(dW_i, dW_j) <= -0.5` (configurable via
-  `--opposing-cosine-threshold`), **both** submissions are rejected before
-  coalition evaluation with reason `opposing_pair_negative_cosine` (and
-  recorded in `validator_state.db` and `eval_results.json`).
+- **Pre-eval opposing & cancelling-update screens:** Before coalition
+  evaluation starts, the validator computes exact effective parameter-delta
+  inner products across all verified submissions in the epoch, covering
+  **both** 2D LoRA updates (`dW = (alpha / r) * (B @ A)`, computed via exact
+  rotation-invariant Frobenius inner products across any ranks) and direct
+  additive `delta.*` tensors (such as `delta.model.norm.weight`). Two
+  sequential screens run before scoring (see Section 4 for full details):
+  1. **Cancelling pairs & k-way cancelling groups:** Rejects pairs and
+     minimal 3+-member groups whose residual energy fraction
+     `||sum(X_i)||² / sum(||X_i||²) <= 0.01`.
+  2. **Opposing-pair negative-cosine screen:** Among remaining submissions,
+     rejects both members of any pair `(i, j)` with
+     `cos(dW_i, dW_j) <= -0.5` (configurable via
+     `--opposing-cosine-threshold`), catching asymmetric opposing pairs
+     (e.g. `+50` / `-10`) whose residual exceeds `0.01`.
 - **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
   (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
   vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
@@ -260,7 +264,7 @@ on finney before relying on it.
     downloads directly from private `teutonic-mech1-submissions`, and rejects
     any SHA-256 mismatch.
 
-## 4. Scoring Rule (Sybil-Proof, Variance-Safe)
+## 4. Scoring Rule
 
 Mechanism 1 scores screened adapters using **Pure Leave-One-Out (VCG) marginal
 contribution + paired document-level Lower Confidence Bound (LCB) + surplus
@@ -281,14 +285,47 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
+**Pre-eval opposing-update screening:**
+Before forming the evaluation coalition, the validator runs two sequential
+screens over each submission's effective update (scaled 2D LoRA products
+`(alpha / r) * (B @ A)` plus direct `delta.*` tensors). Excluded submissions
+are recorded in `validator_state.db` and `eval_results.json` and do not
+enter evaluation or merging (and any stale scores from an unscreened retry
+of the same epoch are zeroed).
+
+1. **Cancelling pairs & k-way cancelling groups (residual <= 0.01):** For any
+   group with positive total energy, the residual fraction is
+   `||sum(X_i)||² / sum(||X_i||²)`. A fraction at or below `0.01` qualifies
+   (for example, three updates along the same direction with multipliers +50,
+   −30, and −15 leave a residual of 25/3625 = 0.69%, or a 4-way cancelling
+   simplex whose pairwise cosines are −1/3). The validator excludes matching
+   pairs first, then among the remaining submissions excludes members of
+   qualifying groups of three or more that contain no qualifying proper
+   subset—avoiding rejecting extra UIDs simply because they were added to an
+   already cancelling group. Each rejection records the matching UIDs and
+   residual. The group search reuses the pairwise inner products and stops
+   after 131,072 search nodes per epoch (covering the complete search tree
+   for up to 16 remaining updates; if the budget runs out, the validator logs
+   a warning and applies only confirmed matches).
+2. **Opposing-pair negative-cosine screen (cos <= −0.5):** Among submissions
+   remaining after the cancellation screen, the validator rejects both
+   members of any pair `(i, j)` with effective parameter-delta
+   `cos(dW_i, dW_j) <= -0.5` (configurable via `--opposing-cosine-threshold`,
+   reason `opposing_pair_negative_cosine`). This catches asymmetric opposing
+   pairs (e.g. `+50` and `-10`, whose residual fraction is 0.615 > 0.01)
+   while running after cancellation removal so an honest update aligned with
+   a cancelling pair is not swept in by the negative twin.
+
+Both screens are geometric and cannot infer intent, so an honest submission
+can still be excluded alongside opposing updates. Neither screen targets
+same-direction copies (which LOO scoring already scores 0).
+
 **Game-theoretic properties:**
 - **Exact clones & Sybil copies score 0** (removing one copy leaves the other
   in `S \ {i}`, so `delta_{i,d} = 0`).
-- **Opposing-adapter pairs are rejected pre-eval:** Colluding cancelling
-  pairs (`dW_j ≈ -c * dW_i`) across 2D LoRA layers or `delta.*` tensors
-  with effective parameter-delta `cos(dW_i, dW_j) <= -0.5` have **both**
-  submissions rejected before coalition scoring, preventing leave-one-out
-  cancellation exploits and checkpoint poisoning.
+- **Opposing pairs & k-way cancelling groups are rejected pre-eval** (via the
+  two screens above, preventing leave-one-out cancellation exploits and
+  checkpoint poisoning).
 - **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
   negative marginal contribution), making spam strictly negative EV under the
   commitment burn.

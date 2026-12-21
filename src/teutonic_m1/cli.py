@@ -1491,6 +1491,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         from teutonic_m1.data.teutonic_dataset import EpochSampler
         from teutonic_m1.eval_server.client import EvalClientPool, parse_eval_server_urls
         from teutonic_m1.protocol.adapter import validate_adapter
+        from teutonic_m1.protocol.cancellation import cancelling_adapters
         from teutonic_m1.protocol.merge import merge_loras
 
         if args.eval_seqs < 1 or args.eval_seq_len < 2:
@@ -1804,7 +1805,15 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
-                # Pre-eval opposing-pair negative-cosine screen (rejects cancelling LOO exploit pairs)
+                # 1. Pre-eval cancelling-pair & k-way cancelling-group screen (residual <= 0.01)
+                cancellations = cancelling_adapters(valid_refs)
+                for uid, reason in cancellations.items():
+                    rejected[uid] = reason
+                    print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
+                valid_refs = [r for r in valid_refs if r.uid not in cancellations]
+
+                # 2. Pre-eval opposing-pair negative-cosine screen (catches remaining asymmetric pairs with cos <= threshold)
+                opposing_rejected: dict[int, str] = {}
                 if len(valid_refs) >= 2:
                     t_screen = time.monotonic()
                     opposing_res = screen_opposing_pairs(
@@ -1820,18 +1829,18 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             flush=True,
                         )
                     if opposing_res.rejected:
-                        for uid, reason in opposing_res.rejected.items():
+                        opposing_rejected = dict(opposing_res.rejected)
+                        for uid, reason in opposing_rejected.items():
                             rejected[uid] = reason
                             print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
                         kept_set = set(opposing_res.kept_uids)
                         valid_refs = [r for r in valid_refs if int(r.uid) in kept_set]
                     print(
                         f"[validator] Opposing-pair screen ({len(opposing_res.pairwise_cosines)} pairs, "
-                        f"threshold={opposing_res.threshold:.3f}): {len(opposing_res.rejected)} rejected, "
+                        f"threshold={opposing_res.threshold:.3f}): {len(opposing_rejected)} rejected, "
                         f"{len(valid_refs)} kept in {time.monotonic() - t_screen:.2f}s",
                         flush=True,
                     )
-
                 hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
                     for uid, reason in rejected.items():
@@ -1840,6 +1849,16 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
                                 verification_status="rejected", rejection_reason=reason,
                             )
+
+                    # A retry after upgrading may have scores from the unscreened coalition.
+                    # Keep historical transaction records but remove this epoch's contribution.
+                    screened_out = set(cancellations) | set(opposing_rejected)
+                    if screened_out:
+                        for row in state_db.list_scores(args.epoch):
+                            if row["uid"] in screened_out:
+                                state_db.upsert_score(
+                                    args.epoch, row["uid"], raw_delta=0.0, marginal_lcb=0.0, normalized_weight=0.0,
+                                )
 
                 if not valid_refs:
                     print(
@@ -2058,7 +2077,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
             wres: dict[str, Any]
-            if not refs and (not rolling_info or not rolling_info["normalized_weights"]):
+            if not lcb_scores and (not rolling_info or not rolling_info["normalized_weights"]):
                 wres = {
                     "skipped": True,
                     "reason": "empty_epoch_no_rolling_weights",
