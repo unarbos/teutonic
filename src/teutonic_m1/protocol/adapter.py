@@ -413,6 +413,18 @@ def parse_adapter_dir(
     )
 
 
+def lora_effective_frobenius_norm_sq(a_t: Any, b_t: Any, *, scale: float) -> float:
+    '''Exact ||scale * B @ A||_F^2 = scale^2 * tr((B^T B) @ (A A^T)) in float64 without dense B @ A.'''
+    import torch
+
+    a = a_t.to(dtype=torch.float64)
+    b = b_t.to(dtype=torch.float64)
+    btb = b.T @ b
+    aat = a @ a.T
+    val = float((btb * aat).sum().item()) * (float(scale) ** 2)
+    return max(0.0, val)
+
+
 def validate_adapter(
     adapter_dir: Union[str, Path],
     *,
@@ -420,6 +432,8 @@ def validate_adapter(
     max_lora_rank: int = config.MAX_LORA_RANK,
     max_bytes: int = config.MAX_ADAPTER_BYTES,
     max_delta_l2_norm: Optional[float] = config.MAX_DELTA_L2_NORM,
+    max_lora_layer_norm: Optional[float] = config.MAX_LORA_LAYER_NORM,
+    max_lora_total_norm: Optional[float] = config.MAX_LORA_TOTAL_NORM,
     require_full_coverage: bool = False,
 ) -> AdapterValidationResult:
     """Strictly validate a miner adapter directory against Mechanism 1's v1/v2 contract."""
@@ -507,6 +521,8 @@ def validate_adapter(
     tmp_pairs: dict[str, dict[str, Any]] = {}
     is_emb_flag: dict[str, bool] = {}
     deltas: dict[str, Any] = {}
+    total_update_sq = 0.0
+    scale = (alpha / float(r)) if (r > 0 and math.isfinite(alpha) and alpha > 0.0) else 0.0
 
     for key, t in tensors.items():
         if not torch.is_floating_point(t):
@@ -522,8 +538,10 @@ def validate_adapter(
                 errors.append(f"Disallowed delta parameter name: {delta_param!r}")
             else:
                 deltas[delta_param] = t
+                d_sq = float(t.to(dtype=torch.float64).pow(2).sum().item())
+                total_update_sq += d_sq
                 if max_delta_l2_norm is not None:
-                    l2 = float(torch.linalg.vector_norm(t.float()).item())
+                    l2 = math.sqrt(max(0.0, d_sq))
                     if l2 > max_delta_l2_norm:
                         errors.append(
                             f"Delta {delta_param!r} L2 norm {l2:.4g} > max_delta_l2_norm={max_delta_l2_norm}"
@@ -566,6 +584,17 @@ def validate_adapter(
                 f"LoRA pair {mod_prefix!r} rank mismatch: A={tuple(a_t.shape)}, B={tuple(b_t.shape)}, expected r={r}"
             )
             continue
+        if scale > 0.0 and (max_lora_layer_norm is not None or max_lora_total_norm is not None):
+            layer_sq = lora_effective_frobenius_norm_sq(a_t, b_t, scale=scale)
+            total_update_sq += layer_sq
+            layer_norm = math.sqrt(layer_sq)
+            if not math.isfinite(layer_norm):
+                errors.append(f"lora_layer_norm_exceeded: {mod_prefix!r} has non-finite effective norm")
+            elif max_lora_layer_norm is not None and layer_norm > max_lora_layer_norm:
+                errors.append(
+                    f"lora_layer_norm_exceeded: {mod_prefix!r} effective norm {layer_norm:.4g} "
+                    f"> max_lora_layer_norm={max_lora_layer_norm}"
+                )
         eff_shape = (
             (int(a_t.shape[1]), int(b_t.shape[0]))
             if is_emb_flag[mod_prefix]
@@ -581,6 +610,14 @@ def validate_adapter(
                         f"LoRA {hf_key!r} effective shape {eff_shape} != expected {tuple(expected_shapes[hf_key])}"
                     )
                 covered_keys.add(hf_key)
+
+    if max_lora_total_norm is not None:
+        total_norm = math.sqrt(max(0.0, total_update_sq))
+        if not math.isfinite(total_norm) or total_norm > max_lora_total_norm:
+            errors.append(
+                f"lora_total_norm_exceeded: total effective norm {total_norm:.4g} "
+                f"> max_lora_total_norm={max_lora_total_norm}"
+            )
 
     if require_full_coverage and expected_shapes is not None:
         missing = sorted(set(expected_shapes.keys()) - covered_keys)

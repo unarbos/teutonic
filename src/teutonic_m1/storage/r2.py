@@ -531,6 +531,7 @@ class R2ArtifactStore:
         merged_lora_sha256: Optional[str] = None,
         full_snapshot_available: bool = False,
         max_workers: int = 4,
+        extra_manifest: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Publish lightweight LoRA-chain artifacts for an epoch (winning deltas, merge_manifest.json,
         and updated published/chain_index.json) without uploading the full base checkpoint."""
@@ -559,15 +560,16 @@ class R2ArtifactStore:
                 upload_tasks.append((lp, obj_key))
             if not sha:
                 raise ValueError(f"sha256 is required for winning delta uid={uid}")
-            manifest_deltas.append(
-                {
-                    "uid": uid,
-                    "hotkey": hotkey,
-                    "object_key": obj_key,
-                    "sha256": str(sha),
-                    "weight": weight,
-                }
-            )
+            entry: dict[str, Any] = {
+                "uid": uid,
+                "hotkey": hotkey,
+                "object_key": obj_key,
+                "sha256": str(sha),
+                "weight": weight,
+            }
+            if d.get("pay_weight") is not None:
+                entry["pay_weight"] = float(d["pay_weight"])
+            manifest_deltas.append(entry)
 
         if upload_tasks:
             def _up_delta(item: tuple[Path, str]) -> str:
@@ -600,6 +602,8 @@ class R2ArtifactStore:
             "full_snapshot_available": bool(full_snapshot_available),
             "updated_at_utc": now_utc,
         }
+        if extra_manifest:
+            merge_manifest.update(extra_manifest)
         mm_key = published_merge_manifest_key(ep)
         mm_url = self.upload_json(mm_key, merge_manifest, cache_control="no-cache, must-revalidate")
 

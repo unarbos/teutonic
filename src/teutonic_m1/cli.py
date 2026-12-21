@@ -28,7 +28,6 @@ from teutonic_m1.crypto.presigned import (
     load_ed25519_signing_key,
 )
 from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_loo_lcb, should_submit_weights
-from teutonic_m1.protocol.opposing_screen import screen_opposing_pairs
 from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
     CHAIN_INDEX_KEY,
@@ -70,6 +69,81 @@ def _wait_for_weights_rate_limit(ledger: Any, keypair: Any, poll_s: float = 12.0
             )
             announced = True
         time.sleep(poll_s)
+
+
+def compute_bounded_merge_weights(
+    reward_weights: dict[int, float],
+    n_coalition: int,
+) -> dict[int, float]:
+    '''Bound per-miner merge weights to the 1/N coalition eval scale.
+
+    Incentive pay weights (reward_weights) remain normalized for rolling on-chain
+    weights, while merge weights never exceed 1 / max(1, n_coalition) so a single
+    winner cannot overshoot by ~N x on merge relative to its evaluated scale.
+    '''
+    cap = 1.0 / float(max(1, int(n_coalition)))
+    return {
+        int(uid): min(float(w), cap)
+        for uid, w in reward_weights.items()
+        if float(w) > 0.0
+    }
+
+
+def evaluate_post_merge_gate(
+    pool: Any,
+    eval_seqs: list[list[int]],
+    weighted_winners: Sequence[tuple[Any, float]],
+) -> dict[str, Any]:
+    '''Evaluate base vs merged candidate on the exact same eval slice before committing a merge.
+
+    Returns a dict with accepted, base_loss, candidate_merged_loss, and reason.
+    Accepts iff both losses are finite and candidate_merged_loss < base_loss.
+    '''
+    import math as _math
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not eval_seqs:
+        return {
+            "accepted": True,
+            "base_loss": None,
+            "candidate_merged_loss": None,
+            "reason": "no_eval_seqs",
+        }
+
+    def _eval_one(adapters: Sequence[tuple[Any, float]]) -> float:
+        res = pool.loss_coalition(eval_seqs, adapters)
+        return float(res.mean_nll)
+
+    if len(pool) >= 2:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="merge-gate") as ex:
+            f_base = ex.submit(_eval_one, [])
+            f_cand = ex.submit(_eval_one, list(weighted_winners))
+            base_loss = f_base.result()
+            cand_loss = f_cand.result()
+    else:
+        base_loss = _eval_one([])
+        cand_loss = _eval_one(list(weighted_winners))
+
+    if not (_math.isfinite(base_loss) and _math.isfinite(cand_loss)):
+        return {
+            "accepted": False,
+            "base_loss": base_loss if _math.isfinite(base_loss) else None,
+            "candidate_merged_loss": cand_loss if _math.isfinite(cand_loss) else None,
+            "reason": "post_merge_eval_non_finite",
+        }
+    if cand_loss >= base_loss:
+        return {
+            "accepted": False,
+            "base_loss": base_loss,
+            "candidate_merged_loss": cand_loss,
+            "reason": "post_merge_eval_worse_than_base",
+        }
+    return {
+        "accepted": True,
+        "base_loss": base_loss,
+        "candidate_merged_loss": cand_loss,
+        "reason": None,
+    }
 
 
 def _existing_merge_matches(next_ckpt: Path, weighted_winners: list, epoch: int) -> bool:
@@ -734,12 +808,30 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--lcb-z", type=float, default=2.0)
     p_ep.add_argument("--gain-scale", type=float, default=0.05)
     p_ep.add_argument(
+        "--max-lora-layer-norm",
+        type=float,
+        default=config.MAX_LORA_LAYER_NORM,
+        help=(
+            "Maximum allowed per-layer effective LoRA Frobenius norm ||(alpha/r) * B @ A||_F "
+            f"(default {config.MAX_LORA_LAYER_NORM})"
+        ),
+    )
+    p_ep.add_argument(
+        "--max-lora-total-norm",
+        type=float,
+        default=config.MAX_LORA_TOTAL_NORM,
+        help=(
+            "Maximum allowed total effective adapter Frobenius norm across LoRA + delta.* tensors "
+            f"(default {config.MAX_LORA_TOTAL_NORM})"
+        ),
+    )
+    p_ep.add_argument(
         "--opposing-cosine-threshold",
         type=float,
         default=config.DEFAULT_OPPOSING_PAIR_COSINE_THRESHOLD,
         help=(
-            "Pre-eval opposing-pair cosine similarity threshold: reject both submissions "
-            "when effective parameter-delta cos(dW_i, dW_j) <= threshold (default -0.5)"
+            "Deprecated (no-op): magnitude-blind pairwise cosine screen removed to prevent DoS; "
+            "cancelling-group residual-energy screen remains active."
         ),
     )
     p_ep.add_argument(
@@ -1101,6 +1193,7 @@ def run_continuous_eval_rounds(
                     "t_stat": float(mr.t_stat),
                     "marginal_lcb": float(mr.lcb),
                     "provisional_weight": float(mr.reward_weight),
+                    "provisional_merge_weight": float(min(mr.reward_weight, 1.0 / max(1, n_coal))) if mr.reward_weight > 0.0 else 0.0,
                     "projected_merge": bool(mr.lcb > 0.0),
                 }
             )
@@ -1765,6 +1858,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 sampler = EpochSampler(seed=eval_seed, cache_dir=str(work / "r2_cache"), tokenizer=tok)
                 used_eval_docs: set = set()
                 eval_doc_ids_by_round: dict[int, list[str]] = {}
+                round0_eval_seqs: list[list[int]] = []
 
                 def _sample_round(round_idx: int) -> list[list[int]]:
                     if hasattr(sampler, "sample_eval_round"):
@@ -1776,6 +1870,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             used_docs=used_eval_docs,
                         )
                         eval_doc_ids_by_round[int(round_idx)] = [str(x) for x in (_picked or [])]
+                        if int(round_idx) == 0 and not round0_eval_seqs:
+                            round0_eval_seqs.extend(seqs)
                         return seqs
                     ep_data = sampler.sample_epoch(
                         epoch=args.epoch,
@@ -1788,63 +1884,42 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     _ids = getattr(ep_data, "eval_doc_ids", None)
                     if _ids:
                         eval_doc_ids_by_round[int(round_idx)] = [str(x) for x in _ids]
+                    if int(round_idx) == 0 and not round0_eval_seqs:
+                        round0_eval_seqs.extend(eval_seqs)
                     return eval_seqs
 
-                # Strict full-layer adapter schema & numerical validation before scoring
+                # Strict full-layer adapter schema & numerical validation (including effective LoRA norm caps)
+                _val_kwargs = {
+                    "max_lora_layer_norm": getattr(args, "max_lora_layer_norm", config.MAX_LORA_LAYER_NORM),
+                    "max_lora_total_norm": getattr(args, "max_lora_total_norm", config.MAX_LORA_TOTAL_NORM),
+                }
                 valid_refs = []
                 if len(refs) > 1 and args.download_workers > 1:
                     from concurrent.futures import ThreadPoolExecutor
 
                     with ThreadPoolExecutor(max_workers=max(1, min(args.download_workers, len(refs)))) as _vex:
-                        validation_results = list(_vex.map(lambda rr: validate_adapter(rr.path), refs))
+                        validation_results = list(
+                            _vex.map(lambda rr: validate_adapter(rr.path, **_val_kwargs), refs)
+                        )
                 else:
-                    validation_results = [validate_adapter(r.path) for r in refs]
+                    validation_results = [validate_adapter(r.path, **_val_kwargs) for r in refs]
                 for r, vres in zip(refs, validation_results):
                     if not vres.valid:
                         rejected[r.uid] = f"invalid_adapter: {'; '.join(vres.errors[:3])}"
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
-                # 1. Pre-eval cancelling-pair & k-way cancelling-group screen (residual <= 0.01)
+                # Pre-eval cancelling-pair & k-way cancelling-group screen (residual <= 0.01)
                 cancellations = cancelling_adapters(valid_refs)
                 for uid, reason in cancellations.items():
                     rejected[uid] = reason
                     print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
                 valid_refs = [r for r in valid_refs if r.uid not in cancellations]
 
-                # 2. Pre-eval opposing-pair negative-cosine screen (catches remaining asymmetric pairs with cos <= threshold)
-                opposing_rejected: dict[int, str] = {}
-                if len(valid_refs) >= 2:
-                    t_screen = time.monotonic()
-                    opposing_res = screen_opposing_pairs(
-                        [(int(r.uid), r.path) for r in valid_refs],
-                        cosine_threshold=float(args.opposing_cosine_threshold),
-                        max_workers=1,
-                    )
-                    for match in opposing_res.opposing_pairs:
-                        print(
-                            f"[validator] Opposing pair detected: uid={match.uid_a} vs uid={match.uid_b} "
-                            f"cos={match.cosine:.6f} <= {opposing_res.threshold:.3f} "
-                            f"(lora_dot={match.lora_dot:.4e}, delta_dot={match.delta_dot:.4e})",
-                            flush=True,
-                        )
-                    if opposing_res.rejected:
-                        opposing_rejected = dict(opposing_res.rejected)
-                        for uid, reason in opposing_rejected.items():
-                            rejected[uid] = reason
-                            print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
-                        kept_set = set(opposing_res.kept_uids)
-                        valid_refs = [r for r in valid_refs if int(r.uid) in kept_set]
-                    print(
-                        f"[validator] Opposing-pair screen ({len(opposing_res.pairwise_cosines)} pairs, "
-                        f"threshold={opposing_res.threshold:.3f}): {len(opposing_rejected)} rejected, "
-                        f"{len(valid_refs)} kept in {time.monotonic() - t_screen:.2f}s",
-                        flush=True,
-                    )
                 hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
                     for uid, reason in rejected.items():
-                        if str(reason).startswith(("invalid_adapter", "opposing_pair_negative_cosine")):
+                        if str(reason).startswith("invalid_adapter") or uid in cancellations:
                             state_db.upsert_submission(
                                 args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
                                 verification_status="rejected", rejection_reason=reason,
@@ -1852,7 +1927,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
                     # A retry after upgrading may have scores from the unscreened coalition.
                     # Keep historical transaction records but remove this epoch's contribution.
-                    screened_out = set(cancellations) | set(opposing_rejected)
+                    screened_out = set(cancellations)
                     if screened_out:
                         for row in state_db.list_scores(args.epoch):
                             if row["uid"] in screened_out:
@@ -1937,6 +2012,28 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             f"in {time.monotonic() - t_eval:.1f}s",
                             flush=True,
                         )
+                        merge_weight_cap = 1.0 / float(max(1, len(valid_refs)))
+                        merge_weights = compute_bounded_merge_weights(
+                            epoch_res.reward_weights, len(valid_refs)
+                        )
+                        winners = [r for r in valid_refs if merge_weights.get(r.uid, 0.0) > 0.0]
+                        weighted_winners = [(r.path, merge_weights[r.uid]) for r in winners]
+                        post_merge_gate: Optional[dict[str, Any]] = None
+                        if winners:
+                            t_gate = time.monotonic()
+                            post_merge_gate = evaluate_post_merge_gate(
+                                pool, round0_eval_seqs, weighted_winners
+                            )
+                            print(
+                                f"[validator] Post-merge eval gate for epoch {args.epoch}: "
+                                f"accepted={post_merge_gate['accepted']} "
+                                f"base_loss={post_merge_gate['base_loss']} "
+                                f"candidate_merged_loss={post_merge_gate['candidate_merged_loss']} "
+                                f"merge_weight_cap={merge_weight_cap:.6f} "
+                                f"reason={post_merge_gate['reason']} "
+                                f"in {time.monotonic() - t_gate:.1f}s",
+                                flush=True,
+                            )
                     finally:
                         pool.close()
 
@@ -1964,15 +2061,62 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 status="computed",
                             )
 
-                    winners = [r for r in valid_refs if epoch_res.reward_weights.get(r.uid, 0.0) > 0.0]
-                    if winners:
+                    if winners and post_merge_gate is not None and not post_merge_gate["accepted"]:
+                        from teutonic_m1.protocol.merge import read_local_checkpoint_sha256
+
+                        next_epoch = args.epoch + 1
+                        kept_base_sha = base_sha or read_local_checkpoint_sha256(args.base_checkpoint) or ""
+                        print(
+                            f"[validator] Skipping merge for epoch {args.epoch} "
+                            f"({post_merge_gate['reason']}); keeping base checkpoint {args.base_checkpoint}",
+                            flush=True,
+                        )
+                        if state_db is not None and kept_base_sha:
+                            state_db.update_epoch(args.epoch, next_checkpoint_sha256=kept_base_sha)
+                        if not args.dry_run:
+                            chain_pub = public_store.publish_lora_chain_epoch(
+                                epoch=args.epoch,
+                                next_epoch=next_epoch,
+                                parent_epoch=args.epoch,
+                                parent_checkpoint_sha256=kept_base_sha,
+                                merged_checkpoint_sha256=kept_base_sha,
+                                merged_lora_sha256=None,
+                                winning_deltas=[],
+                                full_snapshot_available=False,
+                                extra_manifest={
+                                    "merge_skipped": True,
+                                    "merge_skipped_reason": post_merge_gate["reason"],
+                                    "base_loss": post_merge_gate["base_loss"],
+                                    "candidate_merged_loss": post_merge_gate["candidate_merged_loss"],
+                                    "merge_weight_cap": merge_weight_cap,
+                                    "skipped_candidate_uids": [int(r.uid) for r in sorted(winners, key=lambda x: int(x.uid))],
+                                },
+                            )
+                            public_store.publish_latest_pointer(
+                                current_epoch=next_epoch,
+                                checkpoint_sha256=kept_base_sha,
+                                netuid=args.netuid,
+                                mecid=args.mecid,
+                                channel=args.channel,
+                                extra={
+                                    "sync_mode": "lora-chain",
+                                    "submission_epoch": next_epoch,
+                                    "merged_checkpoint_sha256": kept_base_sha,
+                                    "parent_checkpoint_sha256": kept_base_sha,
+                                    "merge_skipped": True,
+                                    "merge_skipped_reason": post_merge_gate["reason"],
+                                    "chain_index_key": CHAIN_INDEX_KEY,
+                                    "chain_index_url": chain_pub["chain_index_url"],
+                                    "merge_manifest_url": chain_pub["merge_manifest_url"],
+                                    "latest_full_snapshot_epoch": chain_pub["chain_index"]["latest_full_snapshot_epoch"],
+                                    "full_snapshot_available": False,
+                                },
+                            )
+                    elif winners:
                         from teutonic_m1.protocol.merge import read_local_checkpoint_sha256
 
                         next_epoch = args.epoch + 1
                         next_ckpt = work / "checkpoints" / f"epoch_{next_epoch:04d}"
-                        weighted_winners = [
-                            (r.path, epoch_res.reward_weights[r.uid]) for r in winners
-                        ]
                         merged_before = _existing_merge_matches(next_ckpt, weighted_winners, args.epoch)
                         if merged_before:
                             print(
@@ -2006,7 +2150,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "local_path": str(_resolve_adapter_safetensors(Path(r.path))),
                                     "object_key": published_delta_key(args.epoch, int(r.uid)),
                                     "sha256": str(r.sha256),
-                                    "weight": float(epoch_res.reward_weights[r.uid]),
+                                    "weight": float(merge_weights[r.uid]),
+                                    "pay_weight": float(epoch_res.reward_weights[r.uid]),
                                 }
                                 for r in sorted(winners, key=lambda x: int(x.uid))
                             ]
@@ -2019,6 +2164,12 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 merged_lora_sha256=merged_manifest.merged_lora_sha256,
                                 winning_deltas=winning_deltas_payload,
                                 full_snapshot_available=False,
+                                extra_manifest={
+                                    "merge_skipped": False,
+                                    "base_loss": None if post_merge_gate is None else post_merge_gate["base_loss"],
+                                    "candidate_merged_loss": None if post_merge_gate is None else post_merge_gate["candidate_merged_loss"],
+                                    "merge_weight_cap": merge_weight_cap,
+                                },
                             )
                             if state_db is not None:
                                 state_db.update_epoch(

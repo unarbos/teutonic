@@ -361,7 +361,7 @@ def test_run_epoch_multi_url_matches_single_url(tmp_path: Path, monkeypatch: pyt
     used = [u for u, w in multi_calls.items() if w.calls]
     assert len(used) > 1
     assert all(w.max_active <= 1 for w in multi_calls.values())
-    assert len(single_calls[URLS8[0]].calls) == 7
+    assert len(single_calls[URLS8[0]].calls) == 9  # 7 coalition+LOO + 2 post-merge gate passes
 
 
 def test_run_epoch_repeated_flag_and_no_state_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -385,13 +385,13 @@ def test_run_epoch_crash_resume_skips_completed_jobs(tmp_path: Path, monkeypatch
     first = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     assert all(j["status"] == "completed" for j in first["jobs"])
     calls_before = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_before == 6
+    assert calls_before == 8  # 6 coalition+LOO + 2 post-merge gate passes
     # Simulate restart: epoch failed previously, rerun same work dir/state db
     capsys.readouterr()
     second = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     out = capsys.readouterr().out
     calls_after = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_after == 0  # fresh worker clients on restart; no GPU passes re-run
+    assert calls_after == 2  # 0 coalition+LOO GPU passes re-run; only 2 post-merge gate passes
     assert out.count("Resumed completed") == 6
     assert first["jobs"] == second["jobs"] and first["scores"] == second["scores"]
 
@@ -460,7 +460,7 @@ def test_group_screen_excludes_only_participating_uids(tmp_path, monkeypatch):
     assert len(result["jobs"]) == 3
 
 
-def test_combined_cancellation_group_and_asymmetric_cosine_screen(tmp_path, monkeypatch):
+def test_cancellation_group_screen_keeps_non_cancelling_negative_dos_victim(tmp_path, monkeypatch):
     import torch
     from safetensors.torch import save_file
 
@@ -470,10 +470,10 @@ def test_combined_cancellation_group_and_asymmetric_cosine_screen(tmp_path, monk
         1: [50.0, 0.0, 0.0],
         2: [-30.0, 0.0, 0.0],
         3: [-15.0, 0.0, 0.0],
-        # Asymmetric opposing pair: residual = 1600 / 2600 = 0.615 > 0.01, cos = -1.0 <= -0.5 (caught by screen_opposing_pairs)
+        # Mismatched negative pair (residual = 0.615 > 0.01): NOT rejected pre-eval (no magnitude-blind -0.5 DoS)
         4: [0.0, 50.0, 0.0],
         5: [0.0, -10.0, 0.0],
-        # Honest miners on orthogonal direction (survive both screens)
+        # Honest miners on orthogonal direction
         6: [0.0, 0.0, 1.0],
         7: [0.0, 0.0, 2.0],
     }
@@ -485,21 +485,19 @@ def test_combined_cancellation_group_and_asymmetric_cosine_screen(tmp_path, monk
         )
     with ValidatorStateStore(tmp_path / "combined" / "state.db") as db:
         db.ensure_epoch(0)
-        db.upsert_score(0, 4, normalized_weight=0.5, marginal_lcb=10.0)
-        db.upsert_score(0, 5, normalized_weight=0.5, marginal_lcb=10.0)
+        db.upsert_score(0, 1, normalized_weight=0.5, marginal_lcb=10.0)
+        db.upsert_score(0, 2, normalized_weight=0.5, marginal_lcb=10.0)
     result = _run(tmp_path, "combined", ["--eval-server-url", URLS8[0]])
     with ValidatorStateStore(result["db"]) as db:
         for uid in (1, 2, 3):
             row = db.get_submission(0, uid)
             assert row["verification_status"] == "rejected"
             assert "uids=[1, 2, 3]" in row["rejection_reason"]
-        for uid in (4, 5):
+        for uid in (4, 5, 6, 7):
             row = db.get_submission(0, uid)
-            assert row["verification_status"] == "rejected"
-            assert "opposing_pair_negative_cosine" in row["rejection_reason"]
+            assert row is None or row["verification_status"] != "rejected"
     scores_by_uid = {row["uid"]: row for row in result["scores"]}
-    # Stale scores for uids 4 and 5 neutralized to 0; honest uids 6 and 7 scored
-    assert scores_by_uid[4]["normalized_weight"] == 0.0
-    assert scores_by_uid[5]["normalized_weight"] == 0.0
-    assert {6, 7}.issubset(scores_by_uid.keys())
-    assert len(result["jobs"]) == 3
+    assert scores_by_uid[1]["normalized_weight"] == 0.0
+    assert scores_by_uid[2]["normalized_weight"] == 0.0
+    assert {4, 5, 6, 7}.issubset(scores_by_uid.keys())
+    assert len(result["jobs"]) == 5  # coalition + 4 LOO

@@ -108,7 +108,7 @@ own artifacts directly.
 | Eval start (window close) | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Every verified submitted LoRA, released immediately |
 | Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | {uid, hotkey, object_key, public_url, sha256, commit_block, size_bytes} per submission, close_block, base_checkpoint_sha256 |
 | Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |
-| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, projected_merge |
+| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, provisional_merge_weight, projected_merge |
 | Finalization | `published/epoch_{e:04d}/eval_results.json` | window, base + next checkpoint sha256, eval seed provenance, rounds completed, docs/tokens, cumulative coalition loss, per-round coalition + LOO metrics, every miner (commit_block, lora_sha256, size_bytes, lora_url, loo_loss, raw_delta, se, t_stat, marginal_lcb, normalized_weight, merged, merge_weight), merged UIDs, merge manifest URL, rolling weights snapshot and Finney weights_tx_hash when set_weights ran in that epoch |
 | Finalization | `published/epoch_{e:04d}/eval_audit.json (final)` | adds eval_docs links per round, per_doc_losses_url, eval_results_url |
 | Finalization | `published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl` | the exact eval documents (doc_id) sampled for each round, in order |
@@ -139,8 +139,9 @@ idle:
 3. **Merge only projected winners (not all submissions):** Poll
    `published/epoch_{e:04d}/live_scores.json` after round 0 (~5.5 min) and
    subsequent rounds. Filter to entries with `projected_merge: true` and merge
-   only those LoRAs onto `W_e` using their `provisional_weight` values to build
-   a speculative base `W~_{e+1}`, ignoring negative-LOO / poisoned LoRAs.
+   only those LoRAs onto `W_e` using their `provisional_merge_weight` values
+   (`min(provisional_weight, 1/N)`, where `N` is the screened coalition size) to
+   build a speculative base `W~_{e+1}`, ignoring negative-LOO / poisoned LoRAs.
 4. **Finalize or rebase before window close:** When
    `published/epoch_{e:04d}/merge_manifest.json` lands (typically ~5 min before
    Epoch `e+1`'s window closes), compare the finalized `winning_deltas` against
@@ -203,23 +204,21 @@ on finney before relying on it.
      `post_self_attn_layernorm`, `post_mlp_layernorm`, `model.norm`,
      `model.loop_adaln_norm`), `model.prelude_reinjection_gate`,
      `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
-- **Rank / Alpha:** `r = 16`, `lora_alpha = 32` (validator enforces
-  `1 <= r <= 256`, finite tensors, exact shapes, and L2 norm bounds).
-- **Pre-eval opposing & cancelling-update screens:** Before coalition
-  evaluation starts, the validator computes exact effective parameter-delta
-  inner products across all verified submissions in the epoch, covering
-  **both** 2D LoRA updates (`dW = (alpha / r) * (B @ A)`, computed via exact
-  rotation-invariant Frobenius inner products across any ranks) and direct
-  additive `delta.*` tensors (such as `delta.model.norm.weight`). Two
-  sequential screens run before scoring (see Section 4 for full details):
-  1. **Cancelling pairs & k-way cancelling groups:** Rejects pairs and
-     minimal 3+-member groups whose residual energy fraction
-     `||sum(X_i)||² / sum(||X_i||²) <= 0.01`.
-  2. **Opposing-pair negative-cosine screen:** Among remaining submissions,
-     rejects both members of any pair `(i, j)` with
-     `cos(dW_i, dW_j) <= -0.5` (configurable via
-     `--opposing-cosine-threshold`), catching asymmetric opposing pairs
-     (e.g. `+50` / `-10`) whose residual exceeds `0.01`.
+- **Rank / Alpha & Effective Norm Caps:** `r = 16`, `lora_alpha = 32`
+  (validator enforces `1 <= r <= 256`, finite tensors, exact shapes, per-tensor
+  `delta.*` L2 norm `<= 1e4`, per-layer effective LoRA Frobenius norm
+  `||(alpha / r) * (B @ A)||_F <= 1500.0` (`--max-lora-layer-norm`), and total
+  effective adapter Frobenius norm `sqrt(sum ||dW_l||_F^2) <= 2000.0` across
+  all LoRA layers and `delta.*` tensors (`--max-lora-total-norm`), computed
+  exactly via `tr((B^T B)(A A^T))` in float64 without materializing dense
+  matrices).
+- **Pre-eval cancelling-update screen:** Before coalition evaluation starts,
+  the validator computes exact effective parameter-delta inner products across
+  all verified submissions in the epoch, covering **both** 2D LoRA updates
+  (`dW = (alpha / r) * (B @ A)`) and direct additive `delta.*` tensors, and
+  rejects cancelling pairs and minimal 3+-member cancelling groups whose
+  residual energy fraction `||sum(X_i)||² / sum(||X_i||²) <= 0.01` (see
+  Section 4 for full details).
 - **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
   (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
   vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
@@ -285,47 +284,54 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
-**Pre-eval opposing-update screening:**
-Before forming the evaluation coalition, the validator runs two sequential
-screens over each submission's effective update (scaled 2D LoRA products
-`(alpha / r) * (B @ A)` plus direct `delta.*` tensors). Excluded submissions
-are recorded in `validator_state.db` and `eval_results.json` and do not
-enter evaluation or merging (and any stale scores from an unscreened retry
-of the same epoch are zeroed).
+5. **Merge weight bound (`1/N` coalition scale) & post-merge eval gate:**
+   - Incentive pay weights (`normalized_weight`) remain normalized for rolling
+     10-epoch on-chain weights, while each winner's **merge weight** is capped
+     at the coalition evaluation scale: `merge_weight_i = min(pay_weight_i, 1/N)`
+     where `N` is the number of screened submissions in the coalition. This
+     prevents a single winning adapter evaluated at `1/N` from overshooting by
+     `N×` on merge. `merge_manifest.json` records the exact `weight` used for
+     deterministic LoRA-chain replay (alongside `pay_weight`).
+   - Before committing `epoch_{e+1}`, the validator evaluates `loss(base)` and
+     `loss(base + sum_i merge_weight_i * dW_i)` on the exact same round-0 eval
+     documents. The merge is committed **only if** both losses are finite and
+     `loss(merged) < loss(base)`. Otherwise the merge is skipped cleanly
+     (`merge_skipped: true`, `winning_deltas: []`, `next_checkpoint == base`).
 
-1. **Cancelling pairs & k-way cancelling groups (residual <= 0.01):** For any
-   group with positive total energy, the residual fraction is
-   `||sum(X_i)||² / sum(||X_i||²)`. A fraction at or below `0.01` qualifies
-   (for example, three updates along the same direction with multipliers +50,
-   −30, and −15 leave a residual of 25/3625 = 0.69%, or a 4-way cancelling
-   simplex whose pairwise cosines are −1/3). The validator excludes matching
-   pairs first, then among the remaining submissions excludes members of
-   qualifying groups of three or more that contain no qualifying proper
-   subset—avoiding rejecting extra UIDs simply because they were added to an
-   already cancelling group. Each rejection records the matching UIDs and
-   residual. The group search reuses the pairwise inner products and stops
-   after 131,072 search nodes per epoch (covering the complete search tree
-   for up to 16 remaining updates; if the budget runs out, the validator logs
-   a warning and applies only confirmed matches).
-2. **Opposing-pair negative-cosine screen (cos <= −0.5):** Among submissions
-   remaining after the cancellation screen, the validator rejects both
-   members of any pair `(i, j)` with effective parameter-delta
-   `cos(dW_i, dW_j) <= -0.5` (configurable via `--opposing-cosine-threshold`,
-   reason `opposing_pair_negative_cosine`). This catches asymmetric opposing
-   pairs (e.g. `+50` and `-10`, whose residual fraction is 0.615 > 0.01)
-   while running after cancellation removal so an honest update aligned with
-   a cancelling pair is not swept in by the negative twin.
+**Pre-eval cancelling-update screening:**
+Before forming the evaluation coalition, the validator screens each verified
+submission's effective update (scaled 2D LoRA products `(alpha / r) * (B @ A)`
+plus direct `delta.*` tensors) for cancelling pairs and minimal 3+-member
+cancelling groups. Excluded submissions are recorded in `validator_state.db`
+and `eval_results.json` and do not enter evaluation or merging (and any stale
+scores from an unscreened retry of the same epoch are zeroed).
 
-Both screens are geometric and cannot infer intent, so an honest submission
-can still be excluded alongside opposing updates. Neither screen targets
-same-direction copies (which LOO scoring already scores 0).
+- **Cancelling pairs & k-way cancelling groups (residual <= 0.01):** For any
+  group with positive total energy, the residual fraction is
+  `||sum(X_i)||² / sum(||X_i||²)`. A fraction at or below `0.01` qualifies
+  (for example, three updates along the same direction with multipliers +50,
+  −30, and −15 leave a residual of 25/3625 = 0.69%, or a 4-way cancelling
+  simplex whose pairwise cosines are −1/3). The validator excludes matching
+  pairs first, then among the remaining submissions excludes members of
+  qualifying groups of three or more that contain no qualifying proper
+  subset—avoiding rejecting extra UIDs simply because they were added to an
+  already cancelling group. Each rejection records the matching UIDs and
+  residual. The group search reuses the pairwise inner products and stops
+  after 131,072 search nodes per epoch (covering the complete search tree
+  for up to 16 remaining updates; if the budget runs out, the validator logs
+  a warning and applies only confirmed matches).
+- Note: the earlier magnitude-blind `-0.5` pairwise cosine screen was removed
+  to eliminate a DoS vector where an attacker submits an arbitrary negative
+  copy of an honest miner. Oversized adapters are rejected at validation by
+  the effective LoRA norm caps (`1500` layer / `2000` total), and any
+  regressing merge is blocked by the post-merge eval gate.
 
 **Game-theoretic properties:**
 - **Exact clones & Sybil copies score 0** (removing one copy leaves the other
   in `S \ {i}`, so `delta_{i,d} = 0`).
 - **Opposing pairs & k-way cancelling groups are rejected pre-eval** (via the
-  two screens above, preventing leave-one-out cancellation exploits and
-  checkpoint poisoning).
+  residual-energy screen above, preventing leave-one-out cancellation exploits
+  while avoiding magnitude-blind negative-cosine DoS).
 - **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
   negative marginal contribution), making spam strictly negative EV under the
   commitment burn.

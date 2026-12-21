@@ -56,7 +56,13 @@ ADAPTER_TYPE_FULL_LAYER = "teutonic_full_layer_v2"
 # Validation bounds for untrusted miner submissions.
 MAX_ADAPTER_BYTES = 1024 * 1024 * 1024  # 1 GiB
 MAX_DELTA_L2_NORM = 1e4
-# Pre-eval opposing-pair negative-cosine screen: reject both UIDs when cos(dW_i, dW_j) <= threshold.
+# Effective LoRA update Frobenius norm caps: ||(alpha/r) * B @ A||_F per layer and
+# sqrt(sum ||dW_l||_F^2) total across all LoRA layers and additive delta.* tensors.
+# Calibrated against Epochs 18-21 honest submissions (max honest ~233 layer / ~235 total;
+# attackers ~29,408 layer / ~36,656 total), giving ~6.4x-8.5x headroom for honest miners.
+MAX_LORA_LAYER_NORM = 1500.0
+MAX_LORA_TOTAL_NORM = 2000.0
+# Deprecated: magnitude-blind pairwise cosine screen removed from run-epoch to prevent DoS.
 DEFAULT_OPPOSING_PAIR_COSINE_THRESHOLD = -0.5
 
 # Default vLLM worker extension class for in-VRAM collective_rpc weight swapping.
