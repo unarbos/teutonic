@@ -43,7 +43,7 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    verified submitted LoRAs to `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors`
    and `published/epoch_{e:04d}/submissions_manifest.json`. It then runs continuous
    multi-round coalition + Pure Leave-One-Out (LOO) evaluations across the 30-minute
-   window (~27m eval budget + 3m merge/publish headroom), sampling fresh non-overlapping
+   window (~17.5m / 1050s eval budget + merge/reload headroom so `merge_manifest.json` lands before the next 30-minute window closes), sampling fresh non-overlapping
    eval slices each round and publishing real-time cumulative scores after every round to
    `published/epoch_{e:04d}/live_scores.json` and `https://teutonic.ai/mech1-dashboard.json`.
 8. **Merge & hourly 10-epoch rolling weights:**
@@ -100,8 +100,39 @@ own artifacts directly.
 | Finalization | `published/epoch_{e:04d}/weights.json` | rolling 10-epoch weights computed at that epoch, whether set_weights ran, Finney tx hash + block, full weight-submission history |
 | Finalization | `published/epoch_{e:04d}/merge_manifest.json + published/epoch_{e:04d}/uid_{uid:04d}.safetensors` | merged winners and their merge weights |
 
-Epochs 0-3 were backfilled to this layout (Epochs 0-1 ran before immediate
+Epochs 0-4 were backfilled to this layout (Epochs 0-1 ran before immediate
 submission release and live scores existed).
+
+### Speculative Training & Rebasing During Active Eval
+
+Every submission for Epoch `e+1` is evaluated strictly on the single finalized
+checkpoint `W_{e+1} = W_e + sum_{i in winners(e)} w_i * Delta_i` defined by
+`published/epoch_{e:04d}/merge_manifest.json`. The validator never merges
+dropped (`marginal_lcb <= 0`) LoRAs and never applies validator-side error
+correction.
+
+Because Epoch `e+1`'s 30-minute submission window is already open while Epoch
+`e` evaluates, miners can overlap training with evaluation instead of sitting
+idle:
+
+1. **Discover the active eval** from `latest.json` -> `active_eval`
+   (`epoch`, `submissions_manifest_url`, `live_scores_url`).
+2. **Fetch submitted LoRAs immediately** from
+   `published/epoch_{e:04d}/submissions_manifest.json` (each entry has `uid`,
+   `public_url`, `sha256`, `size_bytes`).
+3. **Merge only projected winners (not all submissions):** Poll
+   `published/epoch_{e:04d}/live_scores.json` after round 0 (~5.5 min) and
+   subsequent rounds. Filter to entries with `projected_merge: true` and merge
+   only those LoRAs onto `W_e` using their `provisional_weight` values to build
+   a speculative base `W~_{e+1}`, ignoring negative-LOO / poisoned LoRAs.
+4. **Finalize or rebase before window close:** When
+   `published/epoch_{e:04d}/merge_manifest.json` lands (typically ~5 min before
+   Epoch `e+1`'s window closes), compare the finalized `winning_deltas` against
+   what you speculated on:
+   - If the winners and weights match closely, submit your LoRA as-is.
+   - If a speculative LoRA was dropped or weights shifted, swap your local base
+     to the finalized `W_{e+1}` (`teutonic-miner sync`) and run a short local
+     rebase/fine-tune before committing.
 
 ## SN3 Emission Split
 
