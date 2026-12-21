@@ -565,6 +565,8 @@ class R2ArtifactStore:
             if isinstance(row, dict) and "epoch" in row:
                 epochs_by_num[int(row["epoch"])] = dict(row)
 
+        # Keep audit-artifact links previously added to this row (storage.publication.annotate_indexes)
+        _prev_links = {k: v for k, v in epochs_by_num.get(ep, {}).items() if k.endswith("_url") or k.endswith("_key")}
         epochs_by_num[ep] = {
             "epoch": ep,
             "parent_epoch": par,
@@ -576,6 +578,8 @@ class R2ArtifactStore:
             "winning_uids": [d["uid"] for d in manifest_deltas],
             "full_snapshot_available": bool(full_snapshot_available),
         }
+        for _k, _v in _prev_links.items():
+            epochs_by_num[ep].setdefault(_k, _v)
 
         full_snapshots = {0}
         for s in existing_idx.get("full_snapshots", []):
@@ -602,6 +606,10 @@ class R2ArtifactStore:
             "epochs": ordered_epochs,
             "updated_at_utc": now_utc,
         }
+        if "epoch_artifacts" in existing_idx:
+            chain_index["epoch_artifacts"] = existing_idx["epoch_artifacts"]
+        if "latest_url" in existing_idx:
+            chain_index["latest_url"] = existing_idx["latest_url"]
         ci_url = self.upload_json(CHAIN_INDEX_KEY, chain_index, cache_control="no-cache, must-revalidate")
         return {
             "merge_manifest": merge_manifest,
@@ -834,7 +842,27 @@ class R2ArtifactStore:
             payload["validator_x25519_pubkey"] = validator_x25519_pubkey
         if extra:
             payload.update(extra)
+        # Carry over the per-epoch audit-artifact links (storage.publication.annotate_indexes)
+        # so publishing a new pointer does not drop them from latest.json.
+        try:
+            _prev = self.get_json("latest.json") or {}
+        except Exception:
+            _prev = {}
+        for _k in (
+            "epoch_artifacts",
+            "eval_results_url",
+            "eval_audit_url",
+            "chain_index_url",
+            "published_latest_mirror_url",
+            "artifacts_updated_at_utc",
+        ):
+            if _k in _prev and _k not in payload:
+                payload[_k] = _prev[_k]
         self.upload_json("latest.json", payload, cache_control="no-cache, must-revalidate")
+        try:
+            self.upload_json("published/latest.json", payload, cache_control="no-cache, must-revalidate")
+        except Exception:
+            pass
         return payload
 
     # --- Presigned multipart upload helpers (for remote GPU pods without R2 credentials) ---
