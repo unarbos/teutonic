@@ -86,6 +86,7 @@ td.empty-cell{text-align:center;font-family:var(--font)}
 .good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
 td small{text-transform:none;display:block;white-space:normal;overflow-wrap:anywhere;max-width:315px;color:var(--muted);font:10px var(--mono)}
 tr:hover small{color:inherit}
+.reject-tag{display:inline;margin-left:.35em;font:400 10px var(--mono);color:var(--muted);text-transform:none;letter-spacing:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:baseline}td.verdict{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}tr:hover .reject-tag{color:inherit}
 #epochs{max-height:154px}
 #progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
 #progress div,#eval-progress div{height:100%;background:var(--ink);width:0;transition:width .6s ease}
@@ -260,6 +261,22 @@ function updateFilterPills() {
     b.hidden = legacy && !present.has(b.value) && filter !== b.value;
   }
 }
+function shortRejectReason(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  const low = text.toLowerCase();
+  if (low.includes("commitment_mismatch") || low.includes("commitment mismatch")) return "commitment mismatch";
+  if (low.includes("lora_layer_norm_exceeded") || low.includes("lora_total_norm_exceeded")) return "norm cap exceeded";
+  const pair = low.match(/cancelling update with uid=(\d+)/);
+  if (pair) return "cancelling pair (uid " + pair[1] + ")";
+  if (low.includes("cancelling group")) return "cancelling group";
+  if (low.includes("opposing") || low.includes("cosine")) return "opposing pair";
+  if (low.includes("missing") || low.includes("download") || low.includes("404")) return "download failed";
+  let short = text.replace(/^invalid_adapter:\s*/i, "");
+  short = short.replace(/\b[0-9a-f]{32,}\b/gi, "").replace(/\s+/g, " ").trim();
+  short = short.split(/[;\n]/)[0].trim();
+  if (short.length > 36) short = short.slice(0, 35).trimEnd() + "…";
+  return short || "rejected";
+}
 function historyTable() {
   if (!data) return;
   updateFilterPills();
@@ -283,9 +300,11 @@ function historyTable() {
     if (pendingEval && r.projected_merge != null) statusText += r.projected_merge ? " · MERGE" : " · DROP";
     const status = cell(tr,statusText, "verdict " + (color[r.status] || ""));
     if (r.reject_reason) {
-      const reason = document.createElement("small");
-      reason.className = "mono";
-      reason.textContent = r.reject_reason;
+      const reason = document.createElement("span");
+      reason.className = "reject-tag";
+      reason.textContent = "· " + shortRejectReason(r.reject_reason);
+      reason.title = String(r.reject_reason);
+      status.title = String(r.reject_reason);
       status.append(reason);
     }
     cell(tr,fixed(r.loo_loss ?? r.individual_loss));
