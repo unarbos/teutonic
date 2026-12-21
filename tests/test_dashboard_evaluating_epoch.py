@@ -159,3 +159,24 @@ def test_index_html_uses_loo_columns_and_gain_colors():
     assert "gainTone(r.delta_vs_base)" in html
     assert "fixed(r.loo_loss ?? r.individual_loss)" in html
     assert "fixed(r.marginal_lcb ?? r.shapley)" in html
+
+
+def test_published_multi_round_epoch_uses_cumulative_losses(tmp_path):
+    db = _db(tmp_path)
+    key = "41,46,235,259,291"
+    db.update_epoch(3, status="published")
+    db.start_eval_job(3, "coalition", key)
+    db.complete_eval_job(3, "coalition", key, mean_loss=4.0288, per_doc_losses=[4.0] * 32)
+    db.start_eval_job(3, "loo", "left_out=259|41,46,235,291")
+    db.complete_eval_job(3, "loo", "left_out=259|41,46,235,291", mean_loss=4.0572, per_doc_losses=[4.0] * 32)
+    for rnd, loss in ((1, 4.0585), (2, 3.9817), (3, 4.0131)):
+        db.start_eval_job(3, "coalition", f"round={rnd}|{key}")
+        db.complete_eval_job(3, "coalition", f"round={rnd}|{key}", mean_loss=loss, per_doc_losses=[4.0] * 8)
+        db.start_eval_job(3, "loo", f"round={rnd}|left_out=259|41,46,235,291")
+        db.complete_eval_job(3, "loo", f"round={rnd}|left_out=259|41,46,235,291", mean_loss=4.04, per_doc_losses=[4.0] * 8)
+    d = _build(db, live_eval=None)
+    ep = _epoch(d, 3)
+    assert ep["coalition_loss"] == 4.0288 and ep["eval_sequences"] == 32
+    row = next(h for h in d["history"] if h["epoch"] == 3 and h["uid"] == 259)
+    assert row["loo_loss"] == 4.0572
+    db.close()

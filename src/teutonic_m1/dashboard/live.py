@@ -290,17 +290,23 @@ def build_live_dashboard(
         n_merged = sum(1 for s in scores.values() if (_num(s.get("normalized_weight")) or 0.0) > 0)
         jobs = [j for j in state_db.list_eval_jobs(e) if j.get("status") == "completed"]
         coal = [j for j in jobs if j.get("job_type") == "coalition"]
-        coal_loss = _num(coal[-1].get("mean_loss")) if coal else None
+        # Multi-round epochs store per-round passes as "round=N|..."; the cumulative result over
+        # all rounds is the un-prefixed job. Prefer it so the epoch shows the final coalition loss.
+        coal_cum = [j for j in coal if not str(j.get("coalition_key") or "").startswith("round=")]
+        coal_pick = coal_cum or coal
+        coal_loss = _num(coal_pick[-1].get("mean_loss")) if coal_pick else None
         n_docs = None
-        if coal and coal[-1].get("per_doc_losses_json"):
+        if coal_pick and coal_pick[-1].get("per_doc_losses_json"):
             try:
-                n_docs = len(json.loads(coal[-1]["per_doc_losses_json"]))
+                n_docs = len(json.loads(coal_pick[-1]["per_doc_losses_json"]))
             except Exception:  # noqa: BLE001
                 n_docs = None
         loo_loss: dict[int, Optional[float]] = {}
         for j in jobs:
             if j.get("job_type") == "loo":
                 key = str(j.get("coalition_key") or "")
+                if key.startswith("round="):
+                    continue  # per-round pass; the cumulative LOO is stored without the prefix
                 if key.startswith("left_out="):
                     try:
                         loo_loss[int(key[len("left_out="):].split("|")[0])] = _num(j.get("mean_loss"))
