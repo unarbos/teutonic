@@ -349,6 +349,18 @@ def _build_miner_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--lr", type=float, default=1e-4)
     p_run.add_argument("--seq-len", type=int, default=2048)
     p_run.add_argument("--seed", type=int, default=42)
+    p_run.add_argument(
+        "--rank",
+        type=int,
+        default=config.DEFAULT_LORA_RANK,
+        help=f"LoRA rank (default {config.DEFAULT_LORA_RANK}; validator accepts 1..{config.MAX_LORA_RANK})",
+    )
+    p_run.add_argument(
+        "--alpha",
+        type=float,
+        default=None,
+        help="LoRA alpha (default: 2 * --rank, matching the default r=16 / alpha=32 scaling of 2)",
+    )
     p_run.add_argument("--data-cache", type=Path, default=Path("./r2_cache"))
     p_run.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
     p_run.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
@@ -554,13 +566,20 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
         )
         batch = ep_data.miner_train[0]
 
-        print(f"[miner] Training rank-{config.DEFAULT_LORA_RANK} full-layer adapter ({args.steps} steps)...", flush=True)
+        if not (1 <= int(args.rank) <= config.MAX_LORA_RANK):
+            raise SystemExit(f"--rank must be in [1, {config.MAX_LORA_RANK}], got {args.rank}")
+        lora_alpha = (
+            float(args.alpha)
+            if args.alpha is not None
+            else float(config.DEFAULT_LORA_ALPHA) * int(args.rank) / config.DEFAULT_LORA_RANK
+        )
+        print(f"[miner] Training rank-{args.rank} (alpha={lora_alpha:g}) full-layer adapter ({args.steps} steps)...", flush=True)
         train_full_layer(
             base_dir=str(ckpt_dir),
             tokens=batch,
             out_dir=str(lora_dir),
-            rank=config.DEFAULT_LORA_RANK,
-            alpha=config.DEFAULT_LORA_ALPHA,
+            rank=int(args.rank),
+            alpha=lora_alpha,
             lr=args.lr,
             steps=args.steps,
             seed=args.seed,

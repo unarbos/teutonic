@@ -54,7 +54,7 @@ ADAPTER_FORMAT_VERSION = 2
 ADAPTER_TYPE_FULL_LAYER = "teutonic_full_layer_v2"
 
 # Validation bounds for untrusted miner submissions.
-MAX_ADAPTER_BYTES = 1024 * 1024 * 1024  # 1 GiB
+MAX_ADAPTER_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB (fits r=256 bf16 full-layer adapters, ~3.2 GB)
 MAX_DELTA_L2_NORM = 1e4
 # Effective LoRA update Frobenius norm caps: ||(alpha/r) * B @ A||_F per layer and
 # sqrt(sum ||dW_l||_F^2) total across all LoRA layers and additive delta.* tensors.

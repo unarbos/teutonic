@@ -8,7 +8,8 @@
 
 Teutonic Mechanism 1 trains a **35.015B-parameter looped dense language model**
 (`teutonic-looped-qwen-35b`) collaboratively via epochal **full-layer v2**
-submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive deltas). Each epoch:
+submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
+1..256 accepted, + 1D/loop additive deltas). Each epoch:
 
 1. **Register on SN3 with an Ed25519 hotkey** (same convention as prior Teutonic).
    Standard `sr25519` hotkeys cannot decrypt per-epoch pre-signed R2 upload URLs.
@@ -20,8 +21,10 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    verifying `merged_checkpoint_sha256` at every step. Fresh miners start from
    the latest periodic full snapshot (genesis `epoch_0000`, plus background
    snapshots every 4 epochs).
-3. Train a rank-16 (`alpha=32`) LoRA adapter on `teutonic-text` (or your own
-   high-signal data / optimizer).
+3. Train a LoRA adapter on `teutonic-text` (or your own high-signal data /
+   optimizer). Default rank is 16 (`alpha=32`); any rank `r` in `1..256` is
+   accepted (`teutonic-miner run --rank <r> [--alpha <a>]`, alpha defaults to
+   `2 * r`). Max submission size is `4 GiB`.
 4. Fetch your epoch's encrypted pre-signed R2 `PUT` URL from
    `presigned/epoch_{epoch:04d}/{hotkey}.json` on the public R2 bucket, decrypt
    it locally with your **Ed25519 hotkey** (PyNaCl `Ed25519 -> Curve25519`
@@ -190,7 +193,8 @@ on finney before relying on it.
 ## 3. Full-Layer Adapter & Ed25519 Pre-Signed Private R2 Submission Contract (Format v2)
 
 - **Adapter type:** `teutonic_full_layer_v2` (`format_version = 2`, single
-  unencrypted `.safetensors` file, ~205 MB for 35B at `r = 16` in bf16 —
+  unencrypted `.safetensors` file, ~202 MB for 35B at `r = 16` in bf16
+  (scales ~linearly with rank: ~402 MB at `r = 32`, ~3.2 GB at `r = 256`) —
   **100.0% parameter coverage**, 381/381 tensors, with `r`, `lora_alpha`, and
   `format_version` embedded in safetensors header metadata):
   1. **2D LoRA pairs** (`base_model.model.<mod>.lora_A.weight` `[r, in]` +
@@ -204,7 +208,10 @@ on finney before relying on it.
      `post_self_attn_layernorm`, `post_mlp_layernorm`, `model.norm`,
      `model.loop_adaln_norm`), `model.prelude_reinjection_gate`,
      `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
-- **Rank / Alpha & Effective Norm Caps:** `r = 16`, `lora_alpha = 32`
+- **Rank / Alpha & Effective Norm Caps:** default `r = 16`, `lora_alpha = 32`;
+  any rank `1 <= r <= 256` is accepted (mixed ranks across miners are fine).
+  Max submission size is `4 GiB` (`4294967296` bytes) for the pre-signed PUT
+  upload, the validator download, and adapter validation
   (validator enforces `1 <= r <= 256`, finite tensors, exact shapes, per-tensor
   `delta.*` L2 norm `<= 1e4`, per-layer effective LoRA Frobenius norm
   `||(alpha / r) * (B @ A)||_F <= 1500.0` (`--max-lora-layer-norm`), and total
