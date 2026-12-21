@@ -281,6 +281,35 @@ def _guess_content_type(path_or_key: str) -> str:
     return ct or "application/octet-stream"
 
 
+SUBMISSION_WINDOW_KEYS = (
+    "submission_window_epoch",
+    "submission_open_block",
+    "submission_close_block",
+    "submission_start_block",
+    "submission_window_blocks",
+)
+
+
+def _submission_window_fields(
+    submission_epoch: int,
+    window: Optional[dict[str, Any]],
+    epoch_duration_blocks: Optional[int] = None,
+) -> dict[str, Any]:
+    if not window or window.get("close_block") is None:
+        return {}
+    out: dict[str, Any] = {
+        "submission_window_epoch": int(submission_epoch),
+        "submission_close_block": int(window["close_block"]),
+    }
+    if window.get("open_block") is not None:
+        out["submission_open_block"] = int(window["open_block"])
+    if window.get("start_block") is not None:
+        out["submission_start_block"] = int(window["start_block"])
+    if epoch_duration_blocks is not None:
+        out["submission_window_blocks"] = int(epoch_duration_blocks)
+    return out
+
+
 class R2ArtifactStore:
     """S3-compatible Cloudflare R2 publisher for Mechanism 1 checkpoints, LoRAs, and pointers."""
 
@@ -896,6 +925,43 @@ class R2ArtifactStore:
         url = self.upload_json(key, payload, cache_control="no-cache, must-revalidate")
         return {"live_scores_key": key, "live_scores_url": url}
 
+    def publish_submission_window(
+        self,
+        *,
+        submission_epoch: int,
+        open_block: Optional[int],
+        close_block: Optional[int],
+        start_block: Optional[int] = None,
+        epoch_duration_blocks: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Publish the submission window of an epoch into latest.json (read-modify-write).
+
+        Skips if latest.json advertises a different submission_epoch, so a stale writer never
+        overwrites a newer epoch's window.
+        """
+        fields = _submission_window_fields(
+            submission_epoch,
+            {"open_block": open_block, "close_block": close_block, "start_block": start_block},
+            epoch_duration_blocks,
+        )
+        latest = self.get_json("latest.json") or {}
+        adv = latest.get("submission_epoch")
+        if adv is not None and int(adv) != int(submission_epoch):
+            return latest
+        latest.update(fields)
+        if isinstance(latest.get("active_eval"), dict):
+            latest["active_eval"].update(fields)
+        self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
+        try:
+            self.upload_json("published/latest.json", latest, cache_control="no-cache, must-revalidate")
+        except Exception:
+            pass
+        idx = self.get_json(CHAIN_INDEX_KEY)
+        if idx is not None:
+            idx.update(fields)
+            self.upload_json(CHAIN_INDEX_KEY, idx, cache_control="no-cache, must-revalidate")
+        return latest
+
     def update_active_eval_pointers(
         self,
         *,
@@ -903,9 +969,12 @@ class R2ArtifactStore:
         submission_epoch: int,
         submissions_manifest_url: str,
         live_scores_url: str,
+        submission_window: Optional[dict[str, Any]] = None,
+        epoch_duration_blocks: Optional[int] = None,
     ) -> dict[str, Any]:
         """Update latest.json and published/chain_index.json with active eval & next submission epoch pointers."""
         now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        window_fields = _submission_window_fields(submission_epoch, submission_window, epoch_duration_blocks)
         active_eval = {
             "epoch": int(evaluating_epoch),
             "submission_epoch": int(submission_epoch),
@@ -926,12 +995,24 @@ class R2ArtifactStore:
                 "updated_at_utc": now_utc,
             }
         )
+        for _k in SUBMISSION_WINDOW_KEYS:
+            latest.pop(_k, None)
+        latest.update(window_fields)
+        if window_fields:
+            active_eval.update(window_fields)
         self.upload_json("latest.json", latest, cache_control="no-cache, must-revalidate")
+        try:
+            self.upload_json("published/latest.json", latest, cache_control="no-cache, must-revalidate")
+        except Exception:
+            pass
 
         idx = self.get_json(CHAIN_INDEX_KEY)
         if idx is not None:
             idx["active_eval"] = active_eval
             idx["submission_epoch"] = int(submission_epoch)
+            for _k in SUBMISSION_WINDOW_KEYS:
+                idx.pop(_k, None)
+            idx.update(window_fields)
             idx["updated_at_utc"] = now_utc
             self.upload_json(CHAIN_INDEX_KEY, idx, cache_control="no-cache, must-revalidate")
 
@@ -982,9 +1063,18 @@ class R2ArtifactStore:
             "chain_index_url",
             "published_latest_mirror_url",
             "artifacts_updated_at_utc",
-        ):
+            "active_eval",
+            "evaluating_epoch",
+        ) + SUBMISSION_WINDOW_KEYS:
             if _k in _prev and _k not in payload:
                 payload[_k] = _prev[_k]
+        # Never carry a window that belongs to a different submission epoch.
+        _se = payload.get("submission_epoch")
+        _we = payload.get("submission_window_epoch")
+        if _se is not None and _we is not None and int(_se) != int(_we):
+            for _k in SUBMISSION_WINDOW_KEYS:
+                if _k not in (extra or {}):
+                    payload.pop(_k, None)
         self.upload_json("latest.json", payload, cache_control="no-cache, must-revalidate")
         try:
             self.upload_json("published/latest.json", payload, cache_control="no-cache, must-revalidate")

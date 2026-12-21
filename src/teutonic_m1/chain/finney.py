@@ -296,6 +296,9 @@ class _LiveEpochState:
     closed: bool = False
     close_block: Optional[int] = None
     close_reason: Optional[str] = None
+    # Planned fixed-window cutoff persisted while the epoch is still open (later than
+    # start_block + epoch_duration_blocks when the epoch was advertised late).
+    planned_close_block: Optional[int] = None
     commitments: dict[int, OnChainCommitment] = field(default_factory=dict)
 
 
@@ -368,6 +371,9 @@ class FinneyChainLedger:
                 closed=closed,
                 close_block=None if row.get("close_block") is None else int(row["close_block"]),
                 close_reason=row.get("close_reason"),
+                planned_close_block=(
+                    None if (closed or row.get("close_block") is None) else int(row["close_block"])
+                ),
             )
             for sub in self.state_db.list_submissions(epoch):
                 if sub.get("commit_block") is None:
@@ -553,11 +559,138 @@ class FinneyChainLedger:
         found.sort(key=lambda c: (c.block, c.uid))
         return found
 
+    # ------------------------------------------------------ fixed-window scheduling
+    _CLOSED_STATUSES = ("closed", "evaluating", "published", "failed")
+
+    def _prev_close_block(self, epoch: int) -> Optional[int]:
+        """close_block of epoch-1, only if epoch-1 has actually closed."""
+        if epoch <= 0:
+            return None
+        prev_state = self._epochs.get(epoch - 1)
+        if prev_state is not None and prev_state.closed and prev_state.close_block is not None:
+            return int(prev_state.close_block)
+        if self.state_db is not None:
+            prev_row = self.state_db.get_epoch(epoch - 1)
+            if (
+                prev_row is not None
+                and prev_row.get("close_block") is not None
+                and (prev_row.get("close_reason") or prev_row.get("status") in self._CLOSED_STATUSES)
+            ):
+                return int(prev_row["close_block"])
+        return None
+
+    def _persisted_planned_close(self, epoch: int) -> Optional[int]:
+        """Planned cutoff stored in epochs.close_block while the epoch is still open."""
+        if self.state_db is None:
+            return None
+        row = self.state_db.get_epoch(epoch)
+        if row is None or row.get("close_block") is None or row.get("close_reason"):
+            return None
+        if row.get("status") != "open":
+            return None
+        return int(row["close_block"])
+
+    def _persist_planned_window(self, epoch: int, start_block: int, close_block: int) -> None:
+        if self.state_db is None:
+            return
+        self.state_db.ensure_epoch(epoch, start_block=int(start_block), status="open")
+        row = self.state_db.get_epoch(epoch)
+        if row is not None and (row.get("close_reason") or row.get("status") != "open"):
+            return
+        self.state_db.update_epoch(epoch, close_block=int(close_block))
+
+    def plan_submission_window(
+        self,
+        epoch: int,
+        *,
+        current_block: Optional[int] = None,
+        advertised: bool = False,
+    ) -> dict[str, Optional[int]]:
+        """Plan and persist the fixed-window submission window of epoch.
+
+        start_block = previous epoch's close_block (commitments count from start_block + 1),
+        so nothing committed between windows is dropped.
+
+        * advertised=True (called right before latest.json advertises submission_epoch=epoch):
+          close_block = max(start_block + duration, current_block + duration), never shrinking an
+          existing plan. Miners therefore always get >= duration blocks after the advertisement.
+        * advertised=False (epoch opened by run-epoch): keep an existing persisted plan unless its
+          cutoff is already <= current_block, in which case extend to current_block + duration.
+          With no persisted plan, apply the same max() rule as advertisement.
+        """
+        duration = int(self.epoch_duration_blocks)
+        now = int(self.current_block() if current_block is None else current_block)
+        state = self._epochs.get(epoch)
+        if state is not None and state.closed:
+            return {
+                "epoch": int(epoch),
+                "start_block": int(state.start_block),
+                "open_block": int(state.start_block) + 1,
+                "close_block": state.close_block,
+                "current_block": now,
+            }
+        row = self.state_db.get_epoch(epoch) if self.state_db is not None else None
+        if row is not None and (row.get("close_reason") or row.get("status") in self._CLOSED_STATUSES):
+            return {
+                "epoch": int(epoch),
+                "start_block": row.get("start_block"),
+                "open_block": None if row.get("start_block") is None else int(row["start_block"]) + 1,
+                "close_block": row.get("close_block"),
+                "current_block": now,
+            }
+        prev_close = self._prev_close_block(epoch)
+        if state is not None:
+            sb = int(state.start_block)
+        elif row is not None and row.get("start_block") is not None:
+            sb = int(row["start_block"])
+        elif prev_close is not None and self.window_mode == "fixed-window":
+            sb = int(prev_close)
+        else:
+            sb = now
+        scheduled = sb + duration
+        planned: Optional[int] = None
+        if state is not None and state.planned_close_block is not None:
+            planned = int(state.planned_close_block)
+        elif row is not None and row.get("close_block") is not None and not row.get("close_reason") \
+                and row.get("status") == "open":
+            planned = int(row["close_block"])
+        if self.window_mode != "fixed-window":
+            close = scheduled
+        elif planned is not None:
+            if advertised:
+                close = max(planned, scheduled, now + duration) if now > sb else max(planned, scheduled)
+            else:
+                close = max(planned, scheduled) if planned > now else max(planned, now + duration)
+        else:
+            close = max(scheduled, now + duration) if now > sb else scheduled
+        close = max(int(close), scheduled)
+        if state is not None:
+            state.planned_close_block = close
+        if self.window_mode == "fixed-window":
+            self._persist_planned_window(epoch, sb, close)
+        return {
+            "epoch": int(epoch),
+            "start_block": sb,
+            "open_block": sb + 1,
+            "close_block": close,
+            "current_block": now,
+        }
+
     def open_epoch(self, epoch: int, start_block: Optional[int] = None) -> int:
         if epoch in self._epochs:
             if self.state_db is not None:
                 # Idempotent across restarts: keep the originally persisted start_block.
-                return self._epochs[epoch].start_block
+                st = self._epochs[epoch]
+                if (
+                    self.window_mode == "fixed-window"
+                    and not st.closed
+                    and epoch > 0
+                    and self._prev_close_block(epoch) == st.start_block
+                ):
+                    # Pre-planned when advertised (row rehydrated with its start_block): keep that
+                    # plan unless its cutoff already passed.
+                    self.plan_submission_window(epoch, advertised=False)
+                return st.start_block
             raise QuorumError(f"Epoch {epoch} is already open")
         if start_block is None:
             prev_close: Optional[int] = None
@@ -577,6 +710,11 @@ class FinneyChainLedger:
             if row.get("start_block") is not None:
                 sb = int(row["start_block"])
         self._epochs[epoch] = _LiveEpochState(epoch=epoch, start_block=sb)
+        if self.window_mode == "fixed-window" and epoch > 0 and self._prev_close_block(epoch) == sb:
+            # Chained pipelined window: honour a plan persisted when this epoch was advertised,
+            # or guarantee a full window from now if it is being opened late.
+            self._epochs[epoch].planned_close_block = self._persisted_planned_close(epoch)
+            self.plan_submission_window(epoch, advertised=False)
         return sb
 
     def _get_epoch(self, epoch: int) -> _LiveEpochState:
@@ -600,6 +738,8 @@ class FinneyChainLedger:
         if self.window_mode == "fixed-window":
             window_blocks = self.epoch_duration_blocks
             deadline = state.start_block + window_blocks
+            if state.planned_close_block is not None:
+                deadline = max(deadline, int(state.planned_close_block))
             chained_from_prev = False
             if epoch > 0:
                 prev_st = self._epochs.get(epoch - 1)
@@ -658,9 +798,12 @@ class FinneyChainLedger:
         state = self._get_epoch(epoch)
         if not state.closed and now_block is not None:
             window_blocks = self.epoch_duration_blocks if self.window_mode == "fixed-window" else self.max_wait_blocks
-            if now_block - state.start_block >= window_blocks:
+            deadline_blk = state.start_block + window_blocks
+            if self.window_mode == "fixed-window" and state.planned_close_block is not None:
+                deadline_blk = max(deadline_blk, int(state.planned_close_block))
+            if now_block >= deadline_blk:
                 state.closed = True
-                state.close_block = state.start_block + window_blocks
+                state.close_block = deadline_blk
                 state.close_reason = "fixed_window" if self.window_mode == "fixed-window" else "timeout"
                 self._persist_close(epoch, state)
         return state.closed

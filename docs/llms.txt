@@ -38,6 +38,22 @@ submissions (100% parameter trainability: rank-16 2D LoRA + 1D/loop additive del
    already live and `latest.json` advertises `submission_epoch = e + 1` (1-epoch
    async pipeline lag: miners train on `e-1`'s merged checkpoint or preemptively
    merge Epoch `e`'s public LoRAs).
+   **Submission window guarantee:** when the validator switches `latest.json` to
+   `submission_epoch = E`, it publishes that epoch's window in `latest.json`
+   (and `active_eval`, `published/latest.json`, `published/chain_index.json`):
+   `submission_window_epoch` (= `E`), `submission_start_block`
+   (= `close_block` of Epoch `E-1`), `submission_open_block`
+   (= `submission_start_block + 1`, the first block whose commitments count for
+   Epoch `E`) and `submission_close_block` (the commit cutoff, inclusive).
+   Commitments for Epoch `E` count when
+   `submission_open_block <= commit_block <= submission_close_block`.
+   `submission_close_block = max(submission_start_block + 150, current_block_at_advertisement + 150)`,
+   so `close_block` always guarantees at least **150 blocks (~30 min) after
+   `latest.json` advertises `submission_epoch = E`**, even if the previous epoch's
+   evaluation overran and the advertisement came late. If a window is ever opened
+   after its cutoff, it is extended to `current_block + 150`. Always read
+   `submission_close_block` from `latest.json` rather than assuming
+   `prev_close_block + 150`.
 7. **Immediate public release + continuous 30-minute eval with live scores:**
    As soon as Epoch `e`'s window closes, the validator immediately publishes all
    verified submitted LoRAs to `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors`

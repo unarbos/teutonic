@@ -146,8 +146,11 @@ def test_fixed_window_no_early_close_and_chained_boundaries(tmp_path: Path) -> N
     assert ledger.close_reason(0) == "fixed_window"
 
     # Epoch 1 chains start_block = epoch 0's close_block (1150), window (1150, 1300]
-    ledger._now = 1305
+    # (opened on time at block 1150; opening it late would extend the cutoff, see
+    # tests/test_submission_window_drift.py)
+    ledger._now = 1150
     sb1 = ledger.open_epoch(1)
+    ledger._now = 1305
     assert sb1 == 1150
     c1 = ledger.poll_commitments(1)
     assert ledger.is_closed(1)

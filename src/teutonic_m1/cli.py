@@ -1541,6 +1541,27 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             last_presigned_ts = 0.0
             refresh_threshold = max(60.0, args.presigned_expires_in * (2.0 / 3.0))
 
+            if args.window_mode == "fixed-window" and not ledger.is_closed(args.epoch):
+                # Surface this epoch's (possibly extended) submission window in latest.json so
+                # miners can see the real cutoff even if the epoch was advertised late.
+                try:
+                    _win = ledger.plan_submission_window(args.epoch, advertised=False)
+                    print(
+                        f"[validator] Epoch {args.epoch} submission window: blocks {_win['open_block']}.."
+                        f"{_win['close_block']} (current block {_win['current_block']})",
+                        flush=True,
+                    )
+                    if not args.dry_run and _win.get("close_block") is not None:
+                        public_store.publish_submission_window(
+                            submission_epoch=args.epoch,
+                            open_block=_win["open_block"],
+                            close_block=_win["close_block"],
+                            start_block=_win["start_block"],
+                            epoch_duration_blocks=args.epoch_duration_blocks,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[validator] WARNING: failed to publish submission window: {exc}", flush=True)
+
             while not ledger.is_closed(args.epoch):
                 mg = ledger.fetch_metagraph()
                 now = time.monotonic()
@@ -1664,6 +1685,22 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[validator] WARNING: failed to publish next-epoch presigned URLs: {exc}", flush=True)
 
+                next_window: Optional[dict[str, Any]] = None
+                if args.window_mode == "fixed-window":
+                    # Plan epoch+1's window BEFORE advertising it: close = max(prev_close + duration,
+                    # current_block + duration), so miners always get a full window after
+                    # latest.json switches to submission_epoch = epoch + 1.
+                    try:
+                        next_window = ledger.plan_submission_window(args.epoch + 1, advertised=True)
+                        print(
+                            f"[validator] Submission window for epoch {args.epoch + 1}: blocks "
+                            f"{next_window['open_block']}..{next_window['close_block']} "
+                            f"(current block {next_window['current_block']})",
+                            flush=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[validator] WARNING: failed to plan next submission window: {exc}", flush=True)
+
                 try:
                     public_store.update_active_eval_pointers(
                         evaluating_epoch=args.epoch,
@@ -1672,6 +1709,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             published_submissions_manifest_key(args.epoch)
                         ),
                         live_scores_url=live_scores_url,
+                        submission_window=next_window,
+                        epoch_duration_blocks=args.epoch_duration_blocks,
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[validator] WARNING: failed to update active eval pointers: {exc}", flush=True)
