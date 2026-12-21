@@ -269,20 +269,23 @@ class _Sampler:
         return _D()
 
 
-class _VR:
-    valid = True
-    errors: list[str] = []
+def _write_delta(directory: Path, value: float) -> None:
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"delta.model.norm.weight": torch.tensor([value])}, directory / "adapter_model.safetensors",
+              metadata={"format_version": "2", "r": "16", "lora_alpha": "32"})
 
 
 def _install_mocks(monkeypatch: pytest.MonkeyPatch, n_miners: int, tmp_path: Path, *, delay: float = 0.0) -> None:
     import transformers
     import teutonic_m1.data.teutonic_dataset as ds
-    import teutonic_m1.protocol.adapter as adapter_mod
 
     refs = []
     for uid in range(1, n_miners + 1):
         d = tmp_path / "adapters" / f"uid_{uid}"
         d.mkdir(parents=True, exist_ok=True)
+        _write_delta(d, float(uid))
         refs.append(LoraRef(uid=uid, epoch=0, path=str(d), sha256="0" * 64))
 
     made: list[_FakeLedger] = []
@@ -300,7 +303,6 @@ def _install_mocks(monkeypatch: pytest.MonkeyPatch, n_miners: int, tmp_path: Pat
     monkeypatch.setattr(cli.R2Config, "from_submissions_env", classmethod(lambda cls, *a, **k: None))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: _Tok()))
     monkeypatch.setattr(ds, "EpochSampler", _Sampler)
-    monkeypatch.setattr(adapter_mod, "validate_adapter", lambda p, **k: _VR())
     import teutonic_m1.protocol.merge as merge_mod
 
     def fake_merge(base: Any, weighted: Any, out: Any, **kw: Any) -> None:
@@ -415,3 +417,30 @@ def test_run_epoch_worker_failure_surfaces_and_persists(tmp_path: Path, monkeypa
         assert st.get_epoch(0)["status"] == "failed"
     finally:
         st.close()
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_run_epoch_screens_cancelling_updates_before_eval(tmp_path, monkeypatch, count):
+    _install_mocks(monkeypatch, count, tmp_path)
+    _write_delta(tmp_path / "adapters" / "uid_2", -1.0)
+    result = _run(tmp_path, "screen", ["--eval-server-url", URLS8[0]])
+    with ValidatorStateStore(result["db"]) as db:
+        for uid in (1, 2):
+            row = db.get_submission(0, uid)
+            assert row["verification_status"] == "rejected"
+            assert f"cancelling update with uid={3 - uid}" in row["rejection_reason"]
+    assert {row["uid"] for row in result["scores"]} == set(range(3, count + 1))
+    assert len(result["jobs"]) == (3 if count == 4 else 0)
+
+
+def test_rescreen_neutralizes_stale_scores_from_same_epoch(tmp_path, monkeypatch):
+    _install_mocks(monkeypatch, 2, tmp_path)
+    _write_delta(tmp_path / "adapters" / "uid_2", -1.0)
+    with ValidatorStateStore(tmp_path / "retry" / "state.db") as db:
+        db.ensure_epoch(0)
+        db.upsert_score(0, 1, normalized_weight=0.55, marginal_lcb=15.0)
+        db.upsert_score(0, 2, normalized_weight=0.45, marginal_lcb=12.0)
+    result = _run(tmp_path, "retry", ["--eval-server-url", URLS8[0]])
+    assert len(result["scores"]) == 2
+    for row in result["scores"]:
+        assert row["normalized_weight"] == row["marginal_lcb"] == 0.0

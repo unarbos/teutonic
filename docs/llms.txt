@@ -249,7 +249,7 @@ on finney before relying on it.
     downloads directly from private `teutonic-mech1-submissions`, and rejects
     any SHA-256 mismatch.
 
-## 4. Scoring Rule (Sybil-Proof, Variance-Safe)
+## 4. Scoring Rule
 
 Mechanism 1 scores screened adapters using **Pure Leave-One-Out (VCG) marginal
 contribution + paired document-level Lower Confidence Bound (LCB) + surplus
@@ -270,14 +270,17 @@ burn to UID 0**:
    **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
    proportionally.
 
-**Game-theoretic properties:**
-- **Exact clones & Sybil copies score 0** (removing one copy leaves the other
-  in `S \ {i}`, so `delta_{i,d} = 0`).
-- **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
-  negative marginal contribution), making spam strictly negative EV under the
-  commitment burn.
-- **Unique signal wins:** Miners are rewarded for distinct data, optimizers,
-  and hyperparameters that genuinely lower held-out coalition loss.
+**Opposing updates.** Before forming the coalition, the validator screens
+all schema-valid submissions in the epoch. For each pair of effective updates
+X and Y, it computes the ratio `||X + Y||² / (||X||² + ||Y||²)` across all
+scaled LoRA products and direct deltas. When the denominator is positive and
+the ratio is at most 0.01, both submissions are excluded from evaluation and
+merging. The rejection reason records a matching UID and the ratio. This
+prevents two large opposing updates from receiving credit solely because
+removing one leaves the other unopposed.
+
+This rule can exclude an honest submission paired with its inverse. It
+does not detect every coordinated group or guarantee zero scores for copies.
 
 ## 5. Miner & Validator CLI Quickstart
 
