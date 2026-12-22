@@ -28,6 +28,12 @@ from teutonic_m1.crypto.presigned import (
     load_ed25519_signing_key,
 )
 from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_loo_lcb, should_submit_weights
+from teutonic_m1.protocol.optimal_merge import (
+    compare_live_vs_shadow,
+    line_search_merge_strength,
+    score_optimal_merge,
+    shadow_optimal_merge_enabled,
+)
 from teutonic_m1.storage.state_db import ValidatorStateStore, coalition_key_for
 from teutonic_m1.storage.r2 import (
     CHAIN_INDEX_KEY,
@@ -763,6 +769,49 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--keyfile", default=None)
     p_w.add_argument("--dry-run", action="store_true")
 
+    p_shadow = sub.add_parser(
+        "shadow-optimal-merge",
+        help=(
+            "Offline / post-publish shadow optimal-merge: fit non-negative merge weights + pay-on-merged "
+            "split from measured losses JSON. Optional strength line-search grid (no GPU required for fit; "
+            "line-search needs a separate eval oracle — see --strengths docs). Live pay/merge unchanged."
+        ),
+    )
+    p_shadow.add_argument(
+        "--losses-json",
+        type=Path,
+        required=True,
+        help=(
+            "JSON with base_loss, coalition_loss, eval_scale (or n_coalition), "
+            "solo_losses/{uid: float}, loo_losses/{uid: float}, optional solo_passed/{uid: bool}, "
+            "optional live_merge_weights, live_pay_weights, realized_merged_loss"
+        ),
+    )
+    p_shadow.add_argument(
+        "--strength",
+        type=float,
+        default=config.DEFAULT_SHADOW_MERGE_STRENGTH,
+        help="L1 merge mass for the shadow proposal (default 1.0)",
+    )
+    p_shadow.add_argument(
+        "--strengths",
+        default=None,
+        help=(
+            "Comma-separated strength grid for post-publish line search, e.g. '0.5,1.0,1.5'. "
+            "Requires --heldout-losses-json mapping strength->merged_loss (precomputed oracle results); "
+            "does not run GPU eval itself."
+        ),
+    )
+    p_shadow.add_argument(
+        "--heldout-losses-json",
+        type=Path,
+        default=None,
+        help=(
+            "JSON map {strength_str: merged_loss} from a post-publish held-out eval oracle. "
+            "Used with --strengths so the validator can line-search AFTER publish without blocking cadence."
+        ),
+    )
+
     p_ep = sub.add_parser(
         "run-epoch",
         help="Publish pre-signed URLs, poll SN3 commitments, ingest private R2 submissions, score & merge",
@@ -838,6 +887,16 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--max-submission-bytes", type=int, default=DEFAULT_MAX_SUBMISSION_BYTES)
     p_ep.add_argument("--lcb-z", type=float, default=2.0)
     p_ep.add_argument("--gain-scale", type=float, default=0.05)
+    p_ep.add_argument(
+        "--shadow-merge-strength",
+        type=float,
+        default=config.DEFAULT_SHADOW_MERGE_STRENGTH,
+        help=(
+            "L1 mass (sum of weights) for the shadow optimal-merge proposal logged alongside "
+            "live LOO-LCB weights. Does not change live pay or merge acceptance. "
+            f"Disable logging with env {config.SHADOW_OPTIMAL_MERGE_ENV}=0."
+        ),
+    )
     p_ep.add_argument(
         "--max-lora-layer-norm",
         type=float,
@@ -1485,6 +1544,60 @@ def apply_standalone_gate(reward_weights: dict[int, float], standalone: dict[str
     return out
 
 
+def build_shadow_optimal_merge(
+    *,
+    epoch_res: Any,
+    standalone: dict[str, Any],
+    live_merge_weights: dict[int, float],
+    live_pay_weights: dict[int, float],
+    strength: float = 1.0,
+    realized_merged_loss: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """Compute shadow optimal-merge weights + pay-on-merged split (log/publish only).
+
+    Returns None when shadow mode is disabled or inputs are insufficient. Never mutates
+    live pay or merge acceptance — caller must keep using ``compute_bounded_merge_weights``.
+    """
+    if not shadow_optimal_merge_enabled():
+        return None
+    miners = (standalone or {}).get("miners") or {}
+    base_loss = (standalone or {}).get("base_loss")
+    if base_loss is None or not getattr(epoch_res, "results", None):
+        return None
+    uids = [int(u) for u in epoch_res.results]
+    if not uids:
+        return None
+    n = len(uids)
+    eval_scale = 1.0 / float(max(1, n))
+    solo_losses: dict[int, float] = {}
+    solo_passed: dict[int, bool] = {}
+    loo_losses: dict[int, float] = {}
+    for u in uids:
+        row = miners.get(str(u)) or miners.get(u) or {}
+        solo = row.get("solo_loss")
+        solo_losses[u] = float(solo) if solo is not None else float("nan")
+        if "solo_passed" in row:
+            solo_passed[u] = bool(row["solo_passed"])
+        else:
+            solo_passed[u] = True
+        loo_losses[u] = float(epoch_res.results[u].loo_mean_loss)
+    shadow = score_optimal_merge(
+        base_loss=float(base_loss),
+        coalition_loss=float(epoch_res.coalition_mean_loss),
+        solo_losses=solo_losses,
+        loo_losses=loo_losses,
+        eval_scale=eval_scale,
+        strength=float(strength),
+        solo_passed=solo_passed,
+        realized_merged_loss=realized_merged_loss,
+    )
+    return compare_live_vs_shadow(
+        live_merge_weights=live_merge_weights,
+        live_pay_weights=live_pay_weights,
+        shadow=shadow,
+    )
+
+
 def _make_live_dashboard(args: argparse.Namespace, state_db: Any, start_block: int) -> Optional[Any]:
     """Create the live teutonic.ai dashboard publisher for run-epoch (None when disabled)."""
     env = getattr(args, 'site_r2_env', None)
@@ -1835,6 +1948,71 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
+    if args.cmd == "shadow-optimal-merge":
+        payload = json.loads(Path(args.losses_json).read_text(encoding="utf-8"))
+        solo_losses = {int(k): float(v) for k, v in (payload.get("solo_losses") or {}).items()}
+        loo_losses = {int(k): float(v) for k, v in (payload.get("loo_losses") or {}).items()}
+        solo_passed_raw = payload.get("solo_passed")
+        solo_passed = (
+            None
+            if solo_passed_raw is None
+            else {int(k): bool(v) for k, v in solo_passed_raw.items()}
+        )
+        if "eval_scale" in payload:
+            eval_scale = float(payload["eval_scale"])
+        else:
+            n = int(payload.get("n_coalition") or max(len(solo_losses), len(loo_losses), 1))
+            eval_scale = 1.0 / float(max(1, n))
+        shadow = score_optimal_merge(
+            base_loss=float(payload["base_loss"]),
+            coalition_loss=float(payload["coalition_loss"]),
+            solo_losses=solo_losses,
+            loo_losses=loo_losses,
+            eval_scale=eval_scale,
+            strength=float(args.strength),
+            solo_passed=solo_passed,
+            realized_merged_loss=(
+                None
+                if payload.get("realized_merged_loss") is None
+                else float(payload["realized_merged_loss"])
+            ),
+        )
+        live_mw = {int(k): float(v) for k, v in (payload.get("live_merge_weights") or {}).items()}
+        live_pw = {int(k): float(v) for k, v in (payload.get("live_pay_weights") or {}).items()}
+        out: dict[str, Any] = compare_live_vs_shadow(
+            live_merge_weights=live_mw,
+            live_pay_weights=live_pw,
+            shadow=shadow,
+        )
+        if args.strengths:
+            grid = [float(x.strip()) for x in str(args.strengths).split(",") if x.strip()]
+            if args.heldout_losses_json is None:
+                raise SystemExit("--strengths requires --heldout-losses-json with precomputed merged losses")
+            held = {
+                float(k): float(v)
+                for k, v in json.loads(Path(args.heldout_losses_json).read_text(encoding="utf-8")).items()
+            }
+
+            def _oracle(weights: Any) -> float:
+                s = sum(float(w) for w in weights.values())
+                best_key = min(held, key=lambda k: abs(float(k) - s))
+                return float(held[best_key])
+
+            search = line_search_merge_strength(
+                shadow.relative_weights,
+                _oracle,
+                base_loss=float(payload["base_loss"]),
+                strengths=grid,
+            )
+            out["strength_line_search"] = search.to_public_dict()
+            out["note_heldout"] = (
+                "Post-publish hook: run 2–3 merged-model evals on held-out docs at "
+                "w = strength * relative_weights, write {strength: merged_loss} JSON, then re-run "
+                "this command with --strengths and --heldout-losses-json. Does not change live pay/merge."
+            )
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+
     if args.cmd == "run-epoch":
         from transformers import AutoTokenizer
         from teutonic_m1.data.teutonic_dataset import EpochSampler
@@ -2102,6 +2280,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
             lcb_scores: dict[int, float] = {}
             live_scores_final: Optional[dict[str, Any]] = None
+            shadow_compare: Optional[dict[str, Any]] = None
             if not refs:
                 print(
                     f"[validator] Epoch {args.epoch} closed with 0 verified submissions; advancing cleanly.",
@@ -2306,6 +2485,49 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 f"in {time.monotonic() - t_gate:.1f}s",
                                 flush=True,
                             )
+                        # Shadow optimal-merge + pay-on-merged (log/publish only; live path unchanged).
+                        try:
+                            shadow_compare = build_shadow_optimal_merge(
+                                epoch_res=epoch_res,
+                                standalone=standalone_final,
+                                live_merge_weights=merge_weights,
+                                live_pay_weights=gated_reward_weights,
+                                strength=float(
+                                    getattr(args, "shadow_merge_strength", config.DEFAULT_SHADOW_MERGE_STRENGTH)
+                                ),
+                                realized_merged_loss=(
+                                    None
+                                    if post_merge_gate is None
+                                    else post_merge_gate.get("candidate_merged_loss")
+                                ),
+                            )
+                            if shadow_compare is not None:
+                                sh = shadow_compare["shadow"]
+                                print(
+                                    f"[validator] Shadow optimal-merge epoch {args.epoch} "
+                                    f"(live pay/merge UNCHANGED): "
+                                    f"strength={sh['strength']:.4f} "
+                                    f"predicted_gain={sh['predicted_gain']:.6f} "
+                                    f"realized_gain={sh.get('realized_gain')} "
+                                    f"shadow_weights={sh['merge_weights']}",
+                                    flush=True,
+                                )
+                                if live_scores_final is not None:
+                                    live_scores_final["shadow_optimal_merge"] = shadow_compare
+                                    if not args.dry_run:
+                                        try:
+                                            public_store.publish_live_scores(args.epoch, live_scores_final)
+                                        except Exception as exc:  # noqa: BLE001
+                                            print(
+                                                f"[validator] WARNING: live_scores shadow upload failed: {exc}",
+                                                flush=True,
+                                            )
+                        except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
+                            print(
+                                f"[validator] WARNING: shadow optimal-merge failed: {exc}",
+                                flush=True,
+                            )
+                            shadow_compare = None
                     finally:
                         pool.close()
 
@@ -2585,6 +2807,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         gain_scale=args.gain_scale,
                         eval_seq_len=args.eval_seq_len,
                         status="published",
+                        shadow_optimal_merge=locals().get("shadow_compare"),
                     )
                     print(
                         f"[validator] Published epoch {args.epoch} audit artifacts: "
@@ -2606,6 +2829,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         "submissions_manifest_url": submissions_manifest_url,
                         "live_scores_url": live_scores_url,
                         "rounds_completed": None if live_scores_final is None else live_scores_final["rounds_completed"],
+                        "shadow_optimal_merge": locals().get("shadow_compare"),
                         "eval_audit": {
                             k: seed_info.get(k)
                             for k in ("eval_seed", "eval_seed_block", "eval_seed_block_hash", "eval_seed_source")

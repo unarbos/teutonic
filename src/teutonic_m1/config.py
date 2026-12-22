@@ -82,3 +82,10 @@ DEFAULT_TARGET_COMMITMENTS = 8        # target ~8 verified commitments per 30m v
 DEFAULT_WEIGHTS_WINDOW_EPOCHS = 10    # rolling 10-epoch average for set_weights
 DEFAULT_WEIGHTS_INTERVAL_SECONDS = 3600
 DEFAULT_WEIGHTS_INTERVAL_EPOCHS = 2
+
+# Shadow-mode optimal merge + pay-on-merged (log/publish only; never changes live pay or merge).
+# Toggle with env TEUTONIC_SHADOW_OPTIMAL_MERGE=0|1 (default 1 = log shadow artifacts).
+SHADOW_OPTIMAL_MERGE_ENV = "TEUTONIC_SHADOW_OPTIMAL_MERGE"
+DEFAULT_SHADOW_OPTIMAL_MERGE = True
+DEFAULT_SHADOW_MERGE_STRENGTH = 1.0
+DEFAULT_SHADOW_STRENGTH_GRID = (0.5, 1.0, 1.5)

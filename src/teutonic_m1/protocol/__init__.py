@@ -31,6 +31,13 @@ from teutonic_m1.protocol.merge import (
     checkpoint_sha256,
     merge_loras,
 )
+from teutonic_m1.protocol.optimal_merge import (
+    OptimalMergeResult,
+    compare_live_vs_shadow,
+    line_search_merge_strength,
+    score_optimal_merge,
+    shadow_optimal_merge_enabled,
+)
 from teutonic_m1.protocol.opposing_screen import (
     OpposingPairMatch,
     OpposingScreenResult,
@@ -53,6 +60,7 @@ __all__ = [
     "MockLedger",
     "OpposingPairMatch",
     "OpposingScreenResult",
+    "OptimalMergeResult",
     "ParameterCoverageReport",
     "ParsedAdapter",
     "QuorumError",
@@ -62,6 +70,7 @@ __all__ = [
     "checkpoint_sha256",
     "classify_model_parameters",
     "commitment_hash",
+    "compare_live_vs_shadow",
     "compute_effective_delta_inner_product",
     "compute_lora_delta",
     "decrypt_lora",
@@ -70,6 +79,7 @@ __all__ = [
     "generate_keypair",
     "inspect_adapter_weights",
     "is_allowed_delta_param_name",
+    "line_search_merge_strength",
     "lora_weights_sha256",
     "merge_loras",
     "paired_doc_lcb",
@@ -77,6 +87,8 @@ __all__ = [
     "resolve_hf_param_to_vllm_slice",
     "score_epoch",
     "score_epoch_loo_lcb",
+    "score_optimal_merge",
     "screen_opposing_pairs",
+    "shadow_optimal_merge_enabled",
     "validate_adapter",
 ]
