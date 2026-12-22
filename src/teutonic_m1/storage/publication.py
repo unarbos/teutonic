@@ -260,6 +260,7 @@ def build_epoch_publication(
     gain_scale: float = 0.05,
     eval_seq_len: int = 1024,
     status: Optional[str] = None,
+    shadow_optimal_merge: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build eval_results, eval_audit, per_doc_losses and weights payloads for one epoch from the state DB."""
     ep = int(epoch)
@@ -490,6 +491,28 @@ def build_epoch_publication(
         "weights_submitted_block": weights_payload["submitted_block"],
         "updated_at_utc": _now(),
     }
+    # Shadow optimal-merge is log/publish only: live pay + merge acceptance stay on LOO-LCB.
+    if shadow_optimal_merge is None:
+        try:
+            live = _get(published_live_scores_key(ep))
+            if isinstance(live, dict) and live.get("shadow_optimal_merge"):
+                shadow_optimal_merge = live["shadow_optimal_merge"]
+        except Exception:  # noqa: BLE001
+            shadow_optimal_merge = None
+    if shadow_optimal_merge is not None:
+        results["shadow_optimal_merge"] = shadow_optimal_merge
+        shadow_mw = {
+            int(k): float(v)
+            for k, v in ((shadow_optimal_merge.get("shadow") or {}).get("merge_weights") or {}).items()
+        }
+        shadow_pay = {
+            int(k): float(v)
+            for k, v in ((shadow_optimal_merge.get("shadow") or {}).get("pay_amounts") or {}).items()
+        }
+        for m in miners_out:
+            uid = int(m["uid"])
+            m["shadow_merge_weight"] = shadow_mw.get(uid)
+            m["shadow_pay_amount"] = shadow_pay.get(uid)
 
     audit_out = dict(audit or {})
     audit_out.setdefault("epoch", ep)

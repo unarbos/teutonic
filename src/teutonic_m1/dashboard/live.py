@@ -266,6 +266,25 @@ def build_live_dashboard(
                 live_miners[int(m["uid"])] = m
             except (KeyError, TypeError, ValueError):
                 continue
+    # Shadow optimal-merge side-by-side (log-only; never drives live pay/merge).
+    shadow_by_uid: dict[int, dict[str, Any]] = {}
+    _shadow_cmp = (live_eval or {}).get("shadow_optimal_merge") if live_eval else None
+    if isinstance(_shadow_cmp, dict):
+        for row in _shadow_cmp.get("miners") or []:
+            try:
+                shadow_by_uid[int(row["uid"])] = row
+            except (KeyError, TypeError, ValueError):
+                continue
+        for row in ((_shadow_cmp.get("shadow") or {}).get("miners") or []):
+            try:
+                u = int(row["uid"])
+                shadow_by_uid.setdefault(u, {})
+                if row.get("merge_weight") is not None:
+                    shadow_by_uid[u]["shadow_merge_weight"] = row.get("merge_weight")
+                if row.get("pay_amount") is not None:
+                    shadow_by_uid[u]["shadow_pay_amount"] = row.get("pay_amount")
+            except (KeyError, TypeError, ValueError):
+                continue
 
     for e in sorted(db_epochs):
         row = db_epochs[e]
@@ -382,6 +401,7 @@ def build_live_dashboard(
                         projected = lcb > 0
             else:
                 w_out = w
+            sh_row = shadow_by_uid.get(uid) if live_here else None
             history.append({
                 "epoch": e,
                 "uid": uid,
@@ -404,6 +424,12 @@ def build_live_dashboard(
                 "merged": finalized and (not rejected) and w > 0,
                 "rejected": rejected,
                 "merge_weight": w if finalized else w_out,
+                "shadow_merge_weight": None if sh_row is None else _num(
+                    sh_row.get("shadow_merge_weight", sh_row.get("merge_weight"))
+                ),
+                "shadow_pay_amount": None if sh_row is None else _num(
+                    sh_row.get("shadow_pay_amount", sh_row.get("pay_amount"))
+                ),
                 "lora_sha256": s.get("actual_sha256") or s.get("committed_sha256"),
                 "weight_u16": _int(sc.get("weight_u16")),
             })
