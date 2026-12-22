@@ -29,7 +29,10 @@ def test_server_config_b300_defaults_and_flags():
     assert "--max-num-batched-tokens" in args
     assert "--gpu-memory-utilization" in args
     assert "--dtype" in args and "bfloat16" in args
-    assert "--max-model-len" in args
+    assert "--max-model-len" in args and "8192" in args
+    assert cfg.max_model_len == 8192
+    assert cfg.max_model_len >= 4096 + 1  # Fits 4096-token eval prompt + 1 completion token
+    assert server.ServerConfig.dense_weight_swap(model="/models/m").max_model_len == 8192
     assert "--no-enable-prefix-caching" in args
     assert "--enable-prefix-caching" not in args
     assert "--enforce-eager" not in args  # CUDA graphs ON by default

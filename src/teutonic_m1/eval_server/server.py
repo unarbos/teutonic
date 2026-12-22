@@ -33,7 +33,7 @@ class ServerConfig:
     port: int = 8000
     served_model_name: Optional[str] = None
     dtype: str = "bfloat16"
-    max_model_len: int = 4096
+    max_model_len: int = 8192  # Must exceed eval_seq_len + max_tokens (4096 + 1 = 4097)
     enable_lora: bool = True
     max_loras: int = 16
     max_lora_rank: int = 256
@@ -58,7 +58,7 @@ class ServerConfig:
         port: int = 8000,
         served_model_name: Optional[str] = None,
         dtype: str = "bfloat16",
-        max_model_len: int = 4096,
+        max_model_len: int = 8192,
         max_num_batched_tokens: int = 32768,
         gpu_memory_utilization: float = 0.55,
         enforce_eager: bool = False,
@@ -267,7 +267,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--dtype", default="bfloat16")
-    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-model-len", type=int, default=8192)
 
     lora_grp = parser.add_mutually_exclusive_group()
     lora_grp.add_argument("--enable-lora", dest="enable_lora", action="store_true", default=True)
