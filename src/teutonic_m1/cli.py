@@ -112,7 +112,14 @@ def evaluate_post_merge_gate(
         }
 
     def _eval_one(adapters: Sequence[tuple[Any, float]]) -> float:
+        # Use the unweighted arithmetic mean of per-sequence NLLs so candidate_merged_loss
+        # matches known_base_loss (computed by summarize_standalone_gate over per_seq_nll)
+        # even when variable-length packed eval sequences have unequal token counts.
         res = pool.loss_coalition(eval_seqs, adapters)
+        per_seq = getattr(res, "per_seq_nll", None)
+        if per_seq:
+            vals = [float(x) for x in per_seq]
+            return sum(vals) / len(vals)
         return float(res.mean_nll)
 
     if known_base_loss is not None:

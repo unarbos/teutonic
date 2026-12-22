@@ -112,3 +112,46 @@ def test_post_merge_gate_reuses_known_base_loss() -> None:
     pool3 = Pool()
     gate3 = cli.evaluate_post_merge_gate(pool3, [[1, 2]], [("p", 0.25)], known_base_loss=math.nan)
     assert gate3["accepted"] is False and gate3["reason"] == "post_merge_eval_non_finite"
+
+
+def test_post_merge_gate_matches_per_seq_mean_on_variable_length_sequences() -> None:
+    """Variable-length packed sequences must not cause false reject/accept when reusing known_base_loss."""
+    seqs = [[1] * 100, [2] * 4000]
+
+    class VarLenPool:
+        def __init__(self, per_seq: list[float], mean_nll: float) -> None:
+            self._per_seq = per_seq
+            self._mean_nll = mean_nll
+
+        def __len__(self) -> int:
+            return 1
+
+        def loss_coalition(self, eval_seqs: Any, weighted: Any) -> LossResult:
+            return LossResult(mean_nll=self._mean_nll, n_tokens=4100, per_seq_nll=list(self._per_seq))
+
+    # Case 1: every sequence improves by 0.1 (base [2.0, 4.0] -> mean 3.0; cand [1.9, 3.9] -> mean 2.9),
+    # while token-weighted mean_nll (3.8512) > 3.0 would falsely reject.
+    base_mean_1 = cli.summarize_standalone_gate([2.0, 4.0], {})["base_loss"]
+    gate_improve = cli.evaluate_post_merge_gate(
+        VarLenPool([1.9, 3.9], mean_nll=(100 * 1.9 + 4000 * 3.9) / 4100),
+        seqs,
+        [("p", 0.25)],
+        known_base_loss=base_mean_1,
+    )
+    assert gate_improve["accepted"] is True
+    assert gate_improve["base_loss"] == pytest.approx(3.0)
+    assert gate_improve["candidate_merged_loss"] == pytest.approx(2.9)
+
+    # Case 2: every sequence regresses by 0.1 (base [4.0, 2.0] -> mean 3.0; cand [4.1, 2.1] -> mean 3.1),
+    # while token-weighted mean_nll (2.1488) < 3.0 would falsely accept.
+    base_mean_2 = cli.summarize_standalone_gate([4.0, 2.0], {})["base_loss"]
+    gate_regress = cli.evaluate_post_merge_gate(
+        VarLenPool([4.1, 2.1], mean_nll=(100 * 4.1 + 4000 * 2.1) / 4100),
+        seqs,
+        [("p", 0.25)],
+        known_base_loss=base_mean_2,
+    )
+    assert gate_regress["accepted"] is False
+    assert gate_regress["reason"] == "post_merge_eval_worse_than_base"
+    assert gate_regress["base_loss"] == pytest.approx(3.0)
+    assert gate_regress["candidate_merged_loss"] == pytest.approx(3.1)
