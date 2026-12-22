@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -106,12 +107,38 @@ def test_post_merge_gate_reuses_known_base_loss() -> None:
     gate = cli.evaluate_post_merge_gate(pool, [[1, 2]], [("p", 0.25)], known_base_loss=3.5)
     assert pool.calls == [1]  # base pass skipped
     assert gate["accepted"] is True and gate["base_loss"] == pytest.approx(3.5)
+    assert gate["base_per_seq_nll"] is None
+    assert gate["candidate_per_seq_nll"] == pytest.approx([3.1])
     pool2 = Pool()
     gate2 = cli.evaluate_post_merge_gate(pool2, [[1, 2]], [("p", 0.25)], known_base_loss=3.0)
     assert gate2["accepted"] is False and gate2["reason"] == "post_merge_eval_worse_than_base"
+    assert gate2["candidate_per_seq_nll"] == pytest.approx([3.1])
     pool3 = Pool()
     gate3 = cli.evaluate_post_merge_gate(pool3, [[1, 2]], [("p", 0.25)], known_base_loss=math.nan)
     assert gate3["accepted"] is False and gate3["reason"] == "post_merge_eval_non_finite"
+    assert gate3["candidate_per_seq_nll"] is not None
+
+
+def test_persist_post_merge_gate_losses_stores_candidate(tmp_path: Path) -> None:
+    db = ValidatorStateStore(tmp_path / "s.db")
+    db.ensure_epoch(1, start_block=1, status="evaluating")
+    cli.persist_post_merge_gate_losses(
+        db,
+        1,
+        {
+            "accepted": True,
+            "base_loss": 3.0,
+            "candidate_merged_loss": 2.8,
+            "reason": None,
+            "base_per_seq_nll": None,
+            "candidate_per_seq_nll": [2.5, 3.1],
+        },
+    )
+    row = db.get_eval_job(1, "post_merge", "candidate")
+    assert row is not None and row["status"] == "completed"
+    assert json.loads(row["per_doc_losses_json"]) == [2.5, 3.1]
+    assert db.get_eval_job(1, "post_merge", "base") is None
+    db.close()
 
 
 def test_post_merge_gate_matches_per_seq_mean_on_variable_length_sequences() -> None:
