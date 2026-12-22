@@ -6,6 +6,7 @@ Publishes, per epoch, a complete and reproducible record on public R2:
 * ``published/epoch_{e:04d}/eval_results.json`` - full final eval record (window, base, seed,
   rounds, coalition loss, per-miner LOO metrics, merge outcome, rolling weights + Finney tx)
 * ``published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl`` and ``per_doc_losses.json``
+  (coalition/LOO plus standalone base/solo and post-merge candidate per-seq NLLs)
 * ``published/epoch_{e:04d}/weights.json``      - rolling-weight snapshot for the epoch
 
 and links every artifact from ``latest.json``, ``published/latest.json`` (mirror) and each
@@ -126,6 +127,9 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
     Multi-round epochs store each round under ``round=r|...`` (round 0 has no prefix) and, at the
     end, overwrite the un-prefixed cumulative rows (coalition + LOO over all rounds). Single-round
     epochs only have the un-prefixed rows, which are then round 0.
+
+    Also collects standalone (``base`` / ``solo``) and post-merge gate (``post_merge``) per-seq
+    arrays used to audit the accept/reject decision.
     """
     jobs = [j for j in state_db.list_eval_jobs(int(epoch)) if j.get("status") == "completed"]
     has_later_rounds = any(_parse_job_key(str(j["job_type"]), str(j["coalition_key"]))[0] for j in jobs)
@@ -133,6 +137,10 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
     cumulative: dict[str, Any] = {"coalition": None, "loo": {}}
     standalone_base: Optional[list[float]] = None
     standalone_solo: dict[int, list[float]] = {}
+    post_merge_candidate: Optional[list[float]] = None
+    post_merge_base: Optional[list[float]] = None
+    post_merge_candidate_mean: Optional[float] = None
+    post_merge_base_mean: Optional[float] = None
     for job in jobs:
         jt0 = str(job["job_type"])
         if jt0 == "base":
@@ -143,8 +151,21 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
             if k.startswith("solo="):
                 standalone_solo[int(k[len("solo="):])] = _job_losses(job)
             continue
+        if jt0 == "post_merge":
+            key = str(job["coalition_key"])
+            losses = _job_losses(job)
+            mean = job.get("mean_loss")
+            if key == "candidate":
+                post_merge_candidate = losses
+                post_merge_candidate_mean = None if mean is None else float(mean)
+            elif key == "base":
+                post_merge_base = losses
+                post_merge_base_mean = None if mean is None else float(mean)
+            continue
     for job in jobs:
         jt = str(job["job_type"])
+        if jt in ("base", "solo", "post_merge"):
+            continue
         rnd, left_out, coalition = _parse_job_key(jt, str(job["coalition_key"]))
         losses = _job_losses(job)
         if has_later_rounds and rnd is None:
@@ -187,7 +208,32 @@ def collect_eval_jobs(state_db: Any, epoch: int) -> dict[str, Any]:
         standalone = summarize_standalone_gate(standalone_base, standalone_solo)
         standalone["round"] = 0
         standalone["scale"] = "1/N"
-    return {"rounds": rounds, "cumulative": cumulative, "standalone": standalone}
+        standalone["base_per_seq_nll"] = list(standalone_base)
+        standalone["solo_per_seq_nll"] = {int(u): list(v) for u, v in standalone_solo.items()}
+    post_merge = None
+    if post_merge_candidate is not None or post_merge_base is not None:
+        # Usual path reuses standalone round-0 base (known_base_loss); only a re-eval writes
+        # post_merge/base. Document which published array is the gate's base for verification.
+        if post_merge_base is not None:
+            base_source = "post_merge_gate.base"
+        elif standalone_base is not None:
+            base_source = "standalone.base"
+        else:
+            base_source = None
+        post_merge = {
+            "round": 0,
+            "base_source": base_source,
+            "base": list(post_merge_base) if post_merge_base is not None else None,
+            "base_loss": post_merge_base_mean,
+            "candidate": list(post_merge_candidate) if post_merge_candidate is not None else None,
+            "candidate_merged_loss": post_merge_candidate_mean,
+        }
+    return {
+        "rounds": rounds,
+        "cumulative": cumulative,
+        "standalone": standalone,
+        "post_merge_gate": post_merge,
+    }
 
 
 def _score(coal: list[float], loo: dict[int, list[float]], z: float, gain_scale: float) -> Any:
@@ -451,6 +497,51 @@ def build_epoch_publication(
 
     cum_coal = cum.get("coalition") or []
     n_docs = len(cum_coal)
+    post_merge_jobs = jobs.get("post_merge_gate")
+    merge_skipped = None if merge_manifest is None else bool(merge_manifest.get("merge_skipped"))
+    post_merge_results: Optional[dict[str, Any]] = None
+    if post_merge_jobs is not None or (
+        merge_manifest is not None
+        and (merge_manifest.get("candidate_merged_loss") is not None or merge_manifest.get("base_loss") is not None)
+    ):
+        # Pointers into per_doc_losses.json so outsiders can recompute mean(candidate) < mean(base).
+        base_source = None if post_merge_jobs is None else post_merge_jobs.get("base_source")
+        if base_source is None and standalone is not None:
+            base_source = "standalone.base"
+        mm_base = None if merge_manifest is None else merge_manifest.get("base_loss")
+        mm_cand = None if merge_manifest is None else merge_manifest.get("candidate_merged_loss")
+        job_base = None if post_merge_jobs is None else post_merge_jobs.get("base_loss")
+        job_cand = None if post_merge_jobs is None else post_merge_jobs.get("candidate_merged_loss")
+        standalone_base_loss = None if standalone is None else standalone.get("base_loss")
+        if mm_base is not None:
+            gate_base_loss = mm_base
+        elif job_base is not None:
+            gate_base_loss = job_base
+        else:
+            # Usual path: gate reused known_base_loss == standalone round-0 mean.
+            gate_base_loss = standalone_base_loss
+        post_merge_results = {
+            "accepted": None if merge_skipped is None else (not merge_skipped),
+            "merge_skipped": merge_skipped,
+            "merge_skipped_reason": None if merge_manifest is None else merge_manifest.get("merge_skipped_reason"),
+            "base_loss": gate_base_loss,
+            "candidate_merged_loss": mm_cand if mm_cand is not None else job_cand,
+            "base_source": base_source,
+            "per_seq_base_field": (
+                None
+                if base_source is None
+                else (
+                    "per_doc_losses.post_merge_gate.base"
+                    if base_source == "post_merge_gate.base"
+                    else "per_doc_losses.standalone.base"
+                )
+            ),
+            "per_seq_candidate_field": (
+                None
+                if post_merge_jobs is None or post_merge_jobs.get("candidate") is None
+                else "per_doc_losses.post_merge_gate.candidate"
+            ),
+        }
     results = {
         "schema_version": 1,
         "epoch": ep,
@@ -481,6 +572,7 @@ def build_epoch_publication(
             "base_loss": standalone.get("base_loss"),
             "rule": "solo_loss < base_loss (mean over round-0 docs)",
         },
+        "post_merge_gate": post_merge_results,
         "rounds": rounds_out,
         "miners": miners_out,
         "merged_uids": sorted(int(m["uid"]) for m in miners_out if m.get("merged")),
@@ -550,6 +642,42 @@ def build_epoch_publication(
     audit_out["submissions_manifest_url"] = links["submissions_manifest_url"]
     audit_out["updated_at_utc"] = _now()
 
+    standalone_per_doc = None
+    if standalone and standalone.get("base_per_seq_nll") is not None:
+        standalone_per_doc = {
+            "round": 0,
+            "scale": "1/N",
+            "note": (
+                "Round-0 bare-base and solo (1/N) per-sequence NLLs. "
+                "When post_merge_gate.base_source is 'standalone.base', the post-merge "
+                "accept/reject decision uses mean(standalone.base) as base_loss."
+            ),
+            "base": list(standalone["base_per_seq_nll"]),
+            "solo": {
+                str(u): list(v)
+                for u, v in sorted((standalone.get("solo_per_seq_nll") or {}).items())
+            },
+        }
+    post_merge_per_doc = None
+    if post_merge_jobs is not None:
+        post_merge_per_doc = {
+            "round": 0,
+            "note": (
+                "Post-merge gate per-sequence NLLs on round-0 docs. Accept iff "
+                "mean(candidate) < mean(base) and both finite. When base_source is "
+                "'standalone.base', base was not re-evaluated; use standalone.base."
+            ),
+            "base_source": post_merge_jobs.get("base_source"),
+            "base": post_merge_jobs.get("base"),
+            "candidate": post_merge_jobs.get("candidate"),
+            "base_loss": post_merge_results.get("base_loss") if post_merge_results else post_merge_jobs.get("base_loss"),
+            "candidate_merged_loss": (
+                post_merge_results.get("candidate_merged_loss")
+                if post_merge_results
+                else post_merge_jobs.get("candidate_merged_loss")
+            ),
+            "accepted": None if post_merge_results is None else post_merge_results.get("accepted"),
+        }
     per_doc = {
         "schema_version": 1,
         "epoch": ep,
@@ -567,6 +695,8 @@ def build_epoch_publication(
             "coalition": cum_coal,
             "loo": {str(u): v for u, v in sorted((cum.get("loo") or {}).items())},
         },
+        "standalone": standalone_per_doc,
+        "post_merge_gate": post_merge_per_doc,
     }
     return {
         "eval_results": results,

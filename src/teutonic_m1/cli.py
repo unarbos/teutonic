@@ -103,7 +103,11 @@ def evaluate_post_merge_gate(
 ) -> dict[str, Any]:
     '''Evaluate base vs merged candidate on the exact same eval slice before committing a merge.
 
-    Returns a dict with accepted, base_loss, candidate_merged_loss, and reason.
+    Returns a dict with accepted, base_loss, candidate_merged_loss, reason, and the
+    per-sequence NLL lists used for those means (``candidate_per_seq_nll`` always when
+    eval ran; ``base_per_seq_nll`` only when base was re-evaluated — when
+    ``known_base_loss`` is set the gate reuses the standalone round-0 base mean and
+    leaves ``base_per_seq_nll`` as None so callers publish ``standalone.base`` instead).
     Accepts iff both losses are finite and candidate_merged_loss < base_loss.
     '''
     import math as _math
@@ -115,9 +119,11 @@ def evaluate_post_merge_gate(
             "base_loss": None,
             "candidate_merged_loss": None,
             "reason": "no_eval_seqs",
+            "base_per_seq_nll": None,
+            "candidate_per_seq_nll": None,
         }
 
-    def _eval_one(adapters: Sequence[tuple[Any, float]]) -> float:
+    def _eval_one(adapters: Sequence[tuple[Any, float]]) -> tuple[float, list[float]]:
         # Use the unweighted arithmetic mean of per-sequence NLLs so candidate_merged_loss
         # matches known_base_loss (computed by summarize_standalone_gate over per_seq_nll)
         # even when variable-length packed eval sequences have unequal token counts.
@@ -125,22 +131,24 @@ def evaluate_post_merge_gate(
         per_seq = getattr(res, "per_seq_nll", None)
         if per_seq:
             vals = [float(x) for x in per_seq]
-            return sum(vals) / len(vals)
-        return float(res.mean_nll)
+            return sum(vals) / len(vals), vals
+        mean = float(res.mean_nll)
+        return mean, [mean] * len(eval_seqs)
 
+    base_per_seq: Optional[list[float]] = None
     if known_base_loss is not None:
         # Reuse the base loss already evaluated on these same round-0 docs by the standalone gate.
         base_loss = float(known_base_loss)
-        cand_loss = _eval_one(list(weighted_winners))
+        cand_loss, cand_per_seq = _eval_one(list(weighted_winners))
     elif len(pool) >= 2:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="merge-gate") as ex:
             f_base = ex.submit(_eval_one, [])
             f_cand = ex.submit(_eval_one, list(weighted_winners))
-            base_loss = f_base.result()
-            cand_loss = f_cand.result()
+            base_loss, base_per_seq = f_base.result()
+            cand_loss, cand_per_seq = f_cand.result()
     else:
-        base_loss = _eval_one([])
-        cand_loss = _eval_one(list(weighted_winners))
+        base_loss, base_per_seq = _eval_one([])
+        cand_loss, cand_per_seq = _eval_one(list(weighted_winners))
 
     if not (_math.isfinite(base_loss) and _math.isfinite(cand_loss)):
         return {
@@ -148,6 +156,8 @@ def evaluate_post_merge_gate(
             "base_loss": base_loss if _math.isfinite(base_loss) else None,
             "candidate_merged_loss": cand_loss if _math.isfinite(cand_loss) else None,
             "reason": "post_merge_eval_non_finite",
+            "base_per_seq_nll": base_per_seq,
+            "candidate_per_seq_nll": cand_per_seq,
         }
     if cand_loss >= base_loss:
         return {
@@ -155,13 +165,56 @@ def evaluate_post_merge_gate(
             "base_loss": base_loss,
             "candidate_merged_loss": cand_loss,
             "reason": "post_merge_eval_worse_than_base",
+            "base_per_seq_nll": base_per_seq,
+            "candidate_per_seq_nll": cand_per_seq,
         }
     return {
         "accepted": True,
         "base_loss": base_loss,
         "candidate_merged_loss": cand_loss,
         "reason": None,
+        "base_per_seq_nll": base_per_seq,
+        "candidate_per_seq_nll": cand_per_seq,
     }
+
+
+def persist_post_merge_gate_losses(
+    state_db: Any,
+    epoch: int,
+    post_merge_gate: dict[str, Any],
+) -> None:
+    """Store post-merge gate per-sequence NLLs in ``eval_jobs`` for public publication.
+
+    Job type ``post_merge`` / key ``candidate`` holds the merged-candidate eval.
+    Key ``base`` is written only when the gate re-evaluated base (no ``known_base_loss``);
+    the usual path reuses standalone round-0 base, already stored as job type ``base``.
+    """
+    cand = post_merge_gate.get("candidate_per_seq_nll")
+    if cand:
+        mean = post_merge_gate.get("candidate_merged_loss")
+        if mean is None:
+            mean = sum(float(x) for x in cand) / len(cand)
+        state_db.start_eval_job(int(epoch), "post_merge", "candidate")
+        state_db.complete_eval_job(
+            int(epoch),
+            "post_merge",
+            "candidate",
+            mean_loss=float(mean),
+            per_doc_losses=[float(x) for x in cand],
+        )
+    base = post_merge_gate.get("base_per_seq_nll")
+    if base:
+        mean = post_merge_gate.get("base_loss")
+        if mean is None:
+            mean = sum(float(x) for x in base) / len(base)
+        state_db.start_eval_job(int(epoch), "post_merge", "base")
+        state_db.complete_eval_job(
+            int(epoch),
+            "post_merge",
+            "base",
+            mean_loss=float(mean),
+            per_doc_losses=[float(x) for x in base],
+        )
 
 
 def _existing_merge_matches(next_ckpt: Path, weighted_winners: list, epoch: int) -> bool:
@@ -2485,6 +2538,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 f"in {time.monotonic() - t_gate:.1f}s",
                                 flush=True,
                             )
+                            if state_db is not None:
+                                persist_post_merge_gate_losses(state_db, args.epoch, post_merge_gate)
                         # Shadow optimal-merge + pay-on-merged (log/publish only; live path unchanged).
                         try:
                             shadow_compare = build_shadow_optimal_merge(

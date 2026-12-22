@@ -172,6 +172,8 @@ def test_evaluate_post_merge_gate_accepts_improvement() -> None:
     assert gate["base_loss"] == pytest.approx(3.50)
     assert gate["candidate_merged_loss"] == pytest.approx(3.42)
     assert gate["reason"] is None
+    assert gate["base_per_seq_nll"] == pytest.approx([3.50])
+    assert gate["candidate_per_seq_nll"] == pytest.approx([3.42])
 
 
 def test_evaluate_post_merge_gate_rejects_regression_and_equal() -> None:
@@ -180,6 +182,7 @@ def test_evaluate_post_merge_gate_rejects_regression_and_equal() -> None:
         gate = cli.evaluate_post_merge_gate(pool, [[1, 2, 3]], [("p1", 0.1)])
         assert gate["accepted"] is False
         assert gate["reason"] == "post_merge_eval_worse_than_base"
+        assert gate["candidate_per_seq_nll"] == pytest.approx([cand])
 
 
 def test_evaluate_post_merge_gate_rejects_non_finite() -> None:
@@ -188,6 +191,19 @@ def test_evaluate_post_merge_gate_rejects_non_finite() -> None:
         gate = cli.evaluate_post_merge_gate(pool, [[1, 2, 3]], [("p1", 0.1)])
         assert gate["accepted"] is False
         assert gate["reason"] == "post_merge_eval_non_finite"
+        assert gate["candidate_per_seq_nll"] is not None
+        assert len(gate["candidate_per_seq_nll"]) == 1
+
+
+def test_evaluate_post_merge_gate_known_base_omits_base_per_seq() -> None:
+    pool = _StubPool(base_loss=9.0, cand_loss=3.1)
+    gate = cli.evaluate_post_merge_gate(
+        pool, [[1], [2]], [("p1", 0.25)], known_base_loss=3.5
+    )
+    assert gate["accepted"] is True
+    assert gate["base_loss"] == pytest.approx(3.5)
+    assert gate["base_per_seq_nll"] is None
+    assert gate["candidate_per_seq_nll"] == pytest.approx([3.1, 3.1])
 
 
 # ------------------------------------------------------------------ 3. No magnitude-blind -0.5 DoS

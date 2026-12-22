@@ -211,3 +211,123 @@ def test_submissions_manifest_includes_size_bytes(tmp_path: Path) -> None:
         epoch=5, submissions=[{"uid": 9, "hotkey": "h", "local_path": str(f), "sha256": "x", "commit_block": 1}]
     )
     assert out["manifest"]["submissions"][0]["size_bytes"] == 10
+
+
+def test_publish_includes_post_merge_and_standalone_per_seq(tmp_path: Path) -> None:
+    """Gate candidate + standalone base per-seq NLLs land in per_doc_losses.json."""
+    from teutonic_m1.cli import persist_post_merge_gate_losses
+
+    db = ValidatorStateStore(tmp_path / "s.db")
+    db.ensure_epoch(3, start_block=10, status="published")
+    db.update_epoch(3, status="published", close_block=60, close_reason="fixed_window")
+    db.upsert_submission(3, 1, hotkey="h1", commit_block=20, verification_status="verified", actual_sha256="s1")
+    base = [2.0, 4.0, 3.0]
+    cand = [1.9, 3.8, 2.9]
+    _job(db, 3, "base", "base", base)
+    _job(db, 3, "solo", "solo=1", [1.8, 3.5, 2.7])
+    _job(db, 3, "coalition", "1", [1.5, 1.6, 1.7])
+    _job(db, 3, "loo", "left_out=1|", [1.6, 1.7, 1.8])
+    db.upsert_score(3, 1, hotkey="h1", raw_delta=0.1, marginal_lcb=0.05, normalized_weight=1.0, status="computed")
+    persist_post_merge_gate_losses(
+        db,
+        3,
+        {
+            "accepted": True,
+            "base_loss": sum(base) / len(base),
+            "candidate_merged_loss": sum(cand) / len(cand),
+            "reason": None,
+            "base_per_seq_nll": None,  # usual path: reused standalone base
+            "candidate_per_seq_nll": cand,
+        },
+    )
+    jobs = collect_eval_jobs(db, 3)
+    assert jobs["post_merge_gate"]["candidate"] == cand
+    assert jobs["post_merge_gate"]["base"] is None
+    assert jobs["post_merge_gate"]["base_source"] == "standalone.base"
+    assert jobs["standalone"]["base_per_seq_nll"] == base
+
+    store, fake = _store()
+    store.upload_json("published/epoch_0003/merge_manifest.json", {
+        "epoch": 3,
+        "merge_skipped": False,
+        "base_loss": sum(base) / len(base),
+        "candidate_merged_loss": sum(cand) / len(cand),
+        "winning_deltas": [{"uid": 1, "weight": 1.0}],
+    })
+    out = publish_epoch_artifacts(db, store, 3, local_dir=tmp_path / "pub")
+    pdl = json.loads(fake.objects["published/epoch_0003/per_doc_losses.json"])
+    assert pdl["standalone"]["base"] == base
+    assert pdl["standalone"]["solo"]["1"] == [1.8, 3.5, 2.7]
+    assert pdl["post_merge_gate"]["candidate"] == cand
+    assert pdl["post_merge_gate"]["base"] is None
+    assert pdl["post_merge_gate"]["base_source"] == "standalone.base"
+    assert pdl["post_merge_gate"]["accepted"] is True
+    assert abs(pdl["post_merge_gate"]["base_loss"] - sum(base) / len(base)) < 1e-12
+    assert abs(pdl["post_merge_gate"]["candidate_merged_loss"] - sum(cand) / len(cand)) < 1e-12
+    res = json.loads(fake.objects["published/epoch_0003/eval_results.json"])
+    assert res["post_merge_gate"]["per_seq_base_field"] == "per_doc_losses.standalone.base"
+    assert res["post_merge_gate"]["per_seq_candidate_field"] == "per_doc_losses.post_merge_gate.candidate"
+    assert res["post_merge_gate"]["accepted"] is True
+    assert "published/epoch_0003/per_doc_losses.json" in out["uploaded"]
+    db.close()
+
+
+def test_publish_without_post_merge_job_still_works(tmp_path: Path) -> None:
+    """Skipped / absent merge must not break publication (no post_merge eval_jobs)."""
+    db = ValidatorStateStore(tmp_path / "s.db")
+    _seed_multiroun_epoch(db)
+    store, fake = _store()
+    store.upload_json("published/epoch_0002/merge_manifest.json", {
+        "epoch": 2, "merge_skipped": True, "merge_skipped_reason": "no_winners",
+        "winning_deltas": [],
+    })
+    publish_epoch_artifacts(db, store, 2, local_dir=tmp_path / "pub")
+    pdl = json.loads(fake.objects["published/epoch_0002/per_doc_losses.json"])
+    assert pdl["post_merge_gate"] is None
+    assert pdl["standalone"] is None  # seed has no base/solo jobs
+    assert len(pdl["cumulative"]["coalition"]) == 8
+    res = json.loads(fake.objects["published/epoch_0002/eval_results.json"])
+    # merge_manifest has no base/candidate scalars -> no post_merge_gate summary
+    assert res["post_merge_gate"] is None
+    db.close()
+
+
+def test_publish_post_merge_reeval_base_uses_gate_base_field(tmp_path: Path) -> None:
+    """When gate re-evaluates base, per_doc_losses.post_merge_gate.base is the gate base."""
+    from teutonic_m1.cli import persist_post_merge_gate_losses
+
+    db = ValidatorStateStore(tmp_path / "s.db")
+    db.ensure_epoch(4, start_block=1, status="published")
+    db.update_epoch(4, status="published", close_block=2, close_reason="fixed_window")
+    _job(db, 4, "coalition", "1", [1.0, 1.0])
+    _job(db, 4, "loo", "left_out=1|", [1.1, 1.1])
+    persist_post_merge_gate_losses(
+        db,
+        4,
+        {
+            "accepted": False,
+            "base_loss": 3.0,
+            "candidate_merged_loss": 3.2,
+            "reason": "post_merge_eval_worse_than_base",
+            "base_per_seq_nll": [2.5, 3.5],
+            "candidate_per_seq_nll": [3.0, 3.4],
+        },
+    )
+    store, fake = _store()
+    store.upload_json("published/epoch_0004/merge_manifest.json", {
+        "epoch": 4,
+        "merge_skipped": True,
+        "merge_skipped_reason": "post_merge_eval_worse_than_base",
+        "base_loss": 3.0,
+        "candidate_merged_loss": 3.2,
+        "winning_deltas": [],
+    })
+    publish_epoch_artifacts(db, store, 4)
+    pdl = json.loads(fake.objects["published/epoch_0004/per_doc_losses.json"])
+    assert pdl["post_merge_gate"]["base_source"] == "post_merge_gate.base"
+    assert pdl["post_merge_gate"]["base"] == [2.5, 3.5]
+    assert pdl["post_merge_gate"]["candidate"] == [3.0, 3.4]
+    assert pdl["post_merge_gate"]["accepted"] is False
+    res = json.loads(fake.objects["published/epoch_0004/eval_results.json"])
+    assert res["post_merge_gate"]["per_seq_base_field"] == "per_doc_losses.post_merge_gate.base"
+    db.close()
