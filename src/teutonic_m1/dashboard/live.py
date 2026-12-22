@@ -725,6 +725,10 @@ class LiveDashboard:
         self._last_pub = 0.0
         self._last_count: Optional[int] = None
         self._lock = threading.RLock()
+        # History guard: archive of finalized-epoch history rows, next to the local dashboard copy.
+        lc = getattr(publisher, "local_copy", None)
+        self.history_archive_path = (Path(lc).parent / "mech1-dashboard-history.json") if lc else None
+        self.history_previous_path = Path(lc) if lc else None
 
     def set_eval_defaults(self, *, workers: int, eval_seqs, eval_seq_len) -> None:
         """Show configured workers / eval-set size while eval is idle."""
@@ -770,7 +774,24 @@ class LiveDashboard:
                 count = len(self.commitments)
                 if not force and self._last_count == count and (now - self._last_pub) < self.min_interval_s:
                     return False
-                ok = self.publisher.publish(self.snapshot())
+                payload = self.snapshot()
+                if self.history_archive_path is not None:
+                    try:
+                        from teutonic_m1.dashboard.history_guard import default_public_base, guard_history
+
+                        payload, ok_hist = guard_history(
+                            payload,
+                            archive_path=self.history_archive_path,
+                            previous_path=self.history_previous_path,
+                            public_base=default_public_base(),
+                            eval_seq_len=self._progress_snapshot().get("eval_seq_len"),
+                            log=self.log,
+                        )
+                        if not ok_hist:
+                            return False
+                    except Exception as exc:  # noqa: BLE001 - dashboard must never fail the epoch
+                        self.log(f"[dashboard] WARNING: history guard skipped: {type(exc).__name__}: {exc}")
+                ok = self.publisher.publish(payload)
                 self._last_pub = now
                 self._last_count = count
                 return ok
