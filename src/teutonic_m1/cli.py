@@ -866,10 +866,16 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("--keyfile", default=None)
     p_ep.add_argument("--dry-run", action="store_true", help="Dry-run set_weights & skip R2 upload")
     p_ep.add_argument(
-        "--eval-seqs", type=int, default=1024,
-        help="Number of eval sequences (default 1024; with --eval-seq-len 1024 = 1,048,576 tokens)",
+        "--eval-seqs", type=int, default=256,
+        help=(
+            "Number of eval sequences (default 256; with --eval-seq-len 4096 = 1,048,576 tokens). "
+            "Eval sequences are whole-document packed."
+        ),
     )
-    p_ep.add_argument("--eval-seq-len", type=int, default=1024, help="Eval sequence length (default 1024)")
+    p_ep.add_argument(
+        "--eval-seq-len", type=int, default=4096,
+        help="Eval sequence length (default 4096; whole-document packed, rows may be shorter)",
+    )
     p_ep.add_argument(
         "--eval-seed-block", type=int, default=None,
         help=(

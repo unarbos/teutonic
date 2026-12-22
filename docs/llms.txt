@@ -458,8 +458,29 @@ the eval set from `published/epoch_XXXX/eval_audit.json` (legacy copy: `loras/me
 `eval_seed_block_hash`, `eval_seed`, `eval_seqs`, and `eval_seq_len`. The same values are
 persisted in the SQLite `epochs` table and reused unchanged after a validator restart.
 
-Default eval set: 1024 sequences x 1024 tokens = 1,048,576 tokens (was 256 x 512 = 131,072).
+Default eval set: 256 sequences x 4096 tokens = 1,048,576 tokens (was 1024 x 1024 =
+1,048,576 tokens; before that 256 x 512 = 131,072). **Starting with Epoch 47**, eval
+sequences are 4096 tokens long and are built by whole-document packing:
+
+* Documents are drawn exactly as before (same block-hash eval seed, same per-round RNG,
+  same no-overlap `used_docs` set across rounds) and tokenized with the pinned tokenizer,
+  with an EOS separator appended to each document.
+* Whole documents are placed into a sequence in sampling order. If the next document does
+  not fit in the space left in the current sequence, that sequence is closed and the
+  document starts the next one, so a document is never split unless it is longer than
+  4096 tokens.
+* A document longer than 4096 tokens closes the current sequence and is split into
+  consecutive 4096-token chunks; its final remainder starts a new sequence that later
+  documents may fill.
+* Sequences are not padded. Unused space at the end of a sequence is left empty, so every
+  scored token is a real document token, and a sequence can be shorter than 4096 tokens.
+  Per-sequence loss is the mean NLL over the tokens of that sequence (the first token of
+  each sequence has no prediction and is not scored).
+* `per_doc_losses.json` stays per sequence, in sequence order, and `eval_docs/round_RR.jsonl` lists, for each sequence,
+  the comma-separated `doc_id` of the documents packed into it.
+
 Configurable with `run-epoch --eval-seqs N --eval-seq-len L`.
+Miner training slices are unchanged (flat concatenation cut into fixed-length sequences).
 
 ## Parallel Evaluation (8x B300) & Parallel R2 Downloads
 

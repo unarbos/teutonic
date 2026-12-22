@@ -41,8 +41,12 @@ EVAL_SEED_FORMULA = (
 EVAL_SAMPLING_DESCRIPTION = (
     "Round r draws documents with numpy default_rng(seed derived from eval_seed, epoch, 'eval_round', r) "
     "from the public teutonic-text dataset shards via HTTP range requests; documents are shared across "
-    "rounds within an epoch via a used-docs set (no overlap). Each round packs eval_seqs sequences of "
-    "eval_seq_len tokens. Per-doc losses are per sequence, in sequence order."
+    "rounds within an epoch via a used-docs set (no overlap). Each round whole-document packs up to "
+    "eval_seqs sequences of at most eval_seq_len tokens: whole documents (each ending with EOS) are placed "
+    "in sampling order, a document that does not fit the remaining space starts the next sequence, and a "
+    "document longer than eval_seq_len is split into consecutive eval_seq_len chunks. Sequences are not "
+    "padded; unused space at the end of a sequence is left empty. Per-doc losses are per sequence, in "
+    "sequence order; eval_docs lists the comma-separated doc ids packed into each sequence."
 )
 
 

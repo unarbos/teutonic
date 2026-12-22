@@ -165,6 +165,6 @@ def test_run_epoch_cli_defaults_and_no_predictable_seed() -> None:
     assert "9000 + args.epoch" not in src
     parser = cli._build_validator_parser()
     a = parser.parse_args(["run-epoch", "--epoch", "0", "--base-checkpoint", "x", "--eval-server-url", "u"])
-    assert (a.eval_seqs, a.eval_seq_len) == (1024, 1024)
+    assert (a.eval_seqs, a.eval_seq_len) == (256, 4096)
     assert a.eval_seed is None and a.eval_seed_block is None
     assert "eval_tokens=args.eval_seqs * args.eval_seq_len" in src

@@ -232,7 +232,7 @@ def test_sample_eval_round_non_overlapping_and_deterministic() -> None:
         seqs2, ids2 = s2.sample_eval_round(epoch=4, round_index=r, eval_tokens=128, seq_len=32, used_docs=seen2)
         assert seqs1 == seqs2
         assert ids1 == ids2
-        assert len(seqs1) == 4 and len(seqs1[0]) == 32
+        assert len(seqs1) == 4 and all(2 <= len(row) <= 32 for row in seqs1)  # whole-doc packed
         assert not (set(ids1) & set(all_ids))  # strictly non-overlapping across rounds
         all_ids.extend(ids1)
 

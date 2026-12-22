@@ -506,6 +506,78 @@ def build_offline_fixture_documents(n_docs: int = 512) -> list[str]:
     return docs
 
 
+def pack_whole_documents(
+    docs: Any,
+    n_seqs: int,
+    seq_len: int,
+) -> tuple[list[list[int]], list[list[str]]]:
+    """Greedily pack whole tokenized documents into eval sequences (whole-document packing).
+
+    ``docs`` is an iterable of ``(doc_id, tokens)`` in deterministic sampling order; each
+    document already ends with the EOS separator (see ``EpochSampler._encode_doc``).
+
+    Rules (deterministic, no padding):
+    * A document of at most ``seq_len`` tokens is appended to the current row if it fits in
+      the remaining space; otherwise the current row is closed and the document starts a new
+      row. Documents are never split unless they are longer than ``seq_len``.
+    * A document longer than ``seq_len`` closes the current row (if non-empty) and is split
+      into consecutive ``seq_len`` chunks; its final remainder (if shorter than ``seq_len``)
+      starts a new row that later documents may fill.
+    * Rows are never padded: unused space at the end of a row is simply left out, so every
+      token in a returned row is a real document token scored by the eval server.
+    * Packing stops as soon as ``n_seqs`` rows are closed, or when ``docs`` is exhausted (the
+      final partially filled row is then kept).
+
+    Returns ``(rows, row_doc_ids)`` where ``row_doc_ids[i]`` lists the ids of the documents
+    (or document chunks) contained in ``rows[i]``, in order.
+    """
+    if n_seqs <= 0 or seq_len <= 0:
+        raise ValueError("n_seqs and seq_len must be > 0")
+    rows: list[list[int]] = []
+    row_ids: list[list[str]] = []
+    cur: list[int] = []
+    cur_ids: list[str] = []
+
+    def close_cur() -> None:
+        nonlocal cur, cur_ids
+        if cur:
+            rows.append(cur)
+            row_ids.append(cur_ids)
+            cur, cur_ids = [], []
+
+    for doc_id, toks in docs:
+        if len(rows) >= n_seqs:
+            break
+        toks = list(toks)
+        if not toks:
+            continue
+        if len(toks) > seq_len:
+            close_cur()
+            for start in range(0, len(toks), seq_len):
+                if len(rows) >= n_seqs:
+                    break
+                chunk = toks[start : start + seq_len]
+                if len(chunk) == seq_len:
+                    rows.append(chunk)
+                    row_ids.append([str(doc_id)])
+                else:
+                    cur = chunk
+                    cur_ids = [str(doc_id)]
+            continue
+        if cur and len(cur) + len(toks) > seq_len:
+            close_cur()
+            if len(rows) >= n_seqs:
+                break
+        cur.extend(toks)
+        if str(doc_id) not in cur_ids:
+            cur_ids.append(str(doc_id))
+        if len(cur) == seq_len:
+            close_cur()
+    if len(rows) < n_seqs:
+        close_cur()
+    return rows[:n_seqs], row_ids[:n_seqs]
+
+
 class EpochSampler:
     """Deterministic epoch sampler over public teutonic-text R2 or offline fixtures."""
 
@@ -591,9 +663,12 @@ class EpochSampler:
         used_docs: set[tuple[int, int]],
         target_tokens: int,
         seq_len: int,
-    ) -> tuple[np.ndarray, list[str]]:
+        pack_whole_docs: bool = False,
+    ) -> tuple[Any, list[str]]:
         assert self._client is not None
         n_seqs = max(1, target_tokens // seq_len)
+        if pack_whole_docs:
+            return self._draw_packed_slice_r2(rng, shards, used_docs, n_seqs, seq_len)
         needed = n_seqs * seq_len
         buf: list[int] = []
         picked_ids: list[str] = []
@@ -622,6 +697,49 @@ class EpochSampler:
 
         arr = np.asarray(buf[:needed], dtype=np.int64).reshape(n_seqs, seq_len)
         return arr, picked_ids
+
+    def _draw_packed_slice_r2(
+        self,
+        rng: np.random.Generator,
+        shards: list[ShardPair],
+        used_docs: set[tuple[int, int]],
+        n_seqs: int,
+        seq_len: int,
+    ) -> tuple[list[list[int]], list[str]]:
+        """Draw eval documents exactly like ``_draw_slice_r2`` but pack them whole.
+
+        Same shard/document RNG draws and the same shared ``used_docs`` set (no overlap
+        across rounds). Documents are fetched lazily until whole-document packing has
+        closed ``n_seqs`` rows. Returns variable-length rows (each <= ``seq_len``, never
+        padded) and, per row, the comma-joined ids of the documents packed into that row.
+        """
+        assert self._client is not None
+        target = n_seqs * seq_len
+        max_attempts = max(1000, target // 4 + 200)
+        attempts = 0
+
+        def doc_stream():
+            nonlocal attempts
+            while attempts < max_attempts:
+                attempts += 1
+                shard_idx = int(rng.integers(0, len(shards)))
+                shard = shards[shard_idx]
+                doc_idx = int(rng.integers(0, shard.document_count))
+                key = (shard_idx, doc_idx)
+                if key in used_docs:
+                    continue
+                used_docs.add(key)
+                doc_id_hex, text = self._client.fetch_document(shard, doc_idx)
+                toks = self._encode_doc(text)
+                if toks:
+                    yield doc_id_hex, toks
+
+        rows, row_ids = pack_whole_documents(doc_stream(), n_seqs, seq_len)
+        if len(rows) < n_seqs:
+            raise RuntimeError(
+                f"Exhausted sampling attempts ({max_attempts}) with only {len(rows)}/{n_seqs} packed eval sequences"
+            )
+        return rows, [",".join(ids) for ids in row_ids]
 
     def _draw_slice_offline(
         self,
@@ -782,29 +900,28 @@ class EpochSampler:
                 else build_offline_fixture_documents(n_docs=max(512, (round_index + 4) * 64))
             )
             n_seqs = max(1, eval_tokens // seq_len)
-            needed = n_seqs * seq_len
             perm = rng.permutation(len(docs))
-            buf: list[int] = []
-            picked_ids: list[str] = []
-            for raw_idx in perm:
-                doc_idx = int(raw_idx)
-                if doc_idx in seen:
-                    continue
-                seen.add(doc_idx)
-                toks = self._encode_doc(docs[doc_idx])
-                if toks:
-                    buf.extend(toks)
-                    picked_ids.append(f"offline:{doc_idx}")
-                if len(buf) >= needed:
-                    break
-            if len(buf) < needed:
+
+            def offline_stream():
+                for raw_idx in perm:
+                    doc_idx = int(raw_idx)
+                    if doc_idx in seen:
+                        continue
+                    seen.add(doc_idx)
+                    toks = self._encode_doc(docs[doc_idx])
+                    if toks:
+                        yield f"offline:{doc_idx}", toks
+
+            rows, row_ids = pack_whole_documents(offline_stream(), n_seqs, seq_len)
+            if len(rows) < n_seqs:
                 raise RuntimeError(
-                    f"Offline corpus exhausted for round {round_index} ({len(buf)}/{needed} tokens)"
+                    f"Offline corpus exhausted for round {round_index} ({len(rows)}/{n_seqs} packed sequences)"
                 )
-            arr = np.asarray(buf[:needed], dtype=np.int64).reshape(n_seqs, seq_len)
-            return [[int(x) for x in row] for row in arr.tolist()], picked_ids
+            return [[int(x) for x in row] for row in rows], [",".join(ids) for ids in row_ids]
 
         assert self._client is not None
         shards = self._client.load_shard_pairs()
-        arr, picked_ids = self._draw_slice_r2(rng, shards, seen, eval_tokens, seq_len)
-        return [[int(x) for x in row] for row in arr.tolist()], picked_ids
+        arr, picked_ids = self._draw_slice_r2(
+            rng, shards, seen, eval_tokens, seq_len, pack_whole_docs=True
+        )
+        return [[int(x) for x in row] for row in arr], picked_ids
