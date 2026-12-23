@@ -257,8 +257,9 @@ def test_run_epoch_merge_gate_accepts_and_caps_merge_weight_vs_skips_regression(
     )
     _run(tmp_path, "accept", ["--eval-server-url", URLS8[0]])
     assert len(merge_calls) == 1
-    # N=4 screened submissions -> every merge weight <= 1/4 = 0.25
-    assert all(w <= 0.25 + 1e-12 for _, w in merge_calls[0])
+    # Blended epoch LoRAs (provisional + optional correction) are applied at weight 1.0
+    assert len(merge_calls[0]) >= 1
+    assert all(float(w) == pytest.approx(1.0) for _, w in merge_calls[0])
 
     # Case B: merged candidate regresses (loss >= base) -> merge_loras skipped cleanly
     FakeWorker.registry = {}

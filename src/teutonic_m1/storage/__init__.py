@@ -26,7 +26,11 @@ from teutonic_m1.storage.r2 import (
     loras_prefix,
     published_delta_key,
     published_merge_manifest_key,
+    published_correction_lora_key,
+    published_merged_lora_key,
     published_prefix,
+    published_provisional_lora_key,
+    release_embargoed_submissions,
     sha256_file,
     sync_checkpoint,
 )
@@ -55,7 +59,11 @@ __all__ = [
     "loras_prefix",
     "published_delta_key",
     "published_merge_manifest_key",
+    "published_correction_lora_key",
+    "published_merged_lora_key",
     "published_prefix",
+    "published_provisional_lora_key",
+    "release_embargoed_submissions",
     "sha256_file",
     "sync_checkpoint",
 ]

@@ -47,9 +47,13 @@ from teutonic_m1.storage.r2 import (
     fetch_latest_manifest,
     fetch_presigned_envelope,
     publish_epoch_presigned_urls,
+    published_correction_lora_key,
     published_delta_key,
     published_live_scores_key,
+    published_merged_lora_key,
+    published_provisional_lora_key,
     published_submissions_manifest_key,
+    release_embargoed_submissions,
     sha256_file,
     submission_object_key,
     sync_checkpoint,
@@ -341,6 +345,7 @@ def _build_miner_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--dest", type=Path, required=True, help="Destination checkpoint directory")
     p_dl.add_argument("--base-checkpoint", type=Path, default=None, help="Optional existing local base checkpoint directory")
     p_dl.add_argument("--full-snapshot", action="store_true", help="Force downloading a full checkpoint snapshot instead of LoRA-chain replay")
+    p_dl.add_argument("--include-provisional", action="store_true", help="Also apply latest provisional_lora.safetensors if available for the synced epoch")
     p_dl.add_argument("--workers", type=int, default=4)
 
     p_sync = sub.add_parser(
@@ -350,6 +355,7 @@ def _build_miner_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--epoch", type=int, default=None, help="Target epoch (default: latest)")
     p_sync.add_argument("--dest", type=Path, required=True, help="Destination checkpoint directory")
     p_sync.add_argument("--base-checkpoint", type=Path, default=None, help="Optional existing local base checkpoint directory")
+    p_sync.add_argument("--include-provisional", action="store_true", help="Also apply latest provisional_lora.safetensors if available for the synced epoch")
     p_sync.add_argument("--workers", type=int, default=4)
 
     p_fp = sub.add_parser(
@@ -497,6 +503,7 @@ def miner_main(argv: Optional[Sequence[str]] = None) -> int:
             local_checkpoint_dir=getattr(args, "base_checkpoint", None),
             max_workers=args.workers,
             verify_sha256=True,
+            include_provisional=bool(getattr(args, "include_provisional", False)),
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -1006,6 +1013,24 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     p_ep.add_argument(
         "--eval-seed", type=int, default=None,
         help="Explicit eval seed for OFFLINE/DRY-RUN testing only (requires --dry-run; never used on live runs)",
+    )
+    p_ep.add_argument(
+        "--submission-privacy-embargo-epochs",
+        type=int,
+        default=config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS,
+        help=(
+            "Keep individual miner submissions private for N epochs before automatic public archival release "
+            f"(default {config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS}; 0 disables embargo)"
+        ),
+    )
+    p_ep.add_argument(
+        "--blended-lora-rank",
+        type=int,
+        default=config.DEFAULT_BLENDED_LORA_RANK,
+        help=(
+            "Target rank R for thin-QR SVD blended epoch LoRAs (provisional_lora + correction_lora) "
+            f"(default {config.DEFAULT_BLENDED_LORA_RANK})"
+        ),
     )
     p_ep.add_argument(
         "--snapshot-every-epochs", type=int, default=4,
@@ -2537,19 +2562,29 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         }
                         for r in refs
                     ]
+                    _embargo = max(0, int(getattr(args, "submission_privacy_embargo_epochs", config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS)))
                     sub_pub = public_store.publish_epoch_submissions(
                         epoch=args.epoch,
                         submissions=sub_payload,
                         close_block=ledger.close_block(args.epoch),
                         base_checkpoint_sha256=base_sha,
                         max_workers=min(8, max(1, args.download_workers)),
+                        embargo_epochs=_embargo,
                     )
                     submissions_manifest_url = sub_pub["manifest_url"]
-                    print(
-                        f"[validator] Immediately published {len(sub_payload)} verified LoRA(s) for epoch {args.epoch}: "
-                        f"{submissions_manifest_url}",
-                        flush=True,
-                    )
+                    if _embargo > 0:
+                        print(
+                            f"[validator] Published embargoed submissions manifest for epoch {args.epoch} "
+                            f"({len(sub_payload)} submission(s) private until epoch {args.epoch + _embargo}): "
+                            f"{submissions_manifest_url}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[validator] Immediately published {len(sub_payload)} verified LoRA(s) for epoch {args.epoch}: "
+                            f"{submissions_manifest_url}",
+                            flush=True,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[validator] WARNING: failed to publish epoch submissions manifest: {exc}", flush=True)
 
@@ -2754,6 +2789,52 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 )
 
                         eligible_refs = list(valid_refs)
+                        _blended_rank = max(1, int(getattr(args, "blended_lora_rank", config.DEFAULT_BLENDED_LORA_RANK)))
+                        _embargo_epochs = max(0, int(getattr(args, "submission_privacy_embargo_epochs", config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS)))
+                        _blended_dir = work / "blended" / f"epoch_{args.epoch:04d}"
+                        _ref_path_by_uid = {int(r.uid): r.path for r in eligible_refs}
+                        provisional_state: dict[str, Any] = {"result": None, "published": None}
+
+                        def _on_provisional_ready(prov_weights: dict[int, float], prov_loss: float) -> None:
+                            from teutonic_m1.protocol.blended_lora import blend_loras
+
+                            prov_weighted = [
+                                (_ref_path_by_uid[int(uid)], float(w))
+                                for uid, w in sorted(prov_weights.items())
+                                if int(uid) in _ref_path_by_uid and float(w) > 0.0
+                            ]
+                            if not prov_weighted:
+                                return
+                            bres = blend_loras(
+                                prov_weighted,
+                                _blended_dir / "provisional",
+                                target_rank=_blended_rank,
+                                metadata_extra={"role": "provisional", "epoch": str(int(args.epoch))},
+                            )
+                            if bres.empty or bres.path is None:
+                                return
+                            provisional_state["result"] = bres
+                            print(
+                                f"[validator] Blended provisional_lora for epoch {args.epoch}: "
+                                f"rank={bres.rank}, pairs={bres.num_lora_pairs}, deltas={bres.num_deltas}, "
+                                f"bytes={bres.size_bytes}, loss={prov_loss:.6f} in {bres.elapsed_s:.1f}s",
+                                flush=True,
+                            )
+                            if not args.dry_run:
+                                pub_info = public_store.publish_provisional_lora(
+                                    epoch=args.epoch,
+                                    local_path=bres.path,
+                                    sha256=bres.sha256,
+                                    size_bytes=bres.size_bytes,
+                                    rank=bres.rank,
+                                    provisional_loss=prov_loss,
+                                )
+                                provisional_state["published"] = pub_info
+                                print(
+                                    f"[validator] Published provisional_lora.safetensors for epoch {args.epoch}: "
+                                    f"{pub_info['url']}",
+                                    flush=True,
+                                )
 
                         epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_direct_optimal_merge_epoch(
                             pool=pool,
@@ -2774,6 +2855,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             max_attempts=args.eval_max_attempts,
                             progress=None if dash is None else dash.progress,
                             on_progress=None if dash is None else (lambda: dash.publish(force=True)),
+                            on_provisional_ready=_on_provisional_ready,
                         )
                         if dash is not None:
                             dash.progress.finish("scoring")
@@ -2804,6 +2886,78 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         merge_weight_cap = max(merge_weights.values()) if merge_weights else 0.0
                         winners = [r for r in valid_refs if merge_weights.get(int(r.uid), 0.0) > 0.0]
                         weighted_winners = [(r.path, merge_weights[int(r.uid)]) for r in winners]
+                        blended_adapters: list[tuple[str, float]] = []
+                        blended_specs: list[dict[str, Any]] = []
+                        if winners:
+                            from teutonic_m1.protocol.blended_lora import blend_loras
+
+                            prov_res = provisional_state.get("result")
+                            if prov_res is not None and not prov_res.empty and prov_res.dir is not None and prov_res.path is not None:
+                                blended_adapters.append((str(prov_res.dir), 1.0))
+                                blended_specs.append(
+                                    {
+                                        "role": "provisional",
+                                        "object_key": published_provisional_lora_key(args.epoch),
+                                        "local_path": str(prov_res.path),
+                                        "sha256": str(prov_res.sha256),
+                                        "bytes": int(prov_res.size_bytes),
+                                        "rank": int(prov_res.rank),
+                                        "weight": 1.0,
+                                    }
+                                )
+                                corr_res = blend_loras(
+                                    list(weighted_winners) + [(str(prov_res.dir), -1.0)],
+                                    _blended_dir / "correction",
+                                    target_rank=_blended_rank,
+                                    metadata_extra={"role": "correction", "epoch": str(int(args.epoch))},
+                                )
+                                if not corr_res.empty and corr_res.dir is not None and corr_res.path is not None:
+                                    blended_adapters.append((str(corr_res.dir), 1.0))
+                                    blended_specs.append(
+                                        {
+                                            "role": "correction",
+                                            "object_key": published_correction_lora_key(args.epoch),
+                                            "local_path": str(corr_res.path),
+                                            "sha256": str(corr_res.sha256),
+                                            "bytes": int(corr_res.size_bytes),
+                                            "rank": int(corr_res.rank),
+                                            "weight": 1.0,
+                                        }
+                                    )
+                                    print(
+                                        f"[validator] Blended correction_lora for epoch {args.epoch}: "
+                                        f"rank={corr_res.rank}, pairs={corr_res.num_lora_pairs}, "
+                                        f"deltas={corr_res.num_deltas}, bytes={corr_res.size_bytes} "
+                                        f"in {corr_res.elapsed_s:.1f}s",
+                                        flush=True,
+                                    )
+                                else:
+                                    print(
+                                        f"[validator] Provisional LoRA already matched optimal merge for epoch {args.epoch} "
+                                        "(correction_lora empty/omitted).",
+                                        flush=True,
+                                    )
+                            else:
+                                merged_blend = blend_loras(
+                                    weighted_winners,
+                                    _blended_dir / "merged",
+                                    target_rank=_blended_rank,
+                                    metadata_extra={"role": "merged", "epoch": str(int(args.epoch))},
+                                )
+                                if not merged_blend.empty and merged_blend.dir is not None and merged_blend.path is not None:
+                                    blended_adapters.append((str(merged_blend.dir), 1.0))
+                                    blended_specs.append(
+                                        {
+                                            "role": "merged",
+                                            "object_key": published_merged_lora_key(args.epoch),
+                                            "local_path": str(merged_blend.path),
+                                            "sha256": str(merged_blend.sha256),
+                                            "bytes": int(merged_blend.size_bytes),
+                                            "rank": int(merged_blend.rank),
+                                            "weight": 1.0,
+                                        }
+                                    )
+                        merge_inputs = blended_adapters if blended_adapters else weighted_winners
                         optimal_merge_summary: dict[str, Any] = {
                             "scoring_mode": SCORING_MODE_DIRECT_OPTIMAL_MERGE,
                             "base_loss": epoch_res.base_mean_loss,
@@ -2814,14 +2968,16 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             "sweeps_completed": int(epoch_res.sweeps_completed),
                             "eval_passes": int(epoch_res.eval_passes),
                             "converged": bool(epoch_res.converged),
+                            "blended_lora_mode": bool(blended_specs),
                         }
                         post_merge_gate: Optional[dict[str, Any]] = None
                         if winners:
                             t_gate = time.monotonic()
-                            # Fresh held-out batch (round 1) so post-merge gate verifies out-of-sample gain.
+                            # Fresh held-out batch (round 1) so post-merge gate verifies out-of-sample gain
+                            # on the EXACT blended update W_t + Delta_prov + Delta_corr!
                             gate_eval_seqs = _sample_round(1)
                             post_merge_gate = evaluate_post_merge_gate(
-                                pool, gate_eval_seqs, weighted_winners,
+                                pool, gate_eval_seqs, merge_inputs,
                                 known_base_loss=None,
                             )
                             print(
@@ -2943,13 +3099,14 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "latest_full_snapshot_epoch": chain_pub["chain_index"]["latest_full_snapshot_epoch"],
                                     "full_snapshot_available": False,
                                 },
+                                clear_provisional=True,
                             )
                     elif winners:
                         from teutonic_m1.protocol.merge import read_local_checkpoint_sha256
 
                         next_epoch = args.epoch + 1
                         next_ckpt = work / "checkpoints" / f"epoch_{next_epoch:04d}"
-                        merged_before = _existing_merge_matches(next_ckpt, weighted_winners, args.epoch)
+                        merged_before = _existing_merge_matches(next_ckpt, merge_inputs, args.epoch)
                         if merged_before:
                             print(
                                 f"[validator] Reusing existing merged checkpoint {next_ckpt} (merge_manifest matches winners)",
@@ -2969,7 +3126,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             cached_base_sha = read_local_checkpoint_sha256(args.base_checkpoint)
                             merged_manifest = merge_loras(
                                 args.base_checkpoint,
-                                weighted_winners,
+                                merge_inputs,
                                 next_ckpt,
                                 epoch=args.epoch,
                                 base_sha256_before=cached_base_sha,
@@ -2995,6 +3152,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 merged_checkpoint_sha256=merged_manifest.base_sha256_after,
                                 merged_lora_sha256=merged_manifest.merged_lora_sha256,
                                 winning_deltas=winning_deltas_payload,
+                                blended_loras=blended_specs or None,
+                                upload_winning_deltas=(_embargo_epochs <= 0),
                                 full_snapshot_available=False,
                                 extra_manifest={
                                     "scoring_mode": SCORING_MODE_DIRECT_OPTIMAL_MERGE,
@@ -3004,6 +3163,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "optimal_merge_loss": epoch_res.optimal_mean_loss,
                                     "optimal_merge_weights": {str(int(u)): float(w) for u, w in sorted(merge_weights.items())},
                                     "merge_weight_cap": merge_weight_cap,
+                                    "submissions_public": (_embargo_epochs <= 0),
+                                    "submissions_embargo_epochs": _embargo_epochs,
+                                    "submissions_public_after_epoch": int(args.epoch + _embargo_epochs),
                                 },
                             )
                             if state_db is not None:
@@ -3025,9 +3187,11 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     "chain_index_key": CHAIN_INDEX_KEY,
                                     "chain_index_url": chain_pub["chain_index_url"],
                                     "merge_manifest_url": chain_pub["merge_manifest_url"],
+                                    "blended_loras": chain_pub["merge_manifest"].get("blended_loras") or [],
                                     "latest_full_snapshot_epoch": chain_pub["chain_index"]["latest_full_snapshot_epoch"],
                                     "full_snapshot_available": False,
                                 },
+                                clear_provisional=True,
                             )
                             if should_trigger_snapshot(next_epoch, args.snapshot_every_epochs):
                                 snap_info = spawn_background_snapshot(
@@ -3148,6 +3312,27 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     )
                 except Exception as exc:  # noqa: BLE001 - publication must never fail the epoch
                     print(f"[validator] WARNING: epoch audit artifact publication failed: {exc}", flush=True)
+
+                _embargo_release = max(0, int(getattr(args, "submission_privacy_embargo_epochs", config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS)))
+                if _embargo_release > 0:
+                    try:
+                        _rel = release_embargoed_submissions(
+                            current_epoch=args.epoch,
+                            embargo_epochs=_embargo_release,
+                            public_store=public_store,
+                            submissions_store=submissions_store,
+                            state_db=state_db,
+                            work_dir=work,
+                            max_workers=min(8, max(1, args.download_workers)),
+                        )
+                        if _rel["released_epochs"] or _rel["errors"]:
+                            print(
+                                f"[validator] Embargoed submissions release sweep at epoch {args.epoch}: "
+                                f"released={_rel['released_epochs']} errors={_rel['errors']}",
+                                flush=True,
+                            )
+                    except Exception as exc:  # noqa: BLE001 - archival release must never fail the epoch
+                        print(f"[validator] WARNING: embargoed submissions release sweep failed: {exc}", flush=True)
                 state_db.update_epoch(args.epoch, status="published")
 
             print(

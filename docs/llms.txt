@@ -57,10 +57,24 @@ submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
    after its cutoff, it is extended to `current_block + 150`. Always read
    `submission_close_block` from `latest.json` rather than assuming
    `prev_close_block + 150`.
-7. **Immediate public release + continuous 30-minute eval with live scores:**
-   As soon as Epoch `e`'s window closes, the validator immediately publishes all
-   verified submitted LoRAs to `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors`
-   and `published/epoch_{e:04d}/submissions_manifest.json`. It then runs continuous
+7. **10-epoch submission privacy embargo + 2-step thin-QR SVD blended epoch LoRAs:**
+   As soon as Epoch `e`'s window closes, individual miner LoRA submissions stay
+   **private** in `teutonic-mech1-submissions` for **10 epochs** (only metadata +
+   SHA-256 hashes are written to `published/epoch_{e:04d}/submissions_manifest.json`
+   with `submissions_public: false`, `submissions_public_after_epoch: e + 10`,
+   and `public_url: null`). After 10 epochs (at Epoch `e + 10`), the validator
+   automatically releases those archived submissions to public R2 for delayed audit.
+   Meanwhile, the validator publishes two blended thin-QR SVD epoch LoRAs (rank <= 256,
+   `scale = alpha / r = 1.0`):
+   - `published/epoch_{e:04d}/provisional_lora.safetensors` (`Delta_prov`): published
+     ~2 minutes after window close (right after Stage 1 standalone gate + Stage 2
+     warm-start wave) and advertised on `latest.json` (`provisional_*` fields) so
+     miners can start training immediately (`teutonic-miner sync --include-provisional`).
+   - `published/epoch_{e:04d}/correction_lora.safetensors` (`Delta_corr = SVD(Delta_opt - Delta_prov)`):
+     published at epoch finalization once Stage 2 coordinate descent finds `alpha*`.
+     `W_{e+1} = W_e + Delta_prov + Delta_corr` is applied bit-for-bit before the
+     held-out post-merge gate, and `teutonic-miner sync` replays `blended_loras`
+     automatically (while remaining 100% backward-compatible with historical epochs 1..58). It then runs continuous
    multi-round coalition + Pure Leave-One-Out (LOO) evaluations across the 30-minute
    window (~17.5m / 1050s eval budget + merge/reload headroom so `merge_manifest.json` lands before the next 30-minute window closes), sampling fresh non-overlapping
    eval slices each round and publishing real-time cumulative scores after every round to
@@ -108,8 +122,10 @@ own artifacts directly.
 
 | When | Artifact | Contents |
 |---|---|---|
-| Eval start (window close) | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Every verified submitted LoRA, released immediately |
-| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | {uid, hotkey, object_key, public_url, sha256, commit_block, size_bytes} per submission, close_block, base_checkpoint_sha256 |
+| Eval start + 10 epochs | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Individual miner LoRAs, held private for 10 epochs then auto-released for delayed audit |
+| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | Metadata + SHA-256 per submission (`submissions_public: false` until `e + 10`), close_block, base_checkpoint_sha256 |
+| ~2 min after close | `published/epoch_{e:04d}/provisional_lora.safetensors` | Thin-QR SVD blended warm-start LoRA (`Delta_prov`), advertised on `latest.json` for fast training start |
+| Finalization | `published/epoch_{e:04d}/correction_lora.safetensors` | Thin-QR SVD residual error-correction LoRA (`Delta_corr = SVD(Delta_opt - Delta_prov)`) |
 | Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |
 | After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, provisional_merge_weight, projected_merge, solo_loss, solo_delta, solo_passed; plus standalone_gate.base_loss |
 | Finalization | `published/epoch_{e:04d}/eval_results.json` | window, base + next checkpoint sha256, eval seed provenance, rounds completed, docs/tokens, cumulative coalition loss, per-round coalition + LOO metrics, every miner (commit_block, lora_sha256, size_bytes, lora_url, loo_loss, raw_delta, se, t_stat, marginal_lcb, normalized_weight, merged, merge_weight), merged UIDs, merge manifest URL, rolling weights snapshot and Finney weights_tx_hash when set_weights ran in that epoch |
@@ -398,112 +414,3 @@ teutonic-miner sync --dest ./checkpoints/epoch_0001 --workers 4
 # (Or: teutonic-miner download --dest ./checkpoints/epoch_0001 --workers 4)
 
 # 3. Inspect / decrypt your epoch's pre-signed R2 PUT URL with your Ed25519 hotkey
-teutonic-miner fetch-presigned   --epoch 0   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner
-
-# 4. Upload unencrypted adapter .safetensors via pre-signed PUT & commit SHA-256 on SN3
-#    (pass --dry-run first to verify the SCALE-encoded commitment without submitting)
-teutonic-miner upload   --epoch 0   --adapter ./loras/epoch_0000_uid_7/adapter_model.safetensors   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner   --dry-run
-
-# 5. End-to-end miner loop: download -> train -> pre-signed R2 upload -> commit SHA-256
-teutonic-miner run   --uid <YOUR_UID>   --keyfile ~/.bittensor/wallets/default/hotkeys/ed25519_miner   --dry-run
-
-# Validator: publish & continuously refresh per-epoch Ed25519-sealed pre-signed PUT URLs
-teutonic-validator   --r2-env /home/box/.secrets/r2-teutonic-mech1.env   --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env   publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
-```
-
-## Validator State Persistence (SQLite WAL)
-
-The validator persists crash-critical state in a local SQLite database opened in
-WAL mode (`journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=10000`)
-via `teutonic_m1.storage.ValidatorStateStore`:
-
-- `epochs` - epoch lifecycle (`open`, `closed`, `evaluating`, `published`, `failed`) and `start_block` / `close_block` / `close_reason`
-- `miner_submissions` - per-(epoch, uid) commitment, SHA-256 verification status (`pending`, `verified`, `rejected`, `download_failed`) and exact `rejection_reason`
-- `upload_authorizations` - history of every pre-signed URL publish/refresh pass (`issued`, `refreshed`, `skipped` with reason for non-Ed25519 UIDs)
-- `eval_jobs` - coalition and leave-one-out eval jobs (`pending`, `running`, `completed`, `failed`) with attempts, mean loss and per-doc losses
-- `scores_and_weights` - LOO deltas, marginal LCB, normalized/u16 weights and `set_weights` outcome (`tx_hash`, `submitted_block`, `status`, `error`)
-
-Path: `--state-db PATH` (validator flag) > `TEUTONIC_STATE_DB` env var > `/root/state/validator_state.db`
-(when running as root) or `~/.teutonic_m1/validator_state.db`. Use `--no-state-db` to disable.
-
-On startup `FinneyChainLedger` rehydrates epoch boundaries and commitments from the DB, so
-`open_epoch` after a restart is idempotent and keeps the original `start_block`. `run-epoch`
-skips already-`completed` eval jobs on resume and retries failed jobs up to `--eval-max-attempts`
-(default 3, counted across restarts).
-
-```bash
-teutonic-validator --state-db /root/state/validator_state.db \
-  --r2-env /home/box/.secrets/r2-teutonic-mech1.env \
-  --submissions-r2-env /home/box/.secrets/r2-teutonic-mech1-submissions.env \
-  publish-presigned --epoch 0 --expires-in 3600 --refresh-interval 300
-
-sqlite3 /root/state/validator_state.db 'PRAGMA journal_mode; SELECT status, COUNT(*) FROM upload_authorizations GROUP BY status;'
-```
-
-## Eval Set Seed (Post-Cutoff Block Hash) & Size
-
-The validator's `run-epoch` samples the eval set only after the epoch closes at
-`close_block` (K-quorum reached or `start_block + max_wait_blocks` timeout), i.e. after
-the commit cutoff. The seed is derived from the finney block hash of `close_block`:
-
-    eval_seed = int.from_bytes(
-        sha256("teutonic-m1-eval:{netuid}:{epoch}:{eval_seed_block}:{eval_seed_block_hash.lower()}")[:8],
-        "big")
-
-where `eval_seed_block` = `close_block` by default. Because that block does not exist
-until the cutoff has passed, no miner can compute the eval set in advance and train on it
-(the old `seed=9000 + epoch` was public and predictable). After close, anyone can verify
-the eval set from `published/epoch_XXXX/eval_audit.json` (legacy copy: `loras/mech1/epoch_XXXX/eval_audit.json`) (also embedded as
-`eval_audit` in `published_manifest.json`), which records `close_block`, `eval_seed_block`,
-`eval_seed_block_hash`, `eval_seed`, `eval_seqs`, and `eval_seq_len`. The same values are
-persisted in the SQLite `epochs` table and reused unchanged after a validator restart.
-
-Default eval set: 256 sequences x 4096 tokens = 1,048,576 tokens (was 1024 x 1024 =
-1,048,576 tokens; before that 256 x 512 = 131,072). **Starting with Epoch 47**, eval
-sequences are 4096 tokens long and are built by whole-document packing:
-
-* Documents are drawn exactly as before (same block-hash eval seed, same per-round RNG,
-  same no-overlap `used_docs` set across rounds) and tokenized with the pinned tokenizer,
-  with an EOS separator appended to each document.
-* Whole documents are placed into a sequence in sampling order. If the next document does
-  not fit in the space left in the current sequence, that sequence is closed and the
-  document starts the next one, so a document is never split unless it is longer than
-  4096 tokens.
-* A document longer than 4096 tokens closes the current sequence and is split into
-  consecutive 4096-token chunks; its final remainder starts a new sequence that later
-  documents may fill.
-* Sequences are not padded. Unused space at the end of a sequence is left empty, so every
-  scored token is a real document token, and a sequence can be shorter than 4096 tokens.
-  Per-sequence loss is the mean NLL over the tokens of that sequence (the first token of
-  each sequence has no prediction and is not scored).
-* `per_doc_losses.json` stays per sequence, in sequence order, and `eval_docs/round_RR.jsonl` lists, for each sequence,
-  the comma-separated `doc_id` of the documents packed into it.
-
-Configurable with `run-epoch --eval-seqs N --eval-seq-len L`.
-Miner training slices are unchanged (flat concatenation cut into fixed-length sequences).
-
-## Parallel Evaluation (8x B300) & Parallel R2 Downloads
-
-`run-epoch --eval-server-url` accepts one vLLM weight-swap eval worker URL, a
-comma-separated list, and/or repeated flags (alias `--eval-server-urls`); duplicates are
-dropped, order kept. The full-coalition pass and every leave-one-out pass (1 + N passes)
-are independent once the eval slice is chosen and are dispatched in parallel across all
-listed GPU workers through a thread-safe `EvalClientPool`: each worker runs at most one
-weight-swap + loss pass at a time and is reset to base weights after every pass. Results,
-SQLite WAL `eval_jobs` records (crash-resume skips completed jobs) and scores are identical
-to single-worker mode. On startup each worker is health-checked; an existing base snapshot
-(`shadow_ready: true`) is reused, otherwise `snapshot_base_weights` is taken.
-
-`run-epoch --download-workers N` (default 16) sets the number of parallel threads used to
-download, SHA-256 verify and stage miner adapters from the private submissions bucket in
-`close_and_publish`, and to validate adapters before scoring. Published refs, rejections
-and SQLite verification records keep exact commitment order.
-
-```
-teutonic-validator --state-db /root/state/validator_state.db run-epoch --epoch 0 \
-  --base-checkpoint /root/m1/checkpoints/epoch_0000 \
-  --eval-server-url http://127.0.0.1:8000,http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003,http://127.0.0.1:8004,http://127.0.0.1:8005,http://127.0.0.1:8006,http://127.0.0.1:8007 \
-  --download-workers 16
-```
-Operator overrides: `--eval-seed-block N` (must be >= close_block); `--eval-seed S` is for
-offline/dry-run testing only and requires `--dry-run`.

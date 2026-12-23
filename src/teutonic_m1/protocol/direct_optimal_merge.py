@@ -262,6 +262,7 @@ def optimize_merge_weights_direct(
     clock: Callable[[], float] = time.monotonic,
     progress: Any = None,
     on_progress: Optional[Callable[[], Any]] = None,
+    on_provisional_ready: Optional[Callable[[dict[int, float], float], Any]] = None,
 ) -> OptimalMergeOptimizationResult:
     """Directly minimize L(W + sum_i alpha_i * dW_i) over alpha_i in [0, max_alpha].
 
@@ -326,6 +327,19 @@ def optimize_merge_weights_direct(
                 best_loss = loss_v
                 best_per_seq = per_seq_v
                 alpha[u0] = float(v)
+        if (
+            on_provisional_ready is not None
+            and any(float(w) > _ZERO_TOL for w in alpha.values())
+            and math.isfinite(best_loss)
+            and best_loss < base_loss
+        ):
+            try:
+                on_provisional_ready(
+                    {int(u): float(w) for u, w in alpha.items() if float(w) > _ZERO_TOL},
+                    float(best_loss),
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[validator] WARNING: on_provisional_ready callback failed: {exc}", flush=True)
         return OptimalMergeOptimizationResult(
             weights=alpha,
             optimal_loss=best_loss,
@@ -376,6 +390,20 @@ def optimize_merge_weights_direct(
             best_loss = loss_c
             best_per_seq = per_seq_c
             alpha = dict(warm_alphas[idx])
+
+    if (
+        on_provisional_ready is not None
+        and any(float(w) > _ZERO_TOL for w in alpha.values())
+        and math.isfinite(best_loss)
+        and best_loss < base_loss
+    ):
+        try:
+            on_provisional_ready(
+                {int(u): float(w) for u, w in alpha.items() if float(w) > _ZERO_TOL},
+                float(best_loss),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[validator] WARNING: on_provisional_ready callback failed: {exc}", flush=True)
 
     sweeps_completed = 0
     converged = False
@@ -555,6 +583,7 @@ def run_direct_optimal_merge_epoch(
     min_improvement: float = DEFAULT_MIN_IMPROVEMENT,
     standalone_prefilter_fn: Optional[Callable[..., dict[str, Any]]] = None,
     eval_passes_parallel_fn: Optional[Callable[..., dict[Any, list[float]]]] = None,
+    on_provisional_ready: Optional[Callable[[dict[int, float], float], Any]] = None,
 ) -> tuple[DirectOptimalEpochResult, dict[str, Any], list[float], dict[int, list[float]]]:
     """Run the full 3-stage Direct Optimal-Weight Merge scoring pipeline for one epoch.
 
@@ -645,6 +674,7 @@ def run_direct_optimal_merge_epoch(
         clock=clock,
         progress=progress,
         on_progress=on_progress,
+        on_provisional_ready=on_provisional_ready,
     )
 
     active_refs = [r for r in valid_refs if opt.weights.get(int(r.uid), 0.0) > _ZERO_TOL]

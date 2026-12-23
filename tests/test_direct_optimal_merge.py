@@ -346,12 +346,12 @@ def test_cli_run_epoch_end_to_end_direct_optimal_merge_no_cancellation(
     assert float(opt_w["2"]) == pytest.approx(0.5, abs=0.15)
     assert "3" not in opt_w
 
-    # Verify merge_loras received alpha* (not uniform 1/M)
+    # Verify merge_loras received blended epoch LoRAs (provisional + optional correction) at weight 1.0
+    assert record["optimal_merge"]["blended_lora_mode"] is True
     assert len(captured_merge) == 1
-    merged_by_uid = {int(Path(str(p)).name.split("_")[1]): float(w) for p, w in captured_merge[0]}
-    assert merged_by_uid[1] == pytest.approx(float(opt_w["1"]), abs=1e-6)
-    assert merged_by_uid[2] == pytest.approx(float(opt_w["2"]), abs=1e-6)
-    assert 3 not in merged_by_uid
+    assert len(captured_merge[0]) >= 1
+    assert all(float(w) == pytest.approx(1.0) for _, w in captured_merge[0])
+    assert all(Path(str(p)).name in ("provisional", "correction", "merged") for p, _ in captured_merge[0])
 
     # Verify state_db scores & dashboard rendering
     with ValidatorStateStore(db_path) as db:

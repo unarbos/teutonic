@@ -370,7 +370,11 @@ def build_epoch_publication(
         sc = scores.get(uid, {})
         ver = sub.get("verification_status")
         mrow = manifest_rows.get(uid)
-        lora_url = (mrow or {}).get("public_url") or store.public_url(published_submission_key(ep, uid))
+        submissions_are_public = (sub_manifest or {}).get("submissions_public", True)
+        if submissions_are_public is False:
+            lora_url = (mrow or {}).get("public_url")
+        else:
+            lora_url = (mrow or {}).get("public_url") or store.public_url(published_submission_key(ep, uid))
         norm_w = sc.get("normalized_weight")
         if merge_manifest is not None:
             merged: Optional[bool] = uid in merged_weights
@@ -585,6 +589,10 @@ def build_epoch_publication(
         "merged_uids": sorted(int(m["uid"]) for m in miners_out if m.get("merged")),
         "artifacts": links,
         "merge_manifest_url": links["merge_manifest_url"] if merge_manifest is not None else None,
+        "submissions_public": (sub_manifest or {}).get("submissions_public", True),
+        "submissions_embargo_epochs": (sub_manifest or {}).get("submissions_embargo_epochs", 0),
+        "submissions_public_after_epoch": (sub_manifest or {}).get("submissions_public_after_epoch"),
+        "blended_loras": (merge_manifest or {}).get("blended_loras") or [],
         "rolling_weights": rolling,
         "weights_tx_hash": weights_payload["tx_hash"],
         "weights_submitted_block": weights_payload["submitted_block"],

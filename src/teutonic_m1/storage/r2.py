@@ -94,6 +94,31 @@ def published_live_scores_key(epoch: int) -> str:
     return f"{published_prefix(epoch)}/live_scores.json"
 
 
+def published_provisional_lora_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/provisional_lora.safetensors"
+
+
+def published_correction_lora_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/correction_lora.safetensors"
+
+
+def published_merged_lora_key(epoch: int) -> str:
+    return f"{published_prefix(epoch)}/merged_lora.safetensors"
+
+
+PROVISIONAL_LORA_KEYS = (
+    "provisional_epoch",
+    "provisional_base_epoch",
+    "provisional_lora_key",
+    "provisional_lora_url",
+    "provisional_lora_sha256",
+    "provisional_lora_bytes",
+    "provisional_lora_rank",
+    "provisional_loss",
+    "provisional_updated_at_utc",
+)
+
+
 def presigned_prefix(epoch: int) -> str:
     if epoch < 0:
         raise ValueError(f"epoch must be >= 0, got {epoch}")
@@ -532,6 +557,8 @@ class R2ArtifactStore:
         full_snapshot_available: bool = False,
         max_workers: int = 4,
         extra_manifest: Optional[dict[str, Any]] = None,
+        blended_loras: Optional[list[dict[str, Any]]] = None,
+        upload_winning_deltas: bool = True,
     ) -> dict[str, Any]:
         """Publish lightweight LoRA-chain artifacts for an epoch (winning deltas, merge_manifest.json,
         and updated published/chain_index.json) without uploading the full base checkpoint."""
@@ -548,7 +575,11 @@ class R2ArtifactStore:
             uid = int(d["uid"])
             hotkey = str(d.get("hotkey") or "")
             weight = float(d["weight"])
-            obj_key = str(d.get("object_key") or published_delta_key(ep, uid))
+            obj_key: Optional[str] = (
+                str(d.get("object_key") or published_delta_key(ep, uid))
+                if upload_winning_deltas
+                else None
+            )
             local_path = d.get("local_path")
             sha = d.get("sha256")
             if local_path is not None:
@@ -557,19 +588,52 @@ class R2ArtifactStore:
                     raise FileNotFoundError(f"Winning delta file not found: {lp}")
                 if not sha:
                     sha = sha256_file(lp)
-                upload_tasks.append((lp, obj_key))
+                if upload_winning_deltas and obj_key is not None:
+                    upload_tasks.append((lp, obj_key))
             if not sha:
                 raise ValueError(f"sha256 is required for winning delta uid={uid}")
             entry: dict[str, Any] = {
                 "uid": uid,
                 "hotkey": hotkey,
                 "object_key": obj_key,
+                "public_url": self.public_url(obj_key) if obj_key is not None else None,
                 "sha256": str(sha),
                 "weight": weight,
             }
             if d.get("pay_weight") is not None:
                 entry["pay_weight"] = float(d["pay_weight"])
             manifest_deltas.append(entry)
+
+        manifest_blended: list[dict[str, Any]] = []
+        if blended_loras:
+            for b in blended_loras:
+                role = str(b.get("role") or "merged")
+                b_key = str(b["object_key"])
+                b_local = b.get("local_path")
+                b_sha = b.get("sha256")
+                b_bytes = b.get("bytes")
+                if b_local is not None:
+                    blp = Path(b_local)
+                    if not blp.is_file():
+                        raise FileNotFoundError(f"Blended LoRA file not found ({role}): {blp}")
+                    if not b_sha:
+                        b_sha = sha256_file(blp)
+                    if b_bytes is None:
+                        b_bytes = int(blp.stat().st_size)
+                    upload_tasks.append((blp, b_key))
+                if not b_sha:
+                    raise ValueError(f"sha256 is required for blended LoRA role={role}")
+                manifest_blended.append(
+                    {
+                        "role": role,
+                        "object_key": b_key,
+                        "url": self.public_url(b_key),
+                        "sha256": str(b_sha),
+                        "bytes": None if b_bytes is None else int(b_bytes),
+                        "rank": None if b.get("rank") is None else int(b["rank"]),
+                        "weight": float(b.get("weight", 1.0)),
+                    }
+                )
 
         if upload_tasks:
             def _up_delta(item: tuple[Path, str]) -> str:
@@ -599,6 +663,8 @@ class R2ArtifactStore:
             "base_sha256_after": str(merged_checkpoint_sha256),
             "merged_lora_sha256": merged_lora_sha256,
             "winning_deltas": manifest_deltas,
+            "blended_loras": manifest_blended,
+            "blended_lora_mode": bool(manifest_blended),
             "full_snapshot_available": bool(full_snapshot_available),
             "updated_at_utc": now_utc,
         }
@@ -625,6 +691,7 @@ class R2ArtifactStore:
             "merge_manifest_key": mm_key,
             "merge_manifest_url": mm_url,
             "winning_uids": [d["uid"] for d in manifest_deltas],
+            "blended_lora_mode": bool(manifest_blended),
             "full_snapshot_available": bool(full_snapshot_available),
         }
         for _k, _v in _prev_links.items():
@@ -848,13 +915,21 @@ class R2ArtifactStore:
         close_block: Optional[int] = None,
         base_checkpoint_sha256: Optional[str] = None,
         max_workers: int = 8,
+        embargo_epochs: int = 0,
+        released_at_epoch: Optional[int] = None,
+        original_embargo_epochs: Optional[int] = None,
+        original_public_after_epoch: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Immediately publish all verified submitted LoRAs for an epoch to public R2.
+        """Publish epoch submissions metadata (and raw files when embargo_epochs <= 0) to public R2.
 
-        Uploads each adapter to published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors
-        and writes published/epoch_{e:04d}/submissions_manifest.json.
+        When embargo_epochs > 0, individual miner safetensors remain private in the submissions
+        bucket for embargo_epochs epochs; only metadata + SHA-256 hashes are written to
+        published/epoch_{e:04d}/submissions_manifest.json with submissions_public: False
+        and public_url: None until delayed archival release at epoch e + embargo_epochs.
         """
         ep = int(epoch)
+        embargo = max(0, int(embargo_epochs))
+        is_embargoed = embargo > 0
         now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ordered = sorted(submissions, key=lambda d: int(d["uid"]))
         upload_tasks: list[tuple[Path, str]] = []
@@ -862,7 +937,7 @@ class R2ArtifactStore:
 
         for item in ordered:
             uid = int(item["uid"])
-            obj_key = published_submission_key(ep, uid)
+            obj_key: Optional[str] = None if is_embargoed else published_submission_key(ep, uid)
             local_path = item.get("local_path")
             sha = item.get("sha256")
             if local_path is not None:
@@ -871,7 +946,8 @@ class R2ArtifactStore:
                     raise FileNotFoundError(f"Submission file not found for uid={uid}: {lp}")
                 if not sha:
                     sha = sha256_file(lp)
-                upload_tasks.append((lp, obj_key))
+                if not is_embargoed and obj_key is not None:
+                    upload_tasks.append((lp, obj_key))
             size_bytes = item.get("size_bytes")
             if size_bytes is None and local_path is not None and Path(local_path).is_file():
                 size_bytes = Path(local_path).stat().st_size
@@ -880,7 +956,7 @@ class R2ArtifactStore:
                     "uid": uid,
                     "hotkey": str(item.get("hotkey") or ""),
                     "object_key": obj_key,
-                    "public_url": self.public_url(obj_key),
+                    "public_url": None if obj_key is None else self.public_url(obj_key),
                     "sha256": str(sha or ""),
                     "commit_block": None if item.get("commit_block") is None else int(item["commit_block"]),
                     "size_bytes": None if size_bytes is None else int(size_bytes),
@@ -901,15 +977,27 @@ class R2ArtifactStore:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(upload_tasks)))) as ex:
                 list(ex.map(_up, upload_tasks))
 
+        eff_embargo = embargo if is_embargoed else (
+            int(original_embargo_epochs) if original_embargo_epochs is not None else 0
+        )
+        eff_public_after = (ep + embargo) if is_embargoed else (
+            int(original_public_after_epoch) if original_public_after_epoch is not None else ep
+        )
         manifest: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "epoch": ep,
             "close_block": None if close_block is None else int(close_block),
             "base_checkpoint_sha256": base_checkpoint_sha256,
+            "submissions_public": not is_embargoed,
+            "submissions_embargo_epochs": eff_embargo,
+            "submissions_public_after_epoch": eff_public_after,
             "published_at_utc": now_utc,
             "count": len(manifest_rows),
             "submissions": manifest_rows,
         }
+        if released_at_epoch is not None:
+            manifest["submissions_released_at_epoch"] = int(released_at_epoch)
+            manifest["submissions_released_at_utc"] = now_utc
         m_key = published_submissions_manifest_key(ep)
         m_url = self.upload_json(m_key, manifest, cache_control="no-cache, must-revalidate")
         return {
@@ -928,6 +1016,65 @@ class R2ArtifactStore:
         key = published_live_scores_key(ep)
         url = self.upload_json(key, payload, cache_control="no-cache, must-revalidate")
         return {"live_scores_key": key, "live_scores_url": url}
+
+    def publish_provisional_lora(
+        self,
+        *,
+        epoch: int,
+        local_path: Union[str, Path],
+        sha256: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        rank: Optional[int] = None,
+        provisional_loss: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Upload provisional_lora.safetensors and advertise it on latest.json without
+        overwriting the finalized current_epoch or checkpoint_sha256."""
+        ep = int(epoch)
+        lp = Path(local_path)
+        if not lp.is_file():
+            raise FileNotFoundError(f"Provisional LoRA file not found: {lp}")
+        sha = str(sha256 or sha256_file(lp))
+        nbytes = int(size_bytes if size_bytes is not None else lp.stat().st_size)
+        obj_key = published_provisional_lora_key(ep)
+        url = self.upload_file(
+            lp,
+            obj_key,
+            content_type="application/octet-stream",
+            cache_control="public, max-age=31536000, immutable",
+            skip_if_same_size=True,
+        )
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        existing = self.get_json("latest.json") or {}
+        existing.update(
+            {
+                "provisional_epoch": ep,
+                "provisional_base_epoch": ep,
+                "provisional_lora_key": obj_key,
+                "provisional_lora_url": url,
+                "provisional_lora_sha256": sha,
+                "provisional_lora_bytes": nbytes,
+                "provisional_lora_rank": None if rank is None else int(rank),
+                "provisional_loss": None if provisional_loss is None else float(provisional_loss),
+                "provisional_updated_at_utc": now_utc,
+                "updated_at_utc": now_utc,
+            }
+        )
+        self.upload_json("latest.json", existing, cache_control="no-cache, must-revalidate")
+        try:
+            self.upload_json("published/latest.json", existing, cache_control="no-cache, must-revalidate")
+        except Exception:
+            pass
+        return {
+            "role": "provisional",
+            "provisional_epoch": ep,
+            "provisional_base_epoch": ep,
+            "object_key": obj_key,
+            "url": url,
+            "sha256": sha,
+            "bytes": nbytes,
+            "rank": None if rank is None else int(rank),
+            "provisional_loss": None if provisional_loss is None else float(provisional_loss),
+        }
 
     def publish_submission_window(
         self,
@@ -1032,6 +1179,7 @@ class R2ArtifactStore:
         mecid: int = 0,
         channel: int = 1,
         extra: Optional[dict[str, Any]] = None,
+        clear_provisional: bool = False,
     ) -> dict[str, Any]:
         """Write latest.json pointer at the root of the R2 model bucket."""
         prefix = checkpoint_prefix(current_epoch)
@@ -1072,6 +1220,16 @@ class R2ArtifactStore:
         ) + SUBMISSION_WINDOW_KEYS:
             if _k in _prev and _k not in payload:
                 payload[_k] = _prev[_k]
+        # Carry provisional pointer only if it is for current_epoch or newer and not explicitly cleared.
+        if not clear_provisional:
+            _pe = _prev.get("provisional_epoch")
+            if _pe is not None and int(_pe) >= int(current_epoch):
+                for _k in PROVISIONAL_LORA_KEYS:
+                    if _k in _prev and _k not in payload:
+                        payload[_k] = _prev[_k]
+        else:
+            for _k in PROVISIONAL_LORA_KEYS:
+                payload.pop(_k, None)
         # Never carry a window that belongs to a different submission epoch.
         _se = payload.get("submission_epoch")
         _we = payload.get("submission_window_epoch")
@@ -1398,6 +1556,7 @@ def sync_checkpoint(
     verify_sha256: bool = True,
     timeout: int = 120,
     merge_device: str = "auto",
+    include_provisional: bool = False,
 ) -> dict[str, Any]:
     """Sync a miner to `target_epoch` (default: latest) using LoRA-chain replay when possible.
 
@@ -1436,17 +1595,60 @@ def sync_checkpoint(
     ep = int(target_epoch if target_epoch is not None else chain_index["current_epoch"])
     target_sha = _expected_epoch_weight_sha(chain_index, ep)
 
+    def _maybe_apply_provisional(sync_result: dict[str, Any]) -> dict[str, Any]:
+        if not include_provisional:
+            return sync_result
+        latest = fetch_latest_manifest(base_url, timeout=min(timeout, 30))
+        prov_ep = latest.get("provisional_epoch")
+        prov_key = latest.get("provisional_lora_key")
+        if prov_ep is None or not prov_key or int(prov_ep) != int(ep):
+            sync_result["provisional_applied"] = False
+            return sync_result
+        prov_sha = latest.get("provisional_lora_sha256")
+        prov_tmp = Path(tempfile.mkdtemp(prefix=f".prov_ep{ep:04d}_", dir=str(dest.parent)))
+        try:
+            prov_dir = prov_tmp / "provisional"
+            prov_file = prov_dir / "adapter_model.safetensors"
+            download_file_with_resume(
+                f"{base_url.rstrip('/')}/{str(prov_key).lstrip('/')}",
+                prov_file,
+                expected_sha256=str(prov_sha) if (verify_sha256 and prov_sha) else None,
+                timeout=timeout,
+            )
+            merged_out = prov_tmp / "merged_provisional"
+            merged_prov = merge_loras(
+                dest,
+                [(str(prov_dir), 1.0)],
+                merged_out,
+                epoch=ep,
+                device=merge_device,
+                base_sha256_before=sync_result["checkpoint_sha256"],
+            )
+            shutil.rmtree(dest)
+            shutil.move(str(merged_out), str(dest))
+            sync_result = dict(sync_result)
+            sync_result["provisional_applied"] = True
+            sync_result["provisional_epoch"] = int(prov_ep)
+            sync_result["provisional_lora_sha256"] = str(prov_sha or "")
+            sync_result["base_checkpoint_sha256"] = sync_result["checkpoint_sha256"]
+            sync_result["checkpoint_sha256"] = merged_prov.base_sha256_after
+            return sync_result
+        finally:
+            shutil.rmtree(prov_tmp, ignore_errors=True)
+
     # Fast path: dest already contains verified target checkpoint
     if dest.is_dir() and list(dest.glob("*.safetensors")) and target_sha is not None:
         if weight_sha256(dest) == target_sha:
-            return {
-                "epoch": ep,
-                "dest": str(dest),
-                "checkpoint_sha256": target_sha,
-                "sync_mode": "already-synced",
-                "start_epoch": ep,
-                "replayed_epochs": [],
-            }
+            return _maybe_apply_provisional(
+                {
+                    "epoch": ep,
+                    "dest": str(dest),
+                    "checkpoint_sha256": target_sha,
+                    "sync_mode": "already-synced",
+                    "start_epoch": ep,
+                    "replayed_epochs": [],
+                }
+            )
 
     # Build candidate local directories from highest epoch k <= ep downwards
     cand_by_epoch: dict[int, list[Path]] = {}
@@ -1544,14 +1746,16 @@ def sync_checkpoint(
                 if dest.exists():
                     shutil.rmtree(dest)
                 shutil.copytree(current_dir, dest)
-            return {
-                "epoch": ep,
-                "dest": str(dest),
-                "checkpoint_sha256": current_sha,
-                "sync_mode": "already-synced",
-                "start_epoch": start_epoch,
-                "replayed_epochs": [],
-            }
+            return _maybe_apply_provisional(
+                {
+                    "epoch": ep,
+                    "dest": str(dest),
+                    "checkpoint_sha256": current_sha,
+                    "sync_mode": "already-synced",
+                    "start_epoch": start_epoch,
+                    "replayed_epochs": [],
+                }
+            )
 
         # Replay LoRA-chain for epochs start_epoch .. ep - 1
         replayed: list[int] = []
@@ -1565,21 +1769,37 @@ def sync_checkpoint(
                     f"local={current_sha} != manifest={exp_parent}"
                 )
 
-            deltas = sorted(mm.get("winning_deltas", []), key=lambda d: int(d["uid"]))
+            blended_entries = mm.get("blended_loras") or []
             weighted_adapters: list[tuple[str, float]] = []
-            for d in deltas:
-                uid = int(d["uid"])
-                obj_key = str(d["object_key"]).lstrip("/")
-                exp_delta_sha = str(d["sha256"]) if verify_sha256 else None
-                adapter_dir = tmp_root / "loras" / f"epoch_{step_ep:04d}" / f"uid_{uid:04d}"
-                adapter_file = adapter_dir / "adapter_model.safetensors"
-                download_file_with_resume(
-                    f"{base_clean}/{obj_key}",
-                    adapter_file,
-                    expected_sha256=exp_delta_sha,
-                    timeout=timeout,
-                )
-                weighted_adapters.append((str(adapter_dir), float(d["weight"])))
+            if blended_entries:
+                for idx_b, b in enumerate(blended_entries):
+                    role = str(b.get("role") or f"blended_{idx_b}")
+                    obj_key = str(b["object_key"]).lstrip("/")
+                    exp_b_sha = str(b["sha256"]) if verify_sha256 else None
+                    adapter_dir = tmp_root / "loras" / f"epoch_{step_ep:04d}" / f"blended_{idx_b:02d}_{role}"
+                    adapter_file = adapter_dir / "adapter_model.safetensors"
+                    download_file_with_resume(
+                        f"{base_clean}/{obj_key}",
+                        adapter_file,
+                        expected_sha256=exp_b_sha,
+                        timeout=timeout,
+                    )
+                    weighted_adapters.append((str(adapter_dir), float(b.get("weight", 1.0))))
+            else:
+                deltas = sorted(mm.get("winning_deltas", []), key=lambda d: int(d["uid"]))
+                for d in deltas:
+                    uid = int(d["uid"])
+                    obj_key = str(d["object_key"]).lstrip("/")
+                    exp_delta_sha = str(d["sha256"]) if verify_sha256 else None
+                    adapter_dir = tmp_root / "loras" / f"epoch_{step_ep:04d}" / f"uid_{uid:04d}"
+                    adapter_file = adapter_dir / "adapter_model.safetensors"
+                    download_file_with_resume(
+                        f"{base_clean}/{obj_key}",
+                        adapter_file,
+                        expected_sha256=exp_delta_sha,
+                        timeout=timeout,
+                    )
+                    weighted_adapters.append((str(adapter_dir), float(d["weight"])))
 
             is_final = (step_ep + 1) == ep
             step_out = (tmp_root / f"final_epoch_{ep:04d}") if (is_final and current_dir == dest) else (
@@ -1614,14 +1834,16 @@ def sync_checkpoint(
                 shutil.rmtree(dest)
             shutil.move(str(current_dir), str(dest))
 
-        return {
-            "epoch": ep,
-            "dest": str(dest),
-            "checkpoint_sha256": current_sha,
-            "sync_mode": "snapshot+lora-chain" if used_snapshot_download else "lora-chain",
-            "start_epoch": start_epoch,
-            "replayed_epochs": replayed,
-        }
+        return _maybe_apply_provisional(
+            {
+                "epoch": ep,
+                "dest": str(dest),
+                "checkpoint_sha256": current_sha,
+                "sync_mode": "snapshot+lora-chain" if used_snapshot_download else "lora-chain",
+                "start_epoch": start_epoch,
+                "replayed_epochs": replayed,
+            }
+        )
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -1979,3 +2201,164 @@ def upload_adapter_via_presigned_url(
             f"Pre-signed R2 PUT failed with HTTP {resp.status_code}: {resp.text[:300]}"
         )
     return digest
+
+
+def release_embargoed_submissions(
+    *,
+    current_epoch: int,
+    embargo_epochs: int,
+    public_store: Any,
+    submissions_store: Any = None,
+    state_db: Any = None,
+    work_dir: Optional[Union[str, Path]] = None,
+    candidate_epochs: Optional[list[int]] = None,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Automatically release individual miner submissions whose privacy embargo has expired."""
+    import shutil
+    import tempfile
+
+    cur_ep = int(current_epoch)
+    emb = max(0, int(embargo_epochs))
+    cutoff = cur_ep - emb
+
+    epochs_to_check: set[int] = set()
+    if candidate_epochs is not None:
+        for e in candidate_epochs:
+            if int(e) <= cutoff and int(e) >= 0:
+                epochs_to_check.add(int(e))
+    elif state_db is not None:
+        try:
+            from teutonic_m1.storage.publication import db_epoch_list
+
+            for e in db_epoch_list(state_db):
+                if int(e) <= cutoff and int(e) >= 0:
+                    epochs_to_check.add(int(e))
+        except Exception:  # noqa: BLE001
+            pass
+    if cutoff >= 0:
+        epochs_to_check.add(cutoff)
+
+    released: list[int] = []
+    skipped: list[int] = []
+    errors: dict[int, str] = {}
+
+    for ep in sorted(epochs_to_check):
+        try:
+            manifest = public_store.get_json(published_submissions_manifest_key(ep))
+            if not isinstance(manifest, dict):
+                skipped.append(ep)
+                continue
+            if manifest.get("submissions_public") is not False:
+                skipped.append(ep)
+                continue
+            pub_after = manifest.get("submissions_public_after_epoch")
+            if pub_after is not None and int(pub_after) > cur_ep:
+                skipped.append(ep)
+                continue
+
+            db_subs: dict[int, dict[str, Any]] = {}
+            if state_db is not None:
+                try:
+                    for row in state_db.list_submissions(ep):
+                        db_subs[int(row["uid"])] = dict(row)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            manifest_rows = list(manifest.get("submissions") or [])
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f".release_embargo_ep{ep:04d}_"))
+            try:
+                release_payload: list[dict[str, Any]] = []
+                for row in manifest_rows:
+                    uid = int(row["uid"])
+                    hotkey = str(row.get("hotkey") or "")
+                    exp_sha = str(row.get("sha256") or "")
+                    db_row = db_subs.get(uid) or {}
+                    if not hotkey and db_row.get("hotkey"):
+                        hotkey = str(db_row["hotkey"])
+
+                    resolved_path: Optional[Path] = None
+                    cand_paths: list[Path] = []
+                    if db_row.get("local_path"):
+                        lp = Path(str(db_row["local_path"]))
+                        cand_paths.append(lp if lp.is_file() else (lp / "adapter_model.safetensors"))
+                    if work_dir is not None:
+                        wroot = Path(work_dir)
+                        cand_paths.append(wroot / "submissions" / f"epoch_{ep:04d}" / f"uid_{uid:04d}" / "adapter_model.safetensors")
+                        cand_paths.append(wroot / "submissions" / f"epoch_{ep:04d}" / f"uid_{uid:04d}.safetensors")
+                    for cp in cand_paths:
+                        if cp.is_file():
+                            if not exp_sha or sha256_file(cp) == exp_sha:
+                                resolved_path = cp
+                                break
+
+                    if resolved_path is None and submissions_store is not None:
+                        priv_key = db_row.get("object_key") or (
+                            submission_object_key(ep, uid, hotkey) if hotkey else None
+                        )
+                        if priv_key:
+                            dl_path = tmp_dir / f"uid_{uid:04d}.safetensors"
+                            submissions_store.download_submission(
+                                str(priv_key),
+                                dl_path,
+                                expected_sha256=exp_sha or None,
+                            )
+                            resolved_path = dl_path
+
+                    if resolved_path is None:
+                        raise FileNotFoundError(
+                            f"Could not locate private submission for epoch={ep} uid={uid}"
+                        )
+
+                    release_payload.append(
+                        {
+                            "uid": uid,
+                            "hotkey": hotkey,
+                            "local_path": str(resolved_path),
+                            "sha256": exp_sha or sha256_file(resolved_path),
+                            "commit_block": row.get("commit_block"),
+                            "size_bytes": int(resolved_path.stat().st_size),
+                        }
+                    )
+
+                public_store.publish_epoch_submissions(
+                    epoch=ep,
+                    submissions=release_payload,
+                    close_block=manifest.get("close_block"),
+                    base_checkpoint_sha256=manifest.get("base_checkpoint_sha256"),
+                    max_workers=max_workers,
+                    embargo_epochs=0,
+                    released_at_epoch=cur_ep,
+                    original_embargo_epochs=manifest.get("submissions_embargo_epochs"),
+                    original_public_after_epoch=manifest.get("submissions_public_after_epoch"),
+                )
+
+                eval_res_key = f"{published_prefix(ep)}/eval_results.json"
+                eval_res = public_store.get_json(eval_res_key)
+                if isinstance(eval_res, dict):
+                    eval_res["submissions_public"] = True
+                    eval_res["submissions_released_at_epoch"] = cur_ep
+                    eval_res["submissions_released_at_utc"] = _dt.datetime.now(_dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+                    for m in eval_res.get("miners") or []:
+                        if isinstance(m, dict) and "uid" in m:
+                            m_uid = int(m["uid"])
+                            m["lora_url"] = public_store.public_url(published_submission_key(ep, m_uid))
+                    public_store.upload_json(
+                        eval_res_key,
+                        eval_res,
+                        cache_control="no-cache, must-revalidate",
+                    )
+
+                released.append(ep)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception as exc:  # noqa: BLE001
+            errors[ep] = str(exc)
+
+    return {
+        "released_epochs": released,
+        "skipped_epochs": skipped,
+        "errors": errors,
+    }
