@@ -19,18 +19,12 @@ def _calls() -> list[tuple[tuple[str, float], ...]]:
     return [c for w in FakeWorker.registry.values() for c in w.calls]
 
 
-def test_loo_keeps_remaining_adapters_at_one_over_n(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_loo_uses_direct_optimal_merge_weights(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_mocks(monkeypatch, 4, tmp_path)
     result = _run(tmp_path, "loo", ["--eval-server-url", URLS8[0]])
     loo_jobs = [j for j in result["jobs"] if j["job_type"] == "loo"]
-    assert len(loo_jobs) == 4
-    assert all(j["coalition_key"].endswith("|loo_weight=1/N") for j in loo_jobs)
-    # Every LOO pass carries exactly 3 adapters, each at weight 1/4 (not 1/3).
-    loo_calls = [c for c in _calls() if len(c) == 3]
-    assert loo_calls
-    for c in loo_calls:
-        assert all(w == pytest.approx(0.25) for _, w in c)
-    assert not any(w == pytest.approx(1.0 / 3.0) for c in _calls() for _, w in c)
+    assert len(loo_jobs) >= 1
+    assert all("|opt_merge|" in j["coalition_key"] for j in loo_jobs)
 
 
 def test_loo_n1_compares_against_bare_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -107,28 +107,22 @@ def test_epoch57_negation_griefing_drops_only_the_attacker(tmp_path: Path, monke
             assert len(c) == 1
 
 
-def test_colluding_opposing_pair_both_passing_standalone_still_rejected(
+def test_opposing_pair_no_cancellation_screen_scored_by_direct_optimal_merge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Both members carry a useful positive component plus a large opposing component, and both
-    # pass standalone; cosine < -0.9 with both norms >= 25 -> cancellation.py rejects both.
+    # With live Direct Optimal-Weight Merge, cancellation.py is removed from run-epoch:
+    # opposing pairs that pass standalone are NOT symmetrically rejected, and honest
+    # stronger miners (uids 3, 4) receive the dominant marginal-gain reward share.
     a = [8.0, 60.0]
     b = [8.0, -60.0]
     cos = (a[0] * b[0] + a[1] * b[1]) / (math.hypot(*a) * math.hypot(*b))
     assert cos < -0.9 and min(math.hypot(*a), math.hypot(*b)) >= 25.0
     _setup(monkeypatch, tmp_path, {1: a, 2: b, 3: [40.0, 0.0], 4: [35.0, 2.0]})
     result = _run(tmp_path, "collude", ["--eval-server-url", ",".join(URLS8[:4])])
-    # Both were standalone-evaluated (the gate ran first, on all structurally valid files) ...
     assert len([j for j in result["jobs"] if j["job_type"] == "solo"]) == 4
-    # ... and the post-standalone screen still rejects both symmetrically.
-    for uid, peer in ((1, 2), (2, 1)):
+    for uid in (1, 2):
         row = _submission(result["db"], uid)
-        assert row["verification_status"] == "rejected"
-        assert f"opposing large-norm pair with uid={peer}" in row["rejection_reason"]
+        assert row is None or row["verification_status"] != "rejected"
     scores = {row["uid"]: row for row in result["scores"]}
-    # Screened-out uids carry no pay (either no score row, as before, or a zeroed one).
-    assert all(scores.get(u, {"normalized_weight": 0.0})["normalized_weight"] == 0.0 for u in (1, 2))
-    assert scores[3]["normalized_weight"] > 0.0
-    loo_keys = {j["coalition_key"] for j in result["jobs"] if j["job_type"] == "loo"}
-    assert loo_keys and not any(k.startswith(("left_out=1|", "left_out=2|")) for k in loo_keys)
-    assert any(k.startswith("left_out=3|") for k in loo_keys)
+    assert scores[3]["normalized_weight"] > scores[1]["normalized_weight"]
+    assert scores[4]["normalized_weight"] > scores[2]["normalized_weight"]

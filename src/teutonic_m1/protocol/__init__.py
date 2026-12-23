@@ -31,6 +31,15 @@ from teutonic_m1.protocol.merge import (
     checkpoint_sha256,
     merge_loras,
 )
+from teutonic_m1.protocol.direct_optimal_merge import (
+    DirectOptimalEpochResult,
+    DirectOptimalMinerResult,
+    OptimalMergeOptimizationResult,
+    SCORING_MODE_DIRECT_OPTIMAL_MERGE,
+    optimize_merge_weights_direct,
+    run_direct_optimal_merge_epoch,
+    score_direct_optimal_merge,
+)
 from teutonic_m1.protocol.optimal_merge import (
     OptimalMergeResult,
     compare_live_vs_shadow,

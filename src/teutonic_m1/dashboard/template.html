@@ -134,7 +134,7 @@ tr:hover small{color:inherit}
       <img src="favicon.png" alt="Teuton" class="logo">
       <h1>Teutonic</h1>
       <div class="hero-links">
-        <span>MECHANISM {{MECH_ID}} / PARALLEL LORA PRE-TRAINING</span>
+        <span id="scoring-badge">MECHANISM {{MECH_ID}} / DIRECT OPTIMAL-WEIGHT MERGE</span>
         <span>BASE CHECKPOINT <span class="model-revision">@ <a id="base" href="{{DATA_URL}}">--</a></span></span>
         <span id="current">EPOCH -- / K --</span>
       </div>
@@ -143,7 +143,7 @@ tr:hover small{color:inherit}
     <dl class="weight-grid">
       <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
       <div><dt id="quorum-label">WINDOW COMMITS</dt><dd id="quorum">--</dd></div>
-      <div><dt>COALITION LOSS</dt><dd id="loss">--</dd></div>
+      <div><dt>MERGED LOSS</dt><dd id="loss">--</dd></div>
       <div><dt>TOTAL Δ LOSS</dt><dd id="delta">--</dd></div>
       <div><dt>MERGED LORAS</dt><dd id="merged">--</dd></div>
       <div><dt>REJECTED</dt><dd id="poison">--</dd></div>
@@ -156,7 +156,7 @@ tr:hover small{color:inherit}
         <div id="mini-loss-tip" hidden></div>
       </div>
       <div class="table-wrap" id="epochs">
-        <table><thead><tr><th>Epoch</th><th>Status</th><th>Coalition loss</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
+        <table><thead><tr><th>Epoch</th><th>Status</th><th>Merged / Coalition loss</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
         <tbody id="series"></tbody></table>
       </div>
     </section>
@@ -170,11 +170,11 @@ tr:hover small{color:inherit}
       </div>
     </section>
     <section id="eval-section">
-      <div class="section-heading"><h2>LOO EVALUATIONS</h2><span id="eval-label"></span></div>
-      <div id="eval-progress" role="progressbar" aria-label="Leave-one-out evaluation progress"><div></div></div>
+      <div class="section-heading"><h2 id="eval-heading">OPTIMAL-WEIGHT MERGE EVALUATIONS</h2><span id="eval-label"></span></div>
+      <div id="eval-progress" role="progressbar" aria-label="Evaluation progress"><div></div></div>
       <div id="eval-meta"></div>
       <div class="table-wrap" id="live-eval-wrap" hidden>
-        <table><thead><tr><th>UID</th><th>LOO Loss</th><th>LOO Gain (Δ)</th><th>Marginal LCB</th><th>Provisional Weight</th><th>Projected Merge</th></tr></thead>
+        <table><thead><tr><th>UID</th><th title="Optimal non-negative merge weight α* from min_{α≥0} L(W + Σ α_i Δ_i)">Merge Weight (α*)</th><th title="Loss when leaving this miner out at α*: L(α_{-i})">LOO Loss (α<sub>−i</sub>)</th><th title="Marginal loss improvement: max(0, L(α_{-i}) − L(α*))">Marginal Gain (Δ)</th><th>Provisional Share</th><th>Projected Merge</th></tr></thead>
         <tbody id="live-eval-body"></tbody></table>
       </div>
     </section>
@@ -202,9 +202,9 @@ tr:hover small{color:inherit}
             <th data-key="uid"><button>UID</button></th>
             <th data-key="commitment"><button>COMMITMENT</button></th>
             <th data-key="status"><button>STATUS</button></th>
-            <th data-key="loo_loss"><button>LOO LOSS</button></th>
-            <th data-key="delta_vs_base"><button title="loo_loss − coalition_loss; positive = the miner lowers loss">LOO GAIN (Δ)</button></th>
-            <th data-key="marginal_lcb"><button>MARGINAL LCB</button></th>
+            <th data-key="loo_loss"><button title="Loss when leaving this miner out: L(α_{-i}) for optimal merge, or L(S\{i}) for historical LOO epochs">LOO LOSS</button></th>
+            <th data-key="delta_vs_base"><button title="Marginal loss improvement L(α_{-i}) − L(α*) (or historical LOO gain); positive = lowers loss">MARGINAL GAIN (Δ)</button></th>
+            <th data-key="marginal_lcb"><button title="Optimal merge weight α* (direct optimal-weight merge) or Marginal LCB (historical LOO epochs)">WEIGHT (α*) / LCB</button></th>
             <th data-key="reward_pct"><button>REWARD SHARE</button></th>
           </tr></thead>
           <tbody id="history"></tbody>
@@ -308,8 +308,13 @@ function historyTable() {
       status.append(reason);
     }
     cell(tr,fixed(r.loo_loss ?? r.individual_loss));
-    cell(tr,signed(r.delta_vs_base),gainTone(r.delta_vs_base));
-    cell(tr,fixed(r.marginal_lcb ?? r.shapley));
+    const gainVal = r.marginal_gain ?? r.delta_vs_base;
+    cell(tr,signed(gainVal),gainTone(gainVal));
+    if (r.scoring_mode === "direct_optimal_merge" && r.optimal_merge_weight != null) {
+      cell(tr, "α=" + r.optimal_merge_weight.toFixed(4));
+    } else {
+      cell(tr,fixed(r.marginal_lcb ?? r.shapley));
+    }
     cell(tr,r.reward_pct == null ? (pendingEval ? "pending" : "--") : r.reward_pct.toFixed(2) + "%" + (r.provisional ? " prov." : ""));
   });
 }
@@ -390,7 +395,22 @@ function renderEval(e, p, liveEval, rollingWeights) {
   const items = [["Workers",workers],["Eval set",evalSet],["Status",label(status)],
     ["Active passes", status === "evaluating" ? (e.active_workers ?? 0) : 0],["Elapsed",fmtElapsed(liveEval ? liveEval.elapsed_s : e.elapsed_s)]];
   if (liveEval && liveEval.budget_s) items.push(["Budget", fmtElapsed(liveEval.budget_s)]);
-  if (liveEval && liveEval.coalition_loss != null) items.push(["Live coalition loss", fixed(liveEval.coalition_loss)]);
+  const isOptMerge = !liveEval || liveEval.scoring_mode === "direct_optimal_merge" || (data && data.network && data.network.scoring_mode === "direct_optimal_merge");
+  const evalHead = el("eval-heading");
+  if (evalHead) evalHead.textContent = isOptMerge ? "OPTIMAL-WEIGHT MERGE EVALUATIONS" : "LOO EVALUATIONS";
+  items.push(["Scoring", isOptMerge ? "Direct Optimal-Weight Merge (min_{α≥0} L)" : "LOO-LCB"]);
+  if (liveEval && liveEval.base_loss != null) items.push(["Base loss", fixed(liveEval.base_loss)]);
+  if (liveEval && (liveEval.optimal_merge_loss != null || liveEval.coalition_loss != null)) {
+    const optLoss = liveEval.optimal_merge_loss ?? liveEval.coalition_loss;
+    items.push([isOptMerge ? "Optimal merge loss" : "Live coalition loss", fixed(optLoss)]);
+  }
+  if (liveEval && liveEval.optimal_merge_gain != null) {
+    items.push(["Merge gain (base − opt)", signed(liveEval.optimal_merge_gain)]);
+  }
+  if (liveEval && liveEval.optimizer) {
+    const o = liveEval.optimizer;
+    items.push(["Optimizer", (o.sweeps_completed ?? 0) + " sweep(s) · " + (o.eval_passes ?? 0) + " passes" + (o.converged ? " · converged" : "")]);
+  }
   if (rollingWeights && rollingWeights.window_size) {
     const nw = rollingWeights.normalized_weights || {};
     const parts = Object.entries(nw).filter(([,w]) => w > 0).sort((a,b) => b[1]-a[1])
@@ -410,9 +430,11 @@ function renderEval(e, p, liveEval, rollingWeights) {
     wrap.hidden = false;
     table("live-eval-body", liveEval.miners, (tr, m) => {
       cell(tr, m.uid);
+      const alphaW = m.optimal_merge_weight ?? m.provisional_merge_weight;
+      cell(tr, alphaW != null ? alphaW.toFixed(4) : "--");
       cell(tr, fixed(m.loo_loss));
-      cell(tr, signed(m.raw_delta), m.raw_delta > 0 ? "good" : (m.raw_delta < 0 ? "bad" : ""));
-      cell(tr, fixed(m.marginal_lcb));
+      const mg = m.marginal_gain ?? m.raw_delta;
+      cell(tr, signed(mg), mg > 0 ? "good" : (mg < 0 ? "bad" : ""));
       cell(tr, m.provisional_weight != null ? (m.provisional_weight * 100).toFixed(2) + "%" : "--");
       cell(tr, m.projected_merge ? "MERGE" : "DROP", "verdict");
     }, "NO LIVE SCORES");

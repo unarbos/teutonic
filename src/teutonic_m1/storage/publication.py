@@ -307,6 +307,8 @@ def build_epoch_publication(
     eval_seq_len: int = 1024,
     status: Optional[str] = None,
     shadow_optimal_merge: Optional[dict[str, Any]] = None,
+    scoring_mode: Optional[str] = None,
+    optimal_merge: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build eval_results, eval_audit, per_doc_losses and weights payloads for one epoch from the state DB."""
     ep = int(epoch)
@@ -560,7 +562,12 @@ def build_epoch_publication(
         "eval_seed_block": erow.get("eval_seed_block"),
         "eval_seed_block_hash": erow.get("eval_seed_block_hash"),
         "eval_seed_formula": EVAL_SEED_FORMULA,
-        "scoring": {"rule": "pure_loo_paired_lcb", "lcb_z": float(lcb_z), "gain_scale": float(gain_scale)},
+        "scoring": {
+            "rule": scoring_mode or "pure_loo_paired_lcb",
+            "lcb_z": float(lcb_z),
+            "gain_scale": float(gain_scale),
+        },
+        "scoring_mode": scoring_mode or "pure_loo_paired_lcb",
         "eval_seq_len": int(eval_seq_len),
         "rounds_completed": len(rounds_out),
         "n_docs": n_docs,
@@ -591,6 +598,17 @@ def build_epoch_publication(
                 shadow_optimal_merge = live["shadow_optimal_merge"]
         except Exception:  # noqa: BLE001
             shadow_optimal_merge = None
+    if optimal_merge is not None:
+        results["optimal_merge"] = optimal_merge
+        opt_mw = {
+            int(k): float(v)
+            for k, v in (optimal_merge.get("optimal_merge_weights") or {}).items()
+        }
+        for m in miners_out:
+            uid = int(m["uid"])
+            m["optimal_merge_weight"] = opt_mw.get(uid, 0.0)
+            if m.get("raw_delta") is not None:
+                m["marginal_gain"] = max(0.0, float(m["raw_delta"]))
     if shadow_optimal_merge is not None:
         results["shadow_optimal_merge"] = shadow_optimal_merge
         shadow_mw = {

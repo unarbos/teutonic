@@ -321,9 +321,16 @@ def build_live_dashboard(
             except Exception:  # noqa: BLE001
                 n_docs = None
         loo_loss: dict[int, Optional[float]] = {}
+        ep_base_loss: Optional[float] = None
+        is_opt_merge_epoch = False
         for j in jobs:
-            if j.get("job_type") == "loo":
-                key = str(j.get("coalition_key") or "")
+            jt = j.get("job_type")
+            key = str(j.get("coalition_key") or "")
+            if jt == "base":
+                ep_base_loss = _num(j.get("mean_loss"))
+            elif jt == "loo":
+                if "|opt_merge|" in key:
+                    is_opt_merge_epoch = True
                 if key.startswith("round="):
                     continue  # per-round pass; the cumulative LOO is stored without the prefix
                 if key.startswith("left_out="):
@@ -332,18 +339,31 @@ def build_live_dashboard(
                     except ValueError:
                         pass
         live_here = (not finalized) and live_eval_epoch == e
+        if live_here and (live_eval or {}).get("scoring_mode") == "direct_optimal_merge":
+            is_opt_merge_epoch = True
+        if live_here and _num((live_eval or {}).get("base_loss")) is not None:
+            ep_base_loss = _num(live_eval.get("base_loss"))
         if live_here and _num((live_eval or {}).get("coalition_loss")) is not None:
-            # Show the newest cumulative live coalition loss for the epoch being evaluated.
+            # Show the newest cumulative live coalition / optimal-merge loss for the epoch being evaluated.
             coal_loss = _num(live_eval.get("coalition_loss"))
+        ep_scoring_mode = "direct_optimal_merge" if is_opt_merge_epoch else "loo_lcb"
+        opt_weights_map = (
+            (live_eval or {}).get("optimal_merge_weights") or {}
+            if (live_here or live_eval_epoch == e)
+            else {}
+        )
         n_projected = (sum(1 for m in live_miners.values() if m.get("projected_merge"))
                        if live_here else None)
         epochs_rows.append({
             "epoch": e,
             "status": ep_status,
             "finalized": finalized,
+            "scoring_mode": ep_scoring_mode,
+            "base_loss": ep_base_loss,
+            "optimal_merge_loss": coal_loss if is_opt_merge_epoch else None,
             "n_projected_merge": n_projected,
             "eval_tokens_count": (n_docs * eval_seq_len) if (n_docs and eval_seq_len) else n_docs,
-            "eval_loss_before": None,
+            "eval_loss_before": ep_base_loss,
             "eval_loss_after_same_slice": coal_loss,
             "coalition_loss": coal_loss,
             "eval_sequences": n_docs,
@@ -378,6 +398,8 @@ def build_live_dashboard(
             delta = _num(sc.get("raw_delta"))
             lcb = _num(sc.get("marginal_lcb"))
             loo = loo_loss.get(uid)
+            opt_w = _num(opt_weights_map.get(str(uid)))
+            marginal_gain = delta if (delta is not None and is_opt_merge_epoch) else None
             projected: Optional[bool] = None
             provisional = not finalized
             if not finalized:
@@ -389,6 +411,12 @@ def build_live_dashboard(
                     if pw is None:
                         pw = _num(lm.get("reward_weight"))
                     w_out = pw
+                    if _num(lm.get("optimal_merge_weight")) is not None:
+                        opt_w = _num(lm.get("optimal_merge_weight"))
+                    elif _num(lm.get("provisional_merge_weight")) is not None and is_opt_merge_epoch:
+                        opt_w = _num(lm.get("provisional_merge_weight"))
+                    if _num(lm.get("marginal_gain")) is not None:
+                        marginal_gain = _num(lm.get("marginal_gain"))
                     if _num(lm.get("raw_delta")) is not None:
                         delta = _num(lm.get("raw_delta"))
                     if _num(lm.get("marginal_lcb")) is not None:
@@ -409,12 +437,15 @@ def build_live_dashboard(
                 "commitment": s.get("committed_sha256"),
                 "block": _int(s.get("commit_block")),
                 "status": st,
+                "scoring_mode": ep_scoring_mode,
                 "reject_reason": reason,
                 "individual_loss": None,
                 "loo_loss": loo,
                 "coalition_loss": coal_loss,
-                "base_loss": None,
+                "base_loss": ep_base_loss,
                 "delta_vs_base": delta,
+                "marginal_gain": marginal_gain,
+                "optimal_merge_weight": opt_w,
                 "shapley": None,
                 "marginal_lcb": lcb,
                 "reward_weight": w_out,
@@ -423,7 +454,7 @@ def build_live_dashboard(
                 "projected_merge": projected,
                 "merged": finalized and (not rejected) and w > 0,
                 "rejected": rejected,
-                "merge_weight": w if finalized else w_out,
+                "merge_weight": opt_w if opt_w is not None else (w if finalized else w_out),
                 "shadow_merge_weight": None if sh_row is None else _num(
                     sh_row.get("shadow_merge_weight", sh_row.get("merge_weight"))
                 ),
@@ -503,6 +534,7 @@ def build_live_dashboard(
         "generated_at": _utc_now_iso(),
         "network": {
             "mode": mode,
+            "scoring_mode": (live_eval or {}).get("scoring_mode") or "direct_optimal_merge",
             "started_at": None,
             "finished_at": None,
             "current_epoch": display_epoch,

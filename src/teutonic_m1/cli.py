@@ -1273,6 +1273,7 @@ def run_standalone_prefilter(
     progress: Any = None,
     on_progress: Optional[Any] = None,
     eval_seq_len: int = 0,
+    out_base_losses: Optional[list[float]] = None,
 ) -> dict[str, Any]:
     """Standalone per-file gate run BEFORE coalition/LOO scoring.
 
@@ -1306,6 +1307,8 @@ def run_standalone_prefilter(
         progress=progress,
         on_progress=on_progress,
     )
+    if out_base_losses is not None:
+        out_base_losses[:] = [float(x) for x in res["base"]]
     standalone = summarize_standalone_gate(
         res["base"],
         {int(r.uid): res[("solo", int(r.uid))] for r in valid_refs},
@@ -2361,7 +2364,10 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         from teutonic_m1.data.teutonic_dataset import EpochSampler
         from teutonic_m1.eval_server.client import EvalClientPool, parse_eval_server_urls
         from teutonic_m1.protocol.adapter import validate_adapter
-        from teutonic_m1.protocol.cancellation import cancelling_adapters
+        from teutonic_m1.protocol.direct_optimal_merge import (
+            SCORING_MODE_DIRECT_OPTIMAL_MERGE,
+            run_direct_optimal_merge_epoch,
+        )
         from teutonic_m1.protocol.merge import merge_loras
 
         if args.eval_seqs < 1 or args.eval_seq_len < 2:
@@ -2687,11 +2693,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
-                # The cancelling-pair / opposing-pair / k-way cancelling-group screen now runs
-                # AFTER the standalone per-file gate (see _screen_cancellations_after_standalone),
-                # so a negated griefing copy that fails standalone cannot knock out the honest
-                # opposing miner (Epoch 57 negation griefing, uids 1289/1290 vs 624/46).
-                cancellations: dict[int, str] = {}
+                # Direct Optimal-Weight Merge (min_{alpha >= 0} L(W + sum alpha_i dW_i)) replaces
+                # uniform-coalition LOO and removes the symmetric opposing-pair/cancellation screen.
 
                 hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
@@ -2752,33 +2755,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
 
                         eligible_refs = list(valid_refs)
 
-                        def _screen_cancellations_after_standalone(refs: list[Any]) -> None:
-                            # Cancelling-pair, scale-aware opposing-pair and k-way cancelling-group
-                            # screen, run only on the adapters that PASSED the standalone gate.
-                            found = cancelling_adapters(refs)
-                            if not found:
-                                return
-                            for uid, reason in found.items():
-                                cancellations[uid] = reason
-                                rejected[uid] = reason
-                                print(f"[validator] Rejected uid={uid} (after standalone gate): {reason}", flush=True)
-                            refs[:] = [r for r in refs if r.uid not in found]
-                            if state_db is not None:
-                                for uid, reason in found.items():
-                                    state_db.upsert_submission(
-                                        args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
-                                        verification_status="rejected", rejection_reason=reason,
-                                    )
-                                # A retry may have scores from the unscreened coalition.
-                                # Keep historical transaction records but remove this epoch's contribution.
-                                for row in state_db.list_scores(args.epoch):
-                                    if row["uid"] in found:
-                                        state_db.upsert_score(
-                                            args.epoch, row["uid"], raw_delta=0.0, marginal_lcb=0.0,
-                                            normalized_weight=0.0,
-                                        )
-
-                        epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_continuous_eval_rounds(
+                        epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_direct_optimal_merge_epoch(
                             pool=pool,
                             valid_refs=valid_refs,
                             sample_round_fn=_sample_round,
@@ -2797,21 +2774,22 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             max_attempts=args.eval_max_attempts,
                             progress=None if dash is None else dash.progress,
                             on_progress=None if dash is None else (lambda: dash.publish(force=True)),
-                            post_standalone_screen=_screen_cancellations_after_standalone,
                         )
                         if dash is not None:
                             dash.progress.finish("scoring")
                             dash.publish(force=True)
                         print(
-                            f"[validator] Finished {live_scores_final['rounds_completed']} eval round(s) "
-                            f"({live_scores_final['n_docs']} docs) on {len(pool)} GPU worker(s) "
+                            f"[validator] Finished direct optimal-weight merge for epoch {args.epoch} "
+                            f"({live_scores_final['n_docs']} docs, sweeps={epoch_res.sweeps_completed}, "
+                            f"passes={epoch_res.eval_passes}, base_loss={epoch_res.base_mean_loss:.6f}, "
+                            f"optimal_loss={epoch_res.optimal_mean_loss:.6f}, "
+                            f"active_uids={epoch_res.active_uids}) on {len(pool)} GPU worker(s) "
                             f"in {time.monotonic() - t_eval:.1f}s",
                             flush=True,
                         )
                         standalone_final = live_scores_final.pop("standalone", None) or {}
-                        # valid_refs is now the LOO coalition: the M solo-passing files (at 1/M).
-                        solo_dropped_refs = [r for r in eligible_refs if r.uid not in {v.uid for v in valid_refs} and r.uid not in cancellations]
-                        gated_reward_weights = apply_standalone_gate(epoch_res.reward_weights, standalone_final)
+                        solo_dropped_refs = [r for r in eligible_refs if r.uid not in {v.uid for v in valid_refs}]
+                        gated_reward_weights = dict(epoch_res.reward_weights)
                         solo_failed = sorted(
                             int(u) for u, row in (standalone_final.get("miners") or {}).items()
                             if not row.get("solo_passed")
@@ -2822,112 +2800,57 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 f"base_loss={standalone_final.get('base_loss')} failed={solo_failed}",
                                 flush=True,
                             )
-                        merge_weight_cap = 1.0 / float(max(1, len(valid_refs)))
-                        merge_weights = compute_bounded_merge_weights(
-                            gated_reward_weights, len(valid_refs)
-                        )
-                        winners = [r for r in valid_refs if merge_weights.get(r.uid, 0.0) > 0.0]
-                        weighted_winners = [(r.path, merge_weights[r.uid]) for r in winners]
+                        merge_weights = dict(epoch_res.merge_weights)
+                        merge_weight_cap = max(merge_weights.values()) if merge_weights else 0.0
+                        winners = [r for r in valid_refs if merge_weights.get(int(r.uid), 0.0) > 0.0]
+                        weighted_winners = [(r.path, merge_weights[int(r.uid)]) for r in winners]
+                        optimal_merge_summary: dict[str, Any] = {
+                            "scoring_mode": SCORING_MODE_DIRECT_OPTIMAL_MERGE,
+                            "base_loss": epoch_res.base_mean_loss,
+                            "optimal_merge_loss": epoch_res.optimal_mean_loss,
+                            "optimal_merge_gain": epoch_res.base_mean_loss - epoch_res.optimal_mean_loss,
+                            "optimal_merge_weights": {str(int(u)): float(w) for u, w in sorted(merge_weights.items())},
+                            "active_uids": [int(u) for u in epoch_res.active_uids],
+                            "sweeps_completed": int(epoch_res.sweeps_completed),
+                            "eval_passes": int(epoch_res.eval_passes),
+                            "converged": bool(epoch_res.converged),
+                        }
                         post_merge_gate: Optional[dict[str, Any]] = None
                         if winners:
                             t_gate = time.monotonic()
+                            # Fresh held-out batch (round 1) so post-merge gate verifies out-of-sample gain.
+                            gate_eval_seqs = _sample_round(1)
                             post_merge_gate = evaluate_post_merge_gate(
-                                pool, round0_eval_seqs, weighted_winners,
-                                known_base_loss=standalone_final.get("base_loss"),
+                                pool, gate_eval_seqs, weighted_winners,
+                                known_base_loss=None,
                             )
                             print(
-                                f"[validator] Post-merge eval gate for epoch {args.epoch}: "
+                                f"[validator] Post-merge eval gate (fresh held-out batch) for epoch {args.epoch}: "
                                 f"accepted={post_merge_gate['accepted']} "
                                 f"base_loss={post_merge_gate['base_loss']} "
                                 f"candidate_merged_loss={post_merge_gate['candidate_merged_loss']} "
-                                f"merge_weight_cap={merge_weight_cap:.6f} "
+                                f"max_alpha={merge_weight_cap:.6f} "
                                 f"reason={post_merge_gate['reason']} "
                                 f"in {time.monotonic() - t_gate:.1f}s",
                                 flush=True,
                             )
                             if state_db is not None:
                                 persist_post_merge_gate_losses(state_db, args.epoch, post_merge_gate)
-                        # Shadow optimal-merge + pay-on-merged (log/publish only; live path unchanged).
-                        try:
-                            shadow_compare = build_shadow_optimal_merge(
-                                epoch_res=epoch_res,
-                                standalone=standalone_final,
-                                live_merge_weights=merge_weights,
-                                live_pay_weights=gated_reward_weights,
-                                strength=float(
-                                    getattr(args, "shadow_merge_strength", config.DEFAULT_SHADOW_MERGE_STRENGTH)
-                                ),
-                                realized_merged_loss=(
-                                    None
-                                    if post_merge_gate is None
-                                    else post_merge_gate.get("candidate_merged_loss")
-                                ),
-                                gate_base_loss=(
-                                    None if post_merge_gate is None else post_merge_gate.get("base_loss")
-                                ),
-                                round0_coalition_losses=(
-                                    cum_coal_losses[: len(round0_eval_seqs)] if round0_eval_seqs else None
-                                ),
-                                round0_loo_losses_by_uid=(
-                                    {int(u): xs[: len(round0_eval_seqs)] for u, xs in cum_loo_losses.items()}
-                                    if round0_eval_seqs
-                                    else None
-                                ),
-                            )
-                            if shadow_compare is not None:
-                                sh = shadow_compare["shadow"]
-                                print(
-                                    f"[validator] Shadow optimal-merge epoch {args.epoch} "
-                                    f"(live pay/merge UNCHANGED): "
-                                    f"strength={sh['strength']:.4f} "
-                                    f"predicted_gain={sh['predicted_gain']:.6f} "
-                                    f"realized_gain={sh.get('realized_gain')} "
-                                    f"shadow_weights={sh['merge_weights']}",
-                                    flush=True,
-                                )
-                                # Real shadow line-search on the post-merge gate batch (shadow only).
-                                try:
-                                    ls = run_shadow_merge_line_search(
-                                        pool,
-                                        round0_eval_seqs,
-                                        shadow_compare,
-                                        {int(r.uid): r.path for r in valid_refs},
-                                        post_merge_gate,
-                                    )
-                                except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
-                                    ls = {
-                                        "schema_version": 2,
-                                        "status": "error",
-                                        "error": f"{type(exc).__name__}: {exc}",
-                                    }
-                                shadow_compare["line_search"] = ls
-                                print(
-                                    f"[validator] Shadow line-search epoch {args.epoch} "
-                                    f"(live pay/merge UNCHANGED): status={ls.get('status')} "
-                                    f"best_scale={ls.get('best_scale')} "
-                                    f"best_realized_gain={ls.get('best_realized_gain')} "
-                                    f"live_realized_gain={ls.get('live_realized_gain')} "
-                                    f"best_delta_vs_live_merge={ls.get('best_delta_vs_live_merge')} "
-                                    f"skipped_reason={ls.get('skipped_reason')} "
-                                    f"elapsed_s={ls.get('total_elapsed_s')}",
-                                    flush=True,
-                                )
-                                if live_scores_final is not None:
-                                    live_scores_final["shadow_optimal_merge"] = shadow_compare
-                                    if not args.dry_run:
-                                        try:
-                                            public_store.publish_live_scores(args.epoch, live_scores_final)
-                                        except Exception as exc:  # noqa: BLE001
-                                            print(
-                                                f"[validator] WARNING: live_scores shadow upload failed: {exc}",
-                                                flush=True,
-                                            )
-                        except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
-                            print(
-                                f"[validator] WARNING: shadow optimal-merge failed: {exc}",
-                                flush=True,
-                            )
-                            shadow_compare = None
+                            if live_scores_final is not None:
+                                live_scores_final["post_merge_gate"] = {
+                                    "accepted": post_merge_gate["accepted"],
+                                    "base_loss": post_merge_gate["base_loss"],
+                                    "candidate_merged_loss": post_merge_gate["candidate_merged_loss"],
+                                    "reason": post_merge_gate["reason"],
+                                }
+                                if not args.dry_run:
+                                    try:
+                                        public_store.publish_live_scores(args.epoch, live_scores_final)
+                                    except Exception as exc:  # noqa: BLE001
+                                        print(
+                                            f"[validator] WARNING: live_scores gate upload failed: {exc}",
+                                            flush=True,
+                                        )
                     finally:
                         pool.close()
 
@@ -2935,23 +2858,28 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     if state_db is not None:
                         full_key = coalition_key_for(r.uid for r in valid_refs)
                         if valid_refs:
+                            if state_db.get_eval_job(args.epoch, "coalition", full_key) is None:
+                                state_db.start_eval_job(args.epoch, "coalition", full_key)
                             state_db.complete_eval_job(
                                 args.epoch, "coalition", full_key,
                                 mean_loss=float(epoch_res.coalition_mean_loss),
                                 per_doc_losses=cum_coal_losses,
                             )
                         for r in valid_refs:
-                            others = [o for o in valid_refs if o.uid != r.uid]
-                            loo_key = f"left_out={r.uid}|{coalition_key_for(o.uid for o in others)}|loo_weight=1/N"
-                            state_db.complete_eval_job(
-                                args.epoch, "loo", loo_key,
-                                mean_loss=float(epoch_res.results[r.uid].loo_mean_loss),
-                                per_doc_losses=cum_loo_losses[r.uid],
-                            )
+                            if int(r.uid) in cum_loo_losses:
+                                others = [o for o in winners if int(o.uid) != int(r.uid)]
+                                loo_key = f"left_out={int(r.uid)}|opt_merge|{coalition_key_for(o.uid for o in others)}"
+                                if state_db.get_eval_job(args.epoch, "loo", loo_key) is None:
+                                    state_db.start_eval_job(args.epoch, "loo", loo_key)
+                                state_db.complete_eval_job(
+                                    args.epoch, "loo", loo_key,
+                                    mean_loss=float(epoch_res.results[int(r.uid)].loo_mean_loss),
+                                    per_doc_losses=cum_loo_losses[int(r.uid)],
+                                )
                         for uid, mr in epoch_res.results.items():
                             state_db.upsert_score(
                                 args.epoch, uid, hotkey=hk_by_uid.get(int(uid)),
-                                raw_delta=float(mr.mean_delta), marginal_lcb=float(mr.lcb),
+                                raw_delta=float(mr.marginal_gain), marginal_lcb=float(mr.marginal_gain),
                                 normalized_weight=float(gated_reward_weights.get(int(uid), 0.0)),
                                 status="computed",
                             )
@@ -3069,9 +2997,12 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 winning_deltas=winning_deltas_payload,
                                 full_snapshot_available=False,
                                 extra_manifest={
+                                    "scoring_mode": SCORING_MODE_DIRECT_OPTIMAL_MERGE,
                                     "merge_skipped": False,
                                     "base_loss": None if post_merge_gate is None else post_merge_gate["base_loss"],
                                     "candidate_merged_loss": None if post_merge_gate is None else post_merge_gate["candidate_merged_loss"],
+                                    "optimal_merge_loss": epoch_res.optimal_mean_loss,
+                                    "optimal_merge_weights": {str(int(u)): float(w) for u, w in sorted(merge_weights.items())},
                                     "merge_weight_cap": merge_weight_cap,
                                 },
                             )
@@ -3207,7 +3138,8 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         gain_scale=args.gain_scale,
                         eval_seq_len=args.eval_seq_len,
                         status="published",
-                        shadow_optimal_merge=locals().get("shadow_compare"),
+                        scoring_mode=SCORING_MODE_DIRECT_OPTIMAL_MERGE,
+                        optimal_merge=locals().get("optimal_merge_summary"),
                     )
                     print(
                         f"[validator] Published epoch {args.epoch} audit artifacts: "
@@ -3228,8 +3160,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         "weights_tx": wres,
                         "submissions_manifest_url": submissions_manifest_url,
                         "live_scores_url": live_scores_url,
+                        "scoring_mode": SCORING_MODE_DIRECT_OPTIMAL_MERGE,
+                        "optimal_merge": locals().get("optimal_merge_summary"),
                         "rounds_completed": None if live_scores_final is None else live_scores_final["rounds_completed"],
-                        "shadow_optimal_merge": locals().get("shadow_compare"),
                         "eval_audit": {
                             k: seed_info.get(k)
                             for k in ("eval_seed", "eval_seed_block", "eval_seed_block_hash", "eval_seed_source")
