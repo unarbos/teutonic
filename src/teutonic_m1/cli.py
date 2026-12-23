@@ -31,6 +31,7 @@ from teutonic_m1.protocol.loo_lcb import compute_rolling_weights, score_epoch_lo
 from teutonic_m1.protocol.optimal_merge import (
     compare_live_vs_shadow,
     line_search_merge_strength,
+    predict_merged_loss,
     score_optimal_merge,
     shadow_optimal_merge_enabled,
 )
@@ -1597,6 +1598,201 @@ def apply_standalone_gate(reward_weights: dict[int, float], standalone: dict[str
     return out
 
 
+SHADOW_LINE_SEARCH_SCALES: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5)
+
+
+def _unweighted_seq_mean(res: Any, n_seqs: int) -> tuple[float, list[float]]:
+    """Unweighted arithmetic mean of per-sequence NLLs (same rule as evaluate_post_merge_gate)."""
+    per_seq = getattr(res, "per_seq_nll", None)
+    if per_seq:
+        vals = [float(x) for x in per_seq]
+        return sum(vals) / len(vals), vals
+    mean = float(res.mean_nll)
+    return mean, [mean] * int(n_seqs)
+
+
+def _shadow_line_search_skip(reason: str, **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "schema_version": 2,
+        "status": "skipped",
+        "skipped_reason": reason,
+        "scales": [],
+        "best_scale": None,
+        "best_eval_loss": None,
+        "best_realized_gain": None,
+        "best_delta_vs_live_merge": None,
+    }
+    out.update(extra)
+    return out
+
+
+def run_shadow_merge_line_search(
+    pool: Any,
+    eval_seqs: Optional[list[list[int]]],
+    shadow_compare: Optional[dict[str, Any]],
+    adapter_paths_by_uid: dict[int, Any],
+    post_merge_gate: Optional[dict[str, Any]],
+    scales: Sequence[float] = SHADOW_LINE_SEARCH_SCALES,
+) -> dict[str, Any]:
+    """Shadow-only: score the shadow optimal-merge direction at several step scales.
+
+    Uses the exact post-merge gate batch (``eval_seqs`` = round-0 docs) and the gate's
+    ``base_loss`` / live ``candidate_merged_loss``, with the same unweighted arithmetic mean
+    of ``per_seq_nll`` as ``evaluate_post_merge_gate``. All scales run in parallel, one eval
+    worker each. Never raises; never mutates live weights, the gate result, or worker state
+    (every borrowed worker is reset to base in a ``finally`` block).
+    """
+    import math as _math
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+
+    t_all = _time.monotonic()
+    try:
+        if not shadow_compare or not isinstance(shadow_compare.get("shadow"), dict):
+            return _shadow_line_search_skip("no_shadow_optimal_merge")
+        raw_w = shadow_compare["shadow"].get("merge_weights") or {}
+        weights = {int(u): float(w) for u, w in raw_w.items() if float(w) > 0.0}
+        if not weights:
+            return _shadow_line_search_skip("no_positive_shadow_merge_weights")
+        if post_merge_gate is None:
+            return _shadow_line_search_skip("post_merge_gate_not_run")
+        if not eval_seqs or post_merge_gate.get("reason") == "no_eval_seqs":
+            return _shadow_line_search_skip("no_eval_seqs")
+        try:
+            n_workers = len(pool) if pool is not None else 0
+        except Exception:  # noqa: BLE001
+            n_workers = 0
+        if n_workers <= 0:
+            return _shadow_line_search_skip("no_eval_workers")
+        missing = sorted(u for u in weights if u not in adapter_paths_by_uid)
+        if missing:
+            return {
+                "schema_version": 2,
+                "status": "error",
+                "error": f"missing adapter path for uids {missing}",
+                "scales": [],
+            }
+
+        gate_base = post_merge_gate.get("base_loss")
+        live_merged = post_merge_gate.get("candidate_merged_loss")
+        gate_base_f = None if gate_base is None else float(gate_base)
+        live_merged_f = None if live_merged is None else float(live_merged)
+        live_gain = (
+            gate_base_f - live_merged_f
+            if gate_base_f is not None
+            and live_merged_f is not None
+            and _math.isfinite(gate_base_f)
+            and _math.isfinite(live_merged_f)
+            else None
+        )
+        direction_sum = sum(weights.values())
+        reset_warnings: list[str] = []
+
+        def _score_scale(scale: float) -> dict[str, Any]:
+            t0 = _time.monotonic()
+            adapters = [
+                (adapter_paths_by_uid[u], float(scale) * w) for u, w in sorted(weights.items())
+            ]
+            row: dict[str, Any] = {
+                "scale": float(scale),
+                "sum_merge_weight": float(scale) * direction_sum,
+                "merge_weights": {str(u): float(scale) * w for u, w in sorted(weights.items())},
+            }
+            if hasattr(pool, "acquire"):
+                with pool.acquire() as client:
+                    try:
+                        res = client.loss_coalition(eval_seqs, adapters)
+                        loss, per_seq = _unweighted_seq_mean(res, len(eval_seqs))
+                        row["worker"] = str(getattr(client, "base_url", "")) or None
+                    finally:
+                        try:
+                            client.reset_to_base()
+                        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                            reset_warnings.append(
+                                f"scale={scale}: reset_to_base failed: {type(exc).__name__}: {exc}"
+                            )
+            else:
+                # Pool without explicit borrow: its loss_coalition resets the worker itself.
+                res = pool.loss_coalition(eval_seqs, adapters)
+                loss, per_seq = _unweighted_seq_mean(res, len(eval_seqs))
+            finite = _math.isfinite(loss)
+            row.update({
+                "eval_loss": float(loss) if finite else None,
+                "realized_gain": (gate_base_f - loss) if (finite and gate_base_f is not None) else None,
+                "delta_vs_live_merge": (
+                    (live_merged_f - loss) if (finite and live_merged_f is not None) else None
+                ),
+                "n_seqs": len(per_seq),
+                "per_seq_nll": [float(x) for x in per_seq],
+                "elapsed_s": round(_time.monotonic() - t0, 2),
+            })
+            return row
+
+        scale_list = [float(s) for s in scales]
+        errors: dict[float, str] = {}
+        rows: dict[float, dict[str, Any]] = {}
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(len(scale_list), n_workers)), thread_name_prefix="shadow-ls"
+        ) as ex:
+            futs = {s: ex.submit(_score_scale, s) for s in scale_list}
+            for s, f in futs.items():
+                try:
+                    rows[s] = f.result()
+                except Exception as exc:  # noqa: BLE001
+                    errors[s] = f"{type(exc).__name__}: {exc}"
+                    rows[s] = {
+                        "scale": s,
+                        "sum_merge_weight": s * direction_sum,
+                        "eval_loss": None,
+                        "realized_gain": None,
+                        "delta_vs_live_merge": None,
+                        "n_seqs": 0,
+                        "error": errors[s],
+                    }
+        ordered = [rows[s] for s in scale_list]
+        finite_rows = [r for r in ordered if r.get("eval_loss") is not None]
+        best = min(finite_rows, key=lambda r: r["eval_loss"]) if finite_rows else None
+        out: dict[str, Any] = {
+            "schema_version": 2,
+            "status": "ok" if (len(finite_rows) == len(ordered) and not errors) else "error",
+            "mode": "shadow_line_search",
+            "live_unchanged": True,
+            "eval_batch": "post_merge_gate (round-0 docs)",
+            "loss_rule": "unweighted arithmetic mean of per_seq_nll",
+            "direction": "shadow merge_weights (sum=%.6f)" % direction_sum,
+            "n_workers": int(n_workers),
+            "scales": ordered,
+            "gate_base_loss": gate_base_f,
+            "live_merged_loss": live_merged_f,
+            "live_realized_gain": live_gain,
+            "live_gate_accepted": post_merge_gate.get("accepted"),
+            "best_scale": None if best is None else best["scale"],
+            "best_eval_loss": None if best is None else best["eval_loss"],
+            "best_realized_gain": None if best is None else best["realized_gain"],
+            "best_delta_vs_live_merge": None if best is None else best["delta_vs_live_merge"],
+            "total_elapsed_s": round(_time.monotonic() - t_all, 2),
+        }
+        if errors:
+            out["errors"] = {str(k): v for k, v in sorted(errors.items())}
+            if not finite_rows:
+                out["error"] = "; ".join(f"scale={k}: {v}" for k, v in sorted(errors.items()))
+        if reset_warnings:
+            out["reset_warnings"] = list(reset_warnings)
+        return out
+    except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
+        print(
+            f"[validator] WARNING: shadow line-search failed: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return {
+            "schema_version": 2,
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "scales": [],
+            "total_elapsed_s": round(_time.monotonic() - t_all, 2),
+        }
+
+
 def build_shadow_optimal_merge(
     *,
     epoch_res: Any,
@@ -1605,8 +1801,22 @@ def build_shadow_optimal_merge(
     live_pay_weights: dict[int, float],
     strength: float = 1.0,
     realized_merged_loss: Optional[float] = None,
+    gate_base_loss: Optional[float] = None,
+    round0_coalition_losses: Optional[Sequence[float]] = None,
+    round0_loo_losses_by_uid: Optional[dict[int, Sequence[float]]] = None,
 ) -> Optional[dict[str, Any]]:
     """Compute shadow optimal-merge weights + pay-on-merged split (log/publish only).
+
+    Batch bookkeeping (schema_version 2): the standalone base and the post-merge gate base
+    are round-0 means, while the epoch coalition / LOO means are cumulative over ALL eval
+    rounds. predicted_gain used to subtract the cumulative-batch first-order prediction
+    from the round-0 base (cross-batch subtraction; e.g. -0.294 in epoch 51). Now the shadow
+    merge weights (still fitted on the cumulative marginals, hence unchanged) are re-scored
+    with the first-order model on the round-0 docs only, and predicted_gain =
+    round0_base_loss - round-0 predicted merged loss. round0_base_loss and gate_base_loss
+    are recorded explicitly. When round-0 per-doc losses are not supplied, predicted_gain
+    falls back to the same-batch cumulative improvement over the coalition (never a
+    cross-batch subtraction).
 
     Returns None when shadow mode is disabled or inputs are insufficient. Never mutates
     live pay or merge acceptance — caller must keep using ``compute_bounded_merge_weights``.
@@ -1644,10 +1854,80 @@ def build_shadow_optimal_merge(
         solo_passed=solo_passed,
         realized_merged_loss=realized_merged_loss,
     )
-    return compare_live_vs_shadow(
+    out = compare_live_vs_shadow(
         live_merge_weights=live_merge_weights,
         live_pay_weights=live_pay_weights,
         shadow=shadow,
+    )
+    _annotate_shadow_batches(
+        out,
+        shadow=shadow,
+        round0_base_loss=float(base_loss),
+        gate_base_loss=gate_base_loss,
+        round0_coalition_losses=round0_coalition_losses,
+        round0_loo_losses_by_uid=round0_loo_losses_by_uid,
+    )
+    return out
+
+
+def _mean_or_none(xs: Optional[Sequence[float]]) -> Optional[float]:
+    if not xs:
+        return None
+    import math as _m
+
+    vals = [float(x) for x in xs]
+    m = sum(vals) / len(vals)
+    return m if _m.isfinite(m) else None
+
+
+def _annotate_shadow_batches(
+    out: dict[str, Any],
+    *,
+    shadow: Any,
+    round0_base_loss: float,
+    gate_base_loss: Optional[float],
+    round0_coalition_losses: Optional[Sequence[float]],
+    round0_loo_losses_by_uid: Optional[dict[int, Sequence[float]]],
+) -> None:
+    """Add explicit batch labels and a same-batch predicted_gain (shadow artifact only)."""
+    import math as _m
+
+    sh = out["shadow"]
+    sh["predicted_gain_legacy_cross_batch"] = sh.get("predicted_gain")
+    sh["round0_base_loss"] = float(round0_base_loss)
+    sh["gate_base_loss"] = None if gate_base_loss is None else float(gate_base_loss)
+    sh["cumulative_coalition_loss"] = float(shadow.coalition_loss)
+    sh["cumulative_predicted_merged_loss"] = sh.get("predicted_merged_loss")
+
+    r0_coal = _mean_or_none(round0_coalition_losses)
+    if r0_coal is not None and round0_loo_losses_by_uid:
+        r0_marg: dict[int, float] = {}
+        for u in [int(u) for u in shadow.uids]:
+            loo = _mean_or_none(round0_loo_losses_by_uid.get(u))
+            r0_marg[u] = (loo - r0_coal) if loo is not None else 0.0
+        # Shadow weights reused as fitted (cumulative marginals); only the prediction batch changes.
+        weights = {int(u): float(w) for u, w in shadow.merge_weights.items()}
+        pred_r0 = predict_merged_loss(r0_coal, r0_marg, weights, float(shadow.eval_scale))
+        sh["round0_coalition_loss"] = float(r0_coal)
+        sh["round0_unique_marginals"] = {str(u): float(v) for u, v in sorted(r0_marg.items())}
+        if _m.isfinite(pred_r0):
+            sh["predicted_merged_loss_round0"] = float(pred_r0)
+            sh["predicted_gain"] = float(round0_base_loss) - float(pred_r0)
+            sh["predicted_gain_basis"] = (
+                "round0_base_loss - first-order predicted merged loss on round-0 docs "
+                "(shadow weights fitted on cumulative multi-round marginals)"
+            )
+            return
+    # Fallback: same cumulative batch, improvement relative to the equal-weight coalition.
+    sh["predicted_merged_loss_round0"] = None
+    pred_cum = float(shadow.predicted_merged_loss)
+    if _m.isfinite(pred_cum) and _m.isfinite(float(shadow.coalition_loss)):
+        sh["predicted_gain"] = float(shadow.coalition_loss) - pred_cum
+    else:
+        sh["predicted_gain"] = 0.0
+    sh["predicted_gain_basis"] = (
+        "cumulative_coalition_loss - cumulative first-order predicted merged loss "
+        "(round-0 per-doc losses unavailable; same-batch fallback)"
     )
 
 
@@ -2555,6 +2835,17 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     if post_merge_gate is None
                                     else post_merge_gate.get("candidate_merged_loss")
                                 ),
+                                gate_base_loss=(
+                                    None if post_merge_gate is None else post_merge_gate.get("base_loss")
+                                ),
+                                round0_coalition_losses=(
+                                    cum_coal_losses[: len(round0_eval_seqs)] if round0_eval_seqs else None
+                                ),
+                                round0_loo_losses_by_uid=(
+                                    {int(u): xs[: len(round0_eval_seqs)] for u, xs in cum_loo_losses.items()}
+                                    if round0_eval_seqs
+                                    else None
+                                ),
                             )
                             if shadow_compare is not None:
                                 sh = shadow_compare["shadow"]
@@ -2565,6 +2856,33 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     f"predicted_gain={sh['predicted_gain']:.6f} "
                                     f"realized_gain={sh.get('realized_gain')} "
                                     f"shadow_weights={sh['merge_weights']}",
+                                    flush=True,
+                                )
+                                # Real shadow line-search on the post-merge gate batch (shadow only).
+                                try:
+                                    ls = run_shadow_merge_line_search(
+                                        pool,
+                                        round0_eval_seqs,
+                                        shadow_compare,
+                                        {int(r.uid): r.path for r in valid_refs},
+                                        post_merge_gate,
+                                    )
+                                except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
+                                    ls = {
+                                        "schema_version": 2,
+                                        "status": "error",
+                                        "error": f"{type(exc).__name__}: {exc}",
+                                    }
+                                shadow_compare["line_search"] = ls
+                                print(
+                                    f"[validator] Shadow line-search epoch {args.epoch} "
+                                    f"(live pay/merge UNCHANGED): status={ls.get('status')} "
+                                    f"best_scale={ls.get('best_scale')} "
+                                    f"best_realized_gain={ls.get('best_realized_gain')} "
+                                    f"live_realized_gain={ls.get('live_realized_gain')} "
+                                    f"best_delta_vs_live_merge={ls.get('best_delta_vs_live_merge')} "
+                                    f"skipped_reason={ls.get('skipped_reason')} "
+                                    f"elapsed_s={ls.get('total_elapsed_s')}",
                                     flush=True,
                                 )
                                 if live_scores_final is not None:

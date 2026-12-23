@@ -364,7 +364,7 @@ def test_run_epoch_multi_url_matches_single_url(tmp_path: Path, monkeypatch: pyt
     used = [u for u, w in multi_calls.items() if w.calls]
     assert len(used) > 1
     assert all(w.max_active <= 1 for w in multi_calls.values())
-    assert len(single_calls[URLS8[0]].calls) == 15  # 7 coalition+LOO + 1 base + 6 solo + 1 post-merge candidate (base reused)
+    assert len(single_calls[URLS8[0]].calls) == 19  # 7 coalition+LOO + 1 base + 6 solo + 1 post-merge candidate (base reused) + 4 shadow line-search scales
 
 
 def test_run_epoch_repeated_flag_and_no_state_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -388,13 +388,13 @@ def test_run_epoch_crash_resume_skips_completed_jobs(tmp_path: Path, monkeypatch
     first = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     assert all(j["status"] == "completed" for j in first["jobs"])
     calls_before = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_before == 13  # 6 coalition+LOO + 1 base + 5 solo + 1 post-merge candidate (base reused)
+    assert calls_before == 17  # 6 coalition+LOO + 1 base + 5 solo + 1 post-merge candidate (base reused) + 4 shadow line-search scales
     # Simulate restart: epoch failed previously, rerun same work dir/state db
     capsys.readouterr()
     second = _run(tmp_path, "r", ["--eval-server-url", ",".join(URLS8[:4])])
     out = capsys.readouterr().out
     calls_after = sum(len(w.calls) for w in FakeWorker.registry.values())
-    assert calls_after == 1  # 0 coalition/LOO/base/solo GPU passes re-run; only the post-merge candidate pass
+    assert calls_after == 5  # 0 coalition/LOO/base/solo GPU passes re-run; only the post-merge candidate pass + 4 shadow line-search scales
     assert out.count("Resumed completed") == 12  # 6 coalition+LOO + base + 5 solo
     assert first["jobs"] == second["jobs"] and first["scores"] == second["scores"]
 

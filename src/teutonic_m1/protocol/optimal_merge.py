@@ -501,7 +501,7 @@ def compare_live_vs_shadow(
             }
         )
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "live_rule": "loo_lcb_pay + compute_bounded_merge_weights + post_merge_gate",
         "shadow_rule": "nonneg_unique_marginal_weights + pay_on_merged_gain",
         "shadow": shadow.to_public_dict(),
