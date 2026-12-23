@@ -57,12 +57,12 @@ submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
    after its cutoff, it is extended to `current_block + 150`. Always read
    `submission_close_block` from `latest.json` rather than assuming
    `prev_close_block + 150`.
-7. **10-epoch submission privacy embargo + 2-step thin-QR SVD blended epoch LoRAs:**
+7. **4-epoch submission privacy embargo + 2-step thin-QR SVD blended epoch LoRAs:**
    As soon as Epoch `e`'s window closes, individual miner LoRA submissions stay
-   **private** in `teutonic-mech1-submissions` for **10 epochs** (only metadata +
+   **private** in `teutonic-mech1-submissions` for **4 epochs** (only metadata +
    SHA-256 hashes are written to `published/epoch_{e:04d}/submissions_manifest.json`
-   with `submissions_public: false`, `submissions_public_after_epoch: e + 10`,
-   and `public_url: null`). After 10 epochs (at Epoch `e + 10`), the validator
+   with `submissions_public: false`, `submissions_public_after_epoch: e + 4`,
+   and `public_url: null`). After 4 epochs (at Epoch `e + 4`), the validator
    automatically releases those archived submissions to public R2 for delayed audit.
    Meanwhile, the validator publishes two blended thin-QR SVD epoch LoRAs (rank <= 256,
    `scale = alpha / r = 1.0`):
@@ -122,8 +122,8 @@ own artifacts directly.
 
 | When | Artifact | Contents |
 |---|---|---|
-| Eval start + 10 epochs | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Individual miner LoRAs, held private for 10 epochs then auto-released for delayed audit |
-| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | Metadata + SHA-256 per submission (`submissions_public: false` until `e + 10`), close_block, base_checkpoint_sha256 |
+| Eval start + 4 epochs | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Individual miner LoRAs, held private for 4 epochs then auto-released for delayed audit |
+| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | Metadata + SHA-256 per submission (`submissions_public: false` until `e + 4`), close_block, base_checkpoint_sha256 |
 | ~2 min after close | `published/epoch_{e:04d}/provisional_lora.safetensors` | Thin-QR SVD blended warm-start LoRA (`Delta_prov`), advertised on `latest.json` for fast training start |
 | Finalization | `published/epoch_{e:04d}/correction_lora.safetensors` | Thin-QR SVD residual error-correction LoRA (`Delta_corr = SVD(Delta_opt - Delta_prov)`) |
 | Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |

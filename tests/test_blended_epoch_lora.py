@@ -1,4 +1,4 @@
-"""Tests for thin-QR SVD blended epoch LoRAs, 2-step provisional+correction sync, and 10-epoch privacy embargo."""
+"""Tests for thin-QR SVD blended epoch LoRAs, 2-step provisional+correction sync, and 4-epoch privacy embargo."""
 
 from __future__ import annotations
 
@@ -410,7 +410,8 @@ def test_two_step_blended_sync_and_historical_backward_compat(
     assert checkpoint_sha256(synced_prov_dir) == m_prov.base_sha256_after
 
 
-def test_ten_epoch_privacy_embargo_and_delayed_release(tmp_path: Path) -> None:
+def test_four_epoch_privacy_embargo_and_delayed_release(tmp_path: Path) -> None:
+    assert config.DEFAULT_SUBMISSION_PRIVACY_EMBARGO_EPOCHS == 4
     fake_s3 = _FakeS3()
     store = R2ArtifactStore(
         R2Config(
@@ -445,7 +446,7 @@ def test_ten_epoch_privacy_embargo_and_delayed_release(tmp_path: Path) -> None:
         size_bytes=a1_file.stat().st_size,
     )
 
-    # Publish with 10-epoch embargo -> NO raw safetensors uploaded to public R2!
+    # Publish with 4-epoch embargo -> NO raw safetensors uploaded to public R2!
     sub_pub = store.publish_epoch_submissions(
         epoch=ep,
         submissions=[
@@ -457,13 +458,13 @@ def test_ten_epoch_privacy_embargo_and_delayed_release(tmp_path: Path) -> None:
                 "commit_block": 100,
             }
         ],
-        embargo_epochs=10,
+        embargo_epochs=4,
     )
     assert published_submission_key(ep, 1) not in fake_s3.objects
     manifest = sub_pub["manifest"]
     assert manifest["submissions_public"] is False
-    assert manifest["submissions_embargo_epochs"] == 10
-    assert manifest["submissions_public_after_epoch"] == 70
+    assert manifest["submissions_embargo_epochs"] == 4
+    assert manifest["submissions_public_after_epoch"] == 64
     assert manifest["submissions"][0]["public_url"] is None
     assert manifest["submissions"][0]["sha256"] == a1_sha
 
@@ -471,46 +472,46 @@ def test_ten_epoch_privacy_embargo_and_delayed_release(tmp_path: Path) -> None:
     pub_docs = build_epoch_publication(db, store, ep)
     eval_res = pub_docs["eval_results"]
     assert eval_res["submissions_public"] is False
-    assert eval_res["submissions_public_after_epoch"] == 70
+    assert eval_res["submissions_public_after_epoch"] == 64
     assert eval_res["miners"][0]["lora_url"] is None
     store.upload_json(f"{published_prefix(ep)}/eval_results.json", eval_res)
 
     # Remove local file to prove delayed release fetches from private submissions bucket!
     a1_file.unlink()
 
-    # At epoch 69 (before ep + 10), release sweep must NOT release epoch 60
-    r69 = release_embargoed_submissions(
-        current_epoch=69,
-        embargo_epochs=10,
+    # At epoch 63 (before ep + 4), release sweep must NOT release epoch 60
+    r63 = release_embargoed_submissions(
+        current_epoch=63,
+        embargo_epochs=4,
         public_store=store,
         submissions_store=priv_store,
         state_db=db,
         candidate_epochs=[60],
     )
-    assert r69["released_epochs"] == []
+    assert r63["released_epochs"] == []
     assert published_submission_key(ep, 1) not in fake_s3.objects
 
-    # At epoch 70 (ep + 10), release sweep automatically releases epoch 60 to public R2!
-    r70 = release_embargoed_submissions(
-        current_epoch=70,
-        embargo_epochs=10,
+    # At epoch 64 (ep + 4), release sweep automatically releases epoch 60 to public R2!
+    r64 = release_embargoed_submissions(
+        current_epoch=64,
+        embargo_epochs=4,
         public_store=store,
         submissions_store=priv_store,
         state_db=db,
         candidate_epochs=[60],
     )
-    assert r70["released_epochs"] == [60]
-    assert r70["errors"] == {}
+    assert r64["released_epochs"] == [60]
+    assert r64["errors"] == {}
     assert published_submission_key(ep, 1) in fake_s3.objects
 
     updated_manifest = json.loads(fake_s3.objects[published_submissions_manifest_key(ep)].decode("utf-8"))
     assert updated_manifest["submissions_public"] is True
-    assert updated_manifest["submissions_released_at_epoch"] == 70
+    assert updated_manifest["submissions_released_at_epoch"] == 64
     assert updated_manifest["submissions"][0]["public_url"] == store.public_url(published_submission_key(ep, 1))
 
     updated_eval = json.loads(fake_s3.objects[f"{published_prefix(ep)}/eval_results.json"].decode("utf-8"))
     assert updated_eval["submissions_public"] is True
-    assert updated_eval["submissions_released_at_epoch"] == 70
+    assert updated_eval["submissions_released_at_epoch"] == 64
     assert updated_eval["miners"][0]["lora_url"] == store.public_url(published_submission_key(ep, 1))
 
 
