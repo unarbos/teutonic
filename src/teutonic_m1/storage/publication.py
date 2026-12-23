@@ -309,6 +309,7 @@ def build_epoch_publication(
     shadow_optimal_merge: Optional[dict[str, Any]] = None,
     scoring_mode: Optional[str] = None,
     optimal_merge: Optional[dict[str, Any]] = None,
+    shadow_house_momentum: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build eval_results, eval_audit, per_doc_losses and weights payloads for one epoch from the state DB."""
     ep = int(epoch)
@@ -631,6 +632,10 @@ def build_epoch_publication(
             uid = int(m["uid"])
             m["shadow_merge_weight"] = shadow_mw.get(uid)
             m["shadow_pay_amount"] = shadow_pay.get(uid)
+
+    # Shadow house-momentum result (shadow only; additive key, never affects live scoring).
+    if shadow_house_momentum is not None:
+        results["shadow_house_momentum"] = shadow_house_momentum
 
     audit_out = dict(audit or {})
     audit_out.setdefault("epoch", ep)

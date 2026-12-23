@@ -1033,6 +1033,28 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         ),
     )
     p_ep.add_argument(
+        "--shadow-house-momentum",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Shadow-only house-momentum evaluation (EMA of past merged epoch updates as candidate 0) on the "
+            "round-0 docs after Direct Optimal-Weight Merge; never changes live merge/checkpoint/weights "
+            "(default enabled; env TEUTONIC_SHADOW_HOUSE_MOMENTUM=0 also disables)"
+        ),
+    )
+    p_ep.add_argument(
+        "--house-momentum-beta",
+        type=float,
+        default=0.5,
+        help="EMA decay beta for the house momentum LoRA M <- beta*M + (1-beta)*Delta_merged (default 0.5)",
+    )
+    p_ep.add_argument(
+        "--house-momentum-rank",
+        type=int,
+        default=256,
+        help="Target rank of the house momentum LoRA (default 256)",
+    )
+    p_ep.add_argument(
         "--snapshot-every-epochs", type=int, default=4,
         help="Spawn a detached background full-checkpoint R2 snapshot every N epochs (default 4; 0 disables)",
     )
@@ -3007,6 +3029,61 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                             f"[validator] WARNING: live_scores gate upload failed: {exc}",
                                             flush=True,
                                         )
+                        # Shadow-only house momentum pass (never affects live merge / checkpoint / weights).
+                        shadow_house_momentum: Optional[dict[str, Any]] = None
+                        _hm_enabled = bool(getattr(args, "shadow_house_momentum", True))
+                        try:
+                            from teutonic_m1.protocol import house_momentum as _hm
+
+                            _hm_enabled = _hm_enabled and _hm.shadow_house_momentum_enabled()
+                            if _hm_enabled:
+                                _mom = _hm.load_momentum_for_epoch(work, args.epoch)
+                                if _mom is None:
+                                    shadow_house_momentum = {
+                                        "schema_version": 1,
+                                        "mode": "shadow_house_momentum",
+                                        "status": "skipped",
+                                        "skipped_reason": "no_momentum_lora",
+                                        "live_unchanged": True,
+                                        "epoch": int(args.epoch),
+                                    }
+                                else:
+                                    _live_weighted = [
+                                        (r.path, int(r.uid), float(merge_weights.get(int(r.uid), 0.0)))
+                                        for r in valid_refs
+                                        if float(merge_weights.get(int(r.uid), 0.0)) > 0.0
+                                    ]
+                                    _live_gains = {
+                                        int(u): float(mr.marginal_gain)
+                                        for u, mr in (epoch_res.results or {}).items()
+                                    }
+                                    shadow_house_momentum = _hm.run_shadow_house_momentum(
+                                        pool,
+                                        list(round0_eval_seqs),
+                                        epoch=args.epoch,
+                                        momentum=_mom,
+                                        live_weighted=_live_weighted,
+                                        live_merge_inputs=list(merge_inputs) if merge_inputs else None,
+                                        base_loss=epoch_res.base_mean_loss,
+                                        live_optimal_loss=epoch_res.optimal_mean_loss,
+                                        live_marginal_gains=_live_gains,
+                                    )
+                                if shadow_house_momentum.get("status") == "skipped":
+                                    print(_hm.summary_line(args.epoch, shadow_house_momentum), flush=True)
+                        except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
+                            print(
+                                f"[validator] WARNING: shadow house-momentum eval failed for epoch {args.epoch}: "
+                                f"{type(exc).__name__}: {exc}",
+                                flush=True,
+                            )
+                            shadow_house_momentum = {
+                                "schema_version": 1,
+                                "mode": "shadow_house_momentum",
+                                "status": "error",
+                                "live_unchanged": True,
+                                "epoch": int(args.epoch),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
                     finally:
                         pool.close()
 
@@ -3211,6 +3288,47 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     flush=True,
                                 )
 
+            # House momentum EMA update (shadow feature; failure-isolated).
+            _hm_update: Optional[dict[str, Any]] = None
+            try:
+                from teutonic_m1.protocol import house_momentum as _hm
+
+                _shm = locals().get("shadow_house_momentum")
+                if bool(getattr(args, "shadow_house_momentum", True)) and _hm.shadow_house_momentum_enabled():
+                    _gate = locals().get("post_merge_gate")
+                    _applied = bool(locals().get("winners")) and (_gate is None or bool(_gate.get("accepted")))
+                    _comps = _hm.merged_epoch_components(
+                        blended_adapters=locals().get("blended_adapters"),
+                        weighted_winners=locals().get("weighted_winners"),
+                    )
+                    _hm_update = _hm.update_house_momentum(
+                        work,
+                        epoch=args.epoch,
+                        merged_components=_comps,
+                        beta=float(getattr(args, "house_momentum_beta", 0.5)),
+                        rank=max(1, int(getattr(args, "house_momentum_rank", 256))),
+                        device="cpu",
+                        applied=_applied,
+                    )
+                    if isinstance(_shm, dict):
+                        _shm = dict(_shm)
+                        _shm["merge_applied"] = _applied
+                        _shm["momentum_update_after_epoch"] = _hm_update
+                        _hm.persist_shadow_result(work, args.epoch, _shm)
+                        shadow_house_momentum = _shm
+                    print(_hm.summary_line(args.epoch, _shm, _hm_update), flush=True)
+                    if dash is not None:
+                        try:
+                            dash.publish(force=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception as exc:  # noqa: BLE001 - momentum bookkeeping must never fail the epoch
+                print(
+                    f"[validator] WARNING: house momentum update failed for epoch {args.epoch}: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
             # Rolling 10-epoch weights & hourly set_weights cadence
             rolling_info: Optional[dict[str, Any]] = None
             if state_db is not None:
@@ -3304,6 +3422,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         status="published",
                         scoring_mode=SCORING_MODE_DIRECT_OPTIMAL_MERGE,
                         optimal_merge=locals().get("optimal_merge_summary"),
+                        shadow_house_momentum=locals().get("shadow_house_momentum"),
                     )
                     print(
                         f"[validator] Published epoch {args.epoch} audit artifacts: "

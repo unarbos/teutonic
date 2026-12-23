@@ -823,6 +823,13 @@ class LiveDashboard:
                             return False
                     except Exception as exc:  # noqa: BLE001 - dashboard must never fail the epoch
                         self.log(f"[dashboard] WARNING: history guard skipped: {type(exc).__name__}: {exc}")
+                if self.history_archive_path is not None:
+                    try:
+                        from teutonic_m1.protocol.house_momentum import attach_shadow_results_to_dashboard
+
+                        attach_shadow_results_to_dashboard(payload, self.history_archive_path.parent)
+                    except Exception:  # noqa: BLE001 - shadow info must never fail the dashboard
+                        pass
                 ok = self.publisher.publish(payload)
                 self._last_pub = now
                 self._last_count = count
