@@ -1351,8 +1351,15 @@ def run_continuous_eval_rounds(
     max_rounds: Optional[int] = None,
     clock: Any = time.monotonic,
     standalone_enabled: bool = True,
+    post_standalone_screen: Optional[Any] = None,
 ) -> tuple[Any, dict[str, Any], list[float], dict[int, list[float]]]:
     """Run continuous multi-round coalition + LOO eval passes until the time budget is reached.
+
+    ``post_standalone_screen(valid_refs)``, when given, runs right after the standalone per-file
+    gate and before the coalition is formed. It may remove refs from ``valid_refs`` in place.
+    Used by run-epoch for the cancelling/opposing-pair screen, so an adapter that fails
+    standalone (e.g. a negated griefing copy, Epoch 57) is dropped alone and can no longer
+    drag an opposing honest miner out with it.
 
     Always completes at least round 0. After each round r, appends per-doc losses, recomputes
     cumulative LCB + provisional weights, and invokes on_round_complete(live_scores, epoch_res).
@@ -1382,6 +1389,9 @@ def run_continuous_eval_rounds(
             on_progress=on_progress,
             eval_seq_len=eval_seq_len,
         )
+
+    if post_standalone_screen is not None and valid_refs:
+        post_standalone_screen(valid_refs)
 
     uids = [int(r.uid) for r in valid_refs]
     n_coal = len(valid_refs)
@@ -2677,31 +2687,20 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] Rejected uid={r.uid}: {rejected[r.uid]}", flush=True)
                     else:
                         valid_refs.append(r)
-                # Pre-eval cancelling-pair & k-way cancelling-group screen (residual <= 0.01)
-                cancellations = cancelling_adapters(valid_refs)
-                for uid, reason in cancellations.items():
-                    rejected[uid] = reason
-                    print(f"[validator] Rejected uid={uid}: {reason}", flush=True)
-                valid_refs = [r for r in valid_refs if r.uid not in cancellations]
+                # The cancelling-pair / opposing-pair / k-way cancelling-group screen now runs
+                # AFTER the standalone per-file gate (see _screen_cancellations_after_standalone),
+                # so a negated griefing copy that fails standalone cannot knock out the honest
+                # opposing miner (Epoch 57 negation griefing, uids 1289/1290 vs 624/46).
+                cancellations: dict[int, str] = {}
 
                 hk_by_uid = {c.uid: c.hotkey for c in ledger.get_commitments(args.epoch)}
                 if state_db is not None:
                     for uid, reason in rejected.items():
-                        if str(reason).startswith("invalid_adapter") or uid in cancellations:
+                        if str(reason).startswith("invalid_adapter"):
                             state_db.upsert_submission(
                                 args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
                                 verification_status="rejected", rejection_reason=reason,
                             )
-
-                    # A retry after upgrading may have scores from the unscreened coalition.
-                    # Keep historical transaction records but remove this epoch's contribution.
-                    screened_out = set(cancellations)
-                    if screened_out:
-                        for row in state_db.list_scores(args.epoch):
-                            if row["uid"] in screened_out:
-                                state_db.upsert_score(
-                                    args.epoch, row["uid"], raw_delta=0.0, marginal_lcb=0.0, normalized_weight=0.0,
-                                )
 
                 if not valid_refs:
                     print(
@@ -2752,6 +2751,33 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 )
 
                         eligible_refs = list(valid_refs)
+
+                        def _screen_cancellations_after_standalone(refs: list[Any]) -> None:
+                            # Cancelling-pair, scale-aware opposing-pair and k-way cancelling-group
+                            # screen, run only on the adapters that PASSED the standalone gate.
+                            found = cancelling_adapters(refs)
+                            if not found:
+                                return
+                            for uid, reason in found.items():
+                                cancellations[uid] = reason
+                                rejected[uid] = reason
+                                print(f"[validator] Rejected uid={uid} (after standalone gate): {reason}", flush=True)
+                            refs[:] = [r for r in refs if r.uid not in found]
+                            if state_db is not None:
+                                for uid, reason in found.items():
+                                    state_db.upsert_submission(
+                                        args.epoch, uid, hotkey=hk_by_uid.get(uid, ""),
+                                        verification_status="rejected", rejection_reason=reason,
+                                    )
+                                # A retry may have scores from the unscreened coalition.
+                                # Keep historical transaction records but remove this epoch's contribution.
+                                for row in state_db.list_scores(args.epoch):
+                                    if row["uid"] in found:
+                                        state_db.upsert_score(
+                                            args.epoch, row["uid"], raw_delta=0.0, marginal_lcb=0.0,
+                                            normalized_weight=0.0,
+                                        )
+
                         epoch_res, live_scores_final, cum_coal_losses, cum_loo_losses = run_continuous_eval_rounds(
                             pool=pool,
                             valid_refs=valid_refs,
@@ -2771,6 +2797,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             max_attempts=args.eval_max_attempts,
                             progress=None if dash is None else dash.progress,
                             on_progress=None if dash is None else (lambda: dash.publish(force=True)),
+                            post_standalone_screen=_screen_cancellations_after_standalone,
                         )
                         if dash is not None:
                             dash.progress.finish("scoring")
@@ -2783,7 +2810,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         )
                         standalone_final = live_scores_final.pop("standalone", None) or {}
                         # valid_refs is now the LOO coalition: the M solo-passing files (at 1/M).
-                        solo_dropped_refs = [r for r in eligible_refs if r.uid not in {v.uid for v in valid_refs}]
+                        solo_dropped_refs = [r for r in eligible_refs if r.uid not in {v.uid for v in valid_refs} and r.uid not in cancellations]
                         gated_reward_weights = apply_standalone_gate(epoch_res.reward_weights, standalone_final)
                         solo_failed = sorted(
                             int(u) for u, row in (standalone_final.get("miners") or {}).items()
