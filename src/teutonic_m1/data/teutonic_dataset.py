@@ -14,7 +14,9 @@ import json
 import os
 import pickle
 import random
+from concurrent.futures import ThreadPoolExecutor
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -109,7 +111,7 @@ def _sha256_hex(data: bytes) -> str:
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
     tmp.write_bytes(data)
     os.replace(tmp, path)
 
@@ -211,14 +213,22 @@ class TeutonicR2Client:
         self._session = session
         self._shard_pairs: Optional[list[ShardPair]] = None
         self._index_cache: dict[str, np.ndarray] = {}
+        self._index_lock = threading.Lock()
+        self._session_lock = threading.Lock()
 
     def _get_session(self) -> Any:
         if self._session is None:
-            import requests
+            with self._session_lock:
+                if self._session is None:
+                    import requests
+                    from requests.adapters import HTTPAdapter
 
-            s = requests.Session()
-            s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
-            self._session = s
+                    s = requests.Session()
+                    adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64)
+                    s.mount("https://", adapter)
+                    s.mount("http://", adapter)
+                    s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+                    self._session = s
         return self._session
 
     def _retry_delay(self, attempt: int, retry_after: Optional[str] = None) -> float:
@@ -349,8 +359,10 @@ class TeutonicR2Client:
 
     def load_index(self, shard: ShardPair) -> np.ndarray:
         """Fetch (or read from cache), verify SHA256, and load `.documents.npy`."""
-        if shard.index_path in self._index_cache:
-            return self._index_cache[shard.index_path]
+        with self._index_lock:
+            cached = self._index_cache.get(shard.index_path)
+        if cached is not None:
+            return cached
 
         local_path = self.cache_dir / "indexes" / shard.index_path
         if local_path.exists():
@@ -375,7 +387,8 @@ class TeutonicR2Client:
             _atomic_write_bytes(local_path, raw)
 
         arr = np.load(io.BytesIO(raw), allow_pickle=False)
-        self._index_cache[shard.index_path] = arr
+        with self._index_lock:
+            self._index_cache[shard.index_path] = arr
         return arr
 
     def fetch_document(self, shard: ShardPair, doc_idx: int) -> tuple[str, str]:
@@ -705,34 +718,71 @@ class EpochSampler:
         used_docs: set[tuple[int, int]],
         n_seqs: int,
         seq_len: int,
+        *,
+        fetch_workers: int = 32,
+        prefetch_batch: int = 64,
     ) -> tuple[list[list[int]], list[str]]:
         """Draw eval documents exactly like ``_draw_slice_r2`` but pack them whole.
 
         Same shard/document RNG draws and the same shared ``used_docs`` set (no overlap
-        across rounds). Documents are fetched lazily until whole-document packing has
-        closed ``n_seqs`` rows. Returns variable-length rows (each <= ``seq_len``, never
-        padded) and, per row, the comma-joined ids of the documents packed into that row.
+        across rounds). Documents are prefetched in deterministic batches over a thread
+        pool and yielded in exact RNG order; ``used_docs`` is only updated for documents
+        actually consumed before whole-document packing closes ``n_seqs`` rows. Returns
+        variable-length rows (each <= ``seq_len``, never padded) and, per row, the
+        comma-joined ids of the documents packed into that row.
         """
         assert self._client is not None
         target = n_seqs * seq_len
         max_attempts = max(1000, target // 4 + 200)
         attempts = 0
+        effective_workers = max(1, int(fetch_workers))
+        batch_size = max(1, min(int(prefetch_batch), max(8, n_seqs * 2)))
 
         def doc_stream():
             nonlocal attempts
-            while attempts < max_attempts:
-                attempts += 1
-                shard_idx = int(rng.integers(0, len(shards)))
-                shard = shards[shard_idx]
-                doc_idx = int(rng.integers(0, shard.document_count))
-                key = (shard_idx, doc_idx)
-                if key in used_docs:
-                    continue
-                used_docs.add(key)
-                doc_id_hex, text = self._client.fetch_document(shard, doc_idx)
-                toks = self._encode_doc(text)
-                if toks:
-                    yield doc_id_hex, toks
+            if effective_workers <= 1:
+                while attempts < max_attempts:
+                    attempts += 1
+                    shard_idx = int(rng.integers(0, len(shards)))
+                    shard = shards[shard_idx]
+                    doc_idx = int(rng.integers(0, shard.document_count))
+                    key = (shard_idx, doc_idx)
+                    if key in used_docs:
+                        continue
+                    used_docs.add(key)
+                    doc_id_hex, text = self._client.fetch_document(shard, doc_idx)
+                    toks = self._encode_doc(text)
+                    if toks:
+                        yield doc_id_hex, toks
+                return
+
+            planned_seen = set(used_docs)
+            with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="r2-doc") as ex:
+                while attempts < max_attempts:
+                    batch: list[tuple[int, int]] = []
+                    while len(batch) < batch_size and attempts < max_attempts:
+                        attempts += 1
+                        shard_idx = int(rng.integers(0, len(shards)))
+                        shard = shards[shard_idx]
+                        doc_idx = int(rng.integers(0, shard.document_count))
+                        key = (shard_idx, doc_idx)
+                        if key in planned_seen:
+                            continue
+                        planned_seen.add(key)
+                        batch.append(key)
+                    if not batch:
+                        continue
+                    fetched = list(
+                        ex.map(
+                            lambda k: self._client.fetch_document(shards[k[0]], k[1]),
+                            batch,
+                        )
+                    )
+                    for key, (doc_id_hex, text) in zip(batch, fetched):
+                        used_docs.add(key)
+                        toks = self._encode_doc(text)
+                        if toks:
+                            yield doc_id_hex, toks
 
         rows, row_ids = pack_whole_documents(doc_stream(), n_seqs, seq_len)
         if len(rows) < n_seqs:

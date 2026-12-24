@@ -368,6 +368,7 @@ class R2ArtifactStore:
                 config=Config(
                     signature_version="s3v4",
                     retries={"max_attempts": 5, "mode": "standard"},
+                    max_pool_connections=64,
                 ),
             )
 
@@ -2024,7 +2025,7 @@ def publish_epoch_presigned_urls(
     cutoff_utc: Optional[str] = None,
     max_bytes: int = DEFAULT_MAX_SUBMISSION_BYTES,
     content_type: str = "application/octet-stream",
-    max_workers: int = 8,
+    max_workers: int = 32,
     state_db: Any = None,
 ) -> dict[str, Any]:
     """Generate, Ed25519-seal, and publish per-miner pre-signed PUT URLs and epoch manifest.

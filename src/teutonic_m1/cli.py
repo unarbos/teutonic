@@ -128,32 +128,62 @@ def evaluate_post_merge_gate(
             "candidate_per_seq_nll": None,
         }
 
-    def _eval_one(adapters: Sequence[tuple[Any, float]]) -> tuple[float, list[float]]:
+    def _split_chunks(seqs: list[list[int]], n_chunks: int) -> list[list[list[int]]]:
+        n = len(seqs)
+        k = max(1, min(int(n_chunks), n))
+        if k == 1:
+            return [seqs]
+        base_sz, rem = divmod(n, k)
+        out: list[list[list[int]]] = []
+        idx = 0
+        for i in range(k):
+            sz = base_sz + (1 if i < rem else 0)
+            out.append(seqs[idx : idx + sz])
+            idx += sz
+        return out
+
+    def _eval_chunk(chunk: list[list[int]], adapters: Sequence[tuple[Any, float]]) -> list[float]:
+        res = pool.loss_coalition(chunk, adapters)
+        per_seq = getattr(res, "per_seq_nll", None)
+        if per_seq:
+            return [float(x) for x in per_seq]
+        mean = float(res.mean_nll)
+        return [mean] * len(chunk)
+
+    def _mean_from_chunks(chunk_vals: list[list[float]]) -> tuple[float, list[float]]:
         # Use the unweighted arithmetic mean of per-sequence NLLs so candidate_merged_loss
         # matches known_base_loss (computed by summarize_standalone_gate over per_seq_nll)
         # even when variable-length packed eval sequences have unequal token counts.
-        res = pool.loss_coalition(eval_seqs, adapters)
-        per_seq = getattr(res, "per_seq_nll", None)
-        if per_seq:
-            vals = [float(x) for x in per_seq]
-            return sum(vals) / len(vals), vals
-        mean = float(res.mean_nll)
-        return mean, [mean] * len(eval_seqs)
+        vals: list[float] = []
+        for cv in chunk_vals:
+            vals.extend(cv)
+        return sum(vals) / len(vals), vals
 
+    n_workers = max(1, len(pool))
+    cand_adapters = list(weighted_winners)
     base_per_seq: Optional[list[float]] = None
     if known_base_loss is not None:
         # Reuse the base loss already evaluated on these same round-0 docs by the standalone gate.
         base_loss = float(known_base_loss)
-        cand_loss, cand_per_seq = _eval_one(list(weighted_winners))
-    elif len(pool) >= 2:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="merge-gate") as ex:
-            f_base = ex.submit(_eval_one, [])
-            f_cand = ex.submit(_eval_one, list(weighted_winners))
-            base_loss, base_per_seq = f_base.result()
-            cand_loss, cand_per_seq = f_cand.result()
+        chunks = _split_chunks(eval_seqs, n_workers)
+        if len(chunks) == 1:
+            cand_loss, cand_per_seq = _mean_from_chunks([_eval_chunk(chunks[0], cand_adapters)])
+        else:
+            with ThreadPoolExecutor(max_workers=len(chunks), thread_name_prefix="merge-gate") as ex:
+                futs = [ex.submit(_eval_chunk, ch, cand_adapters) for ch in chunks]
+                cand_loss, cand_per_seq = _mean_from_chunks([f.result() for f in futs])
+    elif n_workers >= 2:
+        # Shard eval_seqs across all workers (half for base, half for candidate) in parallel.
+        workers_per_eval = max(1, n_workers // 2)
+        chunks = _split_chunks(eval_seqs, workers_per_eval)
+        with ThreadPoolExecutor(max_workers=min(n_workers, 2 * len(chunks)), thread_name_prefix="merge-gate") as ex:
+            f_base = [ex.submit(_eval_chunk, ch, []) for ch in chunks]
+            f_cand = [ex.submit(_eval_chunk, ch, cand_adapters) for ch in chunks]
+            base_loss, base_per_seq = _mean_from_chunks([f.result() for f in f_base])
+            cand_loss, cand_per_seq = _mean_from_chunks([f.result() for f in f_cand])
     else:
-        base_loss, base_per_seq = _eval_one([])
-        cand_loss, cand_per_seq = _eval_one(list(weighted_winners))
+        base_loss, base_per_seq = _mean_from_chunks([_eval_chunk(eval_seqs, [])])
+        cand_loss, cand_per_seq = _mean_from_chunks([_eval_chunk(eval_seqs, cand_adapters)])
 
     if not (_math.isfinite(base_loss) and _math.isfinite(cand_loss)):
         return {
@@ -1069,6 +1099,23 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         "--snapshot-log-dir", type=Path, default=None,
         help="Directory for background snapshot upload logs (default: /root/logs if writable, else <work-dir>/logs)",
     )
+
+    p_hm_upd = sub.add_parser(
+        "update-house-momentum",
+        help="Background/standalone CPU EMA update of the shadow house-momentum LoRA",
+    )
+    p_hm_upd.add_argument("--work-dir", type=Path, required=True, help="Validator work directory")
+    p_hm_upd.add_argument("--epoch", type=int, required=True, help="Epoch index whose merged update to fold into EMA")
+    p_hm_upd.add_argument("--components-json", type=Path, required=True, help="JSON file of [[adapter_path, weight], ...]")
+    p_hm_upd.add_argument("--beta", type=float, default=0.5, help="EMA decay beta (default 0.5)")
+    p_hm_upd.add_argument("--rank", type=int, default=256, help="Target rank (default 256)")
+    p_hm_upd.add_argument(
+        "--applied",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether the epoch merge was applied (false carries forward M_t unchanged)",
+    )
+    p_hm_upd.add_argument("--lock-file", type=Path, default=None, help="Optional lockfile path")
     return p
 
 
@@ -2109,9 +2156,111 @@ def spawn_background_snapshot(
     }
 
 
+def spawn_background_momentum_update(
+    *,
+    work_dir: Path,
+    epoch: int,
+    merged_components: Sequence[tuple[Any, float]],
+    beta: float = 0.5,
+    rank: int = 256,
+    applied: bool = True,
+    log_dir: Optional[Path] = None,
+    lock_file: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Launch a detached background `update-house-momentum` CPU process with lockfile protection."""
+    mom_dir = Path(work_dir) / "momentum"
+    mom_dir.mkdir(parents=True, exist_ok=True)
+    comp_path = mom_dir / f".components_epoch_{int(epoch):04d}.json"
+    comp_payload = [[str(p), float(w)] for p, w in merged_components]
+    comp_path.write_text(json.dumps(comp_payload), encoding="utf-8")
+
+    resolved_log_dir = _default_snapshot_log_dir(Path(work_dir), log_dir)
+    resolved_log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = resolved_log_dir / f"house-momentum-update-epoch-{int(epoch):04d}.log"
+    lock_path = lock_file if lock_file is not None else (mom_dir / ".update.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd: list[str] = [
+        sys.executable,
+        "-c",
+        "import sys; from teutonic_m1.cli import validator_main; sys.exit(validator_main())",
+        "update-house-momentum",
+        "--work-dir", str(work_dir),
+        "--epoch", str(int(epoch)),
+        "--components-json", str(comp_path),
+        "--beta", str(float(beta)),
+        "--rank", str(max(1, int(rank))),
+        "--applied" if applied else "--no-applied",
+        "--lock-file", str(lock_path),
+    ]
+
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return {
+        "pid": proc.pid,
+        "epoch": int(epoch),
+        "log_path": str(log_path),
+        "lock_path": str(lock_path),
+        "components_json": str(comp_path),
+        "cmd": cmd,
+    }
+
+
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_validator_parser()
     args = parser.parse_args(argv)
+
+    if args.cmd == "update-house-momentum":
+        import fcntl
+        from teutonic_m1.protocol import house_momentum as _hm
+
+        work_dir = Path(args.work_dir)
+        lock_path = args.lock_file if args.lock_file is not None else (work_dir / "momentum" / ".update.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        comp_path = Path(args.components_json)
+        try:
+            raw_comps = json.loads(comp_path.read_text(encoding="utf-8"))
+            comps = [(str(p), float(w)) for p, w in raw_comps]
+        finally:
+            try:
+                comp_path.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                upd = _hm.update_house_momentum(
+                    work_dir,
+                    epoch=int(args.epoch),
+                    merged_components=comps,
+                    beta=float(args.beta),
+                    rank=max(1, int(args.rank)),
+                    device="cpu",
+                    applied=bool(args.applied),
+                )
+                shm_path = work_dir / "momentum" / f"{_hm.SHADOW_RESULT_PREFIX}{int(args.epoch):04d}.json"
+                shm_doc: Optional[dict[str, Any]] = None
+                if shm_path.is_file():
+                    try:
+                        shm_doc = json.loads(shm_path.read_text(encoding="utf-8"))
+                    except Exception:  # noqa: BLE001
+                        shm_doc = None
+                if isinstance(shm_doc, dict):
+                    shm_doc["merge_applied"] = bool(args.applied)
+                    shm_doc["momentum_update_after_epoch"] = upd
+                    _hm.persist_shadow_result(work_dir, int(args.epoch), shm_doc)
+                print(_hm.summary_line(int(args.epoch), shm_doc, upd), flush=True)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return 0
 
     if args.cmd == "status":
         ledger = FinneyChainLedger(
@@ -2335,6 +2484,11 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 epoch=args.epoch,
             )
         finally:
+            if locals().get("pool") is not None:
+                try:
+                    locals()["pool"].close()
+                except Exception:  # noqa: BLE001
+                    pass
             ledger.close()
             if state_db is not None:
                 state_db.close()
@@ -2629,26 +2783,14 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[validator] WARNING: failed to publish epoch submissions manifest: {exc}", flush=True)
 
+                next_window: Optional[dict[str, Any]] = None
+                _mg_next_hotkeys: Optional[dict[int, str]] = None
                 try:
                     mg_next = ledger.fetch_metagraph()
-                    pm_next = publish_epoch_presigned_urls(
-                        public_store,
-                        submissions_store,
-                        epoch=args.epoch + 1,
-                        hotkeys_by_uid=mg_next.hotkeys,
-                        expires_in=args.presigned_expires_in,
-                        max_bytes=args.max_submission_bytes,
-                        state_db=state_db,
-                    )
-                    print(
-                        f"[validator] Published async pre-signed PUT URLs for next epoch {args.epoch + 1}: "
-                        f"{pm_next['available_count']} available, {pm_next['skipped_count']} skipped",
-                        flush=True,
-                    )
+                    _mg_next_hotkeys = dict(mg_next.hotkeys)
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[validator] WARNING: failed to publish next-epoch presigned URLs: {exc}", flush=True)
+                    print(f"[validator] WARNING: failed to fetch metagraph for next-epoch presigned URLs: {exc}", flush=True)
 
-                next_window: Optional[dict[str, Any]] = None
                 if args.window_mode == "fixed-window":
                     # Plan epoch+1's window BEFORE advertising it: close = max(prev_close + duration,
                     # current_block + duration), so miners always get a full window after
@@ -2664,19 +2806,50 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     except Exception as exc:  # noqa: BLE001
                         print(f"[validator] WARNING: failed to plan next submission window: {exc}", flush=True)
 
-                try:
-                    public_store.update_active_eval_pointers(
-                        evaluating_epoch=args.epoch,
-                        submission_epoch=args.epoch + 1,
-                        submissions_manifest_url=submissions_manifest_url or public_store.public_url(
-                            published_submissions_manifest_key(args.epoch)
-                        ),
-                        live_scores_url=live_scores_url,
-                        submission_window=next_window,
-                        epoch_duration_blocks=args.epoch_duration_blocks,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[validator] WARNING: failed to update active eval pointers: {exc}", flush=True)
+                _next_pub_box: dict[str, Any] = {}
+
+                def _bg_publish_next_epoch_setup() -> None:
+                    if _mg_next_hotkeys is not None:
+                        try:
+                            pm_next = publish_epoch_presigned_urls(
+                                public_store,
+                                submissions_store,
+                                epoch=args.epoch + 1,
+                                hotkeys_by_uid=_mg_next_hotkeys,
+                                expires_in=args.presigned_expires_in,
+                                max_bytes=args.max_submission_bytes,
+                                max_workers=32,
+                                state_db=None,
+                            )
+                            _next_pub_box["pm_next"] = pm_next
+                            print(
+                                f"[validator] Published async pre-signed PUT URLs for next epoch {args.epoch + 1}: "
+                                f"{pm_next['available_count']} available, {pm_next['skipped_count']} skipped",
+                                flush=True,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"[validator] WARNING: failed to publish next-epoch presigned URLs: {exc}", flush=True)
+                    try:
+                        public_store.update_active_eval_pointers(
+                            evaluating_epoch=args.epoch,
+                            submission_epoch=args.epoch + 1,
+                            submissions_manifest_url=submissions_manifest_url or public_store.public_url(
+                                published_submissions_manifest_key(args.epoch)
+                            ),
+                            live_scores_url=live_scores_url,
+                            submission_window=next_window,
+                            epoch_duration_blocks=args.epoch_duration_blocks,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[validator] WARNING: failed to update active eval pointers: {exc}", flush=True)
+
+                import threading as _threading
+                _next_pub_thread: Optional[_threading.Thread] = _threading.Thread(
+                    target=_bg_publish_next_epoch_setup,
+                    name=f"next-epoch-pub-{args.epoch + 1}",
+                    daemon=True,
+                )
+                _next_pub_thread.start()
 
             if dash is not None:
                 dash.submissions_manifest_url = submissions_manifest_url
@@ -2706,6 +2879,10 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             lcb_scores: dict[int, float] = {}
             live_scores_final: Optional[dict[str, Any]] = None
             shadow_compare: Optional[dict[str, Any]] = None
+            pool: Optional[EvalClientPool] = None
+            _hm_shadow_thread: Optional[Any] = None
+            _hm_shadow_box: dict[str, Any] = {}
+            shadow_house_momentum: Optional[dict[str, Any]] = None
             if not refs:
                 print(
                     f"[validator] Epoch {args.epoch} closed with 0 verified submissions; advancing cleanly.",
@@ -3048,11 +3225,12 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                             f"[validator] WARNING: live_scores gate upload failed: {exc}",
                                             flush=True,
                                         )
-                        # Shadow-only house momentum pass (never affects live merge / checkpoint / weights).
-                        shadow_house_momentum: Optional[dict[str, Any]] = None
+                        # Shadow-only house momentum pass (off critical path: runs in background thread
+                        # overlapping checkpoint write, publish, set_weights, and audit; never blocks publish/weights).
                         _hm_enabled = bool(getattr(args, "shadow_house_momentum", True))
                         try:
                             from teutonic_m1.protocol import house_momentum as _hm
+                            import threading as _hm_threading
 
                             _hm_enabled = _hm_enabled and _hm.shadow_house_momentum_enabled()
                             if _hm_enabled:
@@ -3066,6 +3244,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                         "live_unchanged": True,
                                         "epoch": int(args.epoch),
                                     }
+                                    print(_hm.summary_line(args.epoch, shadow_house_momentum), flush=True)
                                 else:
                                     _live_weighted = [
                                         (r.path, int(r.uid), float(merge_weights.get(int(r.uid), 0.0)))
@@ -3076,19 +3255,49 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                         int(u): float(mr.marginal_gain)
                                         for u, mr in (epoch_res.results or {}).items()
                                     }
-                                    shadow_house_momentum = _hm.run_shadow_house_momentum(
-                                        pool,
-                                        list(round0_eval_seqs),
-                                        epoch=args.epoch,
-                                        momentum=_mom,
-                                        live_weighted=_live_weighted,
-                                        live_merge_inputs=list(merge_inputs) if merge_inputs else None,
-                                        base_loss=epoch_res.base_mean_loss,
-                                        live_optimal_loss=epoch_res.optimal_mean_loss,
-                                        live_marginal_gains=_live_gains,
-                                    )
-                                if shadow_house_momentum.get("status") == "skipped":
-                                    print(_hm.summary_line(args.epoch, shadow_house_momentum), flush=True)
+                                    _hm_eval_seqs = list(round0_eval_seqs)
+                                    _hm_live_inputs = list(merge_inputs) if merge_inputs else None
+                                    _hm_base_loss = epoch_res.base_mean_loss
+                                    _hm_opt_loss = epoch_res.optimal_mean_loss
+
+                                    def _run_hm_shadow_bg() -> None:
+                                        try:
+                                            _hm_shadow_box["result"] = _hm.run_shadow_house_momentum(
+                                                pool,
+                                                _hm_eval_seqs,
+                                                epoch=args.epoch,
+                                                momentum=_mom,
+                                                live_weighted=_live_weighted,
+                                                live_merge_inputs=_hm_live_inputs,
+                                                base_loss=_hm_base_loss,
+                                                live_optimal_loss=_hm_opt_loss,
+                                                live_marginal_gains=_live_gains,
+                                            )
+                                        except Exception as _exc:  # noqa: BLE001 - shadow must never fail the epoch
+                                            print(
+                                                f"[validator] WARNING: shadow house-momentum eval failed for epoch {args.epoch}: "
+                                                f"{type(_exc).__name__}: {_exc}",
+                                                flush=True,
+                                            )
+                                            _hm_shadow_box["result"] = {
+                                                "schema_version": 1,
+                                                "mode": "shadow_house_momentum",
+                                                "status": "error",
+                                                "live_unchanged": True,
+                                                "epoch": int(args.epoch),
+                                                "error": f"{type(_exc).__name__}: {_exc}",
+                                            }
+
+                                    if args.dry_run:
+                                        _run_hm_shadow_bg()
+                                        shadow_house_momentum = _hm_shadow_box.get("result")
+                                    else:
+                                        _hm_shadow_thread = _hm_threading.Thread(
+                                            target=_run_hm_shadow_bg,
+                                            name=f"shadow-hm-{args.epoch}",
+                                            daemon=True,
+                                        )
+                                        _hm_shadow_thread.start()
                         except Exception as exc:  # noqa: BLE001 - shadow must never fail the epoch
                             print(
                                 f"[validator] WARNING: shadow house-momentum eval failed for epoch {args.epoch}: "
@@ -3104,7 +3313,9 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                 "error": f"{type(exc).__name__}: {exc}",
                             }
                     finally:
-                        pool.close()
+                        if _hm_shadow_thread is None and pool is not None:
+                            pool.close()
+                            pool = None
 
                     lcb_scores = epoch_res.lcb_scores
                     if state_db is not None:
@@ -3307,46 +3518,28 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                                     flush=True,
                                 )
 
-            # House momentum EMA update (shadow feature; failure-isolated).
-            _hm_update: Optional[dict[str, Any]] = None
-            try:
-                from teutonic_m1.protocol import house_momentum as _hm
+            # Ensure async next-epoch presigned URL publication thread finished and record in state_db on main thread.
+            _npt = locals().get("_next_pub_thread")
+            if _npt is not None:
+                _npt.join(timeout=60.0)
+                _pm_next = locals().get("_next_pub_box", {}).get("pm_next")
+                if _pm_next is not None and state_db is not None:
+                    try:
+                        from teutonic_m1.storage.r2 import presigned_manifest_key
+                        state_db.ensure_epoch(int(args.epoch + 1))
+                        state_db.record_presigned_manifest(
+                            int(args.epoch + 1),
+                            _pm_next,
+                            manifest_key=presigned_manifest_key(args.epoch + 1),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[validator] WARNING: failed to record next-epoch presigned manifest in state_db: {exc}", flush=True)
 
-                _shm = locals().get("shadow_house_momentum")
-                if bool(getattr(args, "shadow_house_momentum", True)) and _hm.shadow_house_momentum_enabled():
-                    _gate = locals().get("post_merge_gate")
-                    _applied = bool(locals().get("winners")) and (_gate is None or bool(_gate.get("accepted")))
-                    _comps = _hm.merged_epoch_components(
-                        blended_adapters=locals().get("blended_adapters"),
-                        weighted_winners=locals().get("weighted_winners"),
-                    )
-                    _hm_update = _hm.update_house_momentum(
-                        work,
-                        epoch=args.epoch,
-                        merged_components=_comps,
-                        beta=float(getattr(args, "house_momentum_beta", 0.5)),
-                        rank=max(1, int(getattr(args, "house_momentum_rank", 256))),
-                        device="cpu",
-                        applied=_applied,
-                    )
-                    if isinstance(_shm, dict):
-                        _shm = dict(_shm)
-                        _shm["merge_applied"] = _applied
-                        _shm["momentum_update_after_epoch"] = _hm_update
-                        _hm.persist_shadow_result(work, args.epoch, _shm)
-                        shadow_house_momentum = _shm
-                    print(_hm.summary_line(args.epoch, _shm, _hm_update), flush=True)
-                    if dash is not None:
-                        try:
-                            dash.publish(force=True)
-                        except Exception:  # noqa: BLE001
-                            pass
-            except Exception as exc:  # noqa: BLE001 - momentum bookkeeping must never fail the epoch
-                print(
-                    f"[validator] WARNING: house momentum update failed for epoch {args.epoch}: "
-                    f"{type(exc).__name__}: {exc}",
-                    flush=True,
-                )
+            # Collect background shadow house-momentum result if already done (non-blocking) so audit can include it.
+            if _hm_shadow_thread is not None and not _hm_shadow_thread.is_alive():
+                _hm_shadow_thread.join(timeout=0.0)
+                _hm_shadow_thread = None
+                shadow_house_momentum = _hm_shadow_box.get("result")
 
             # Rolling 10-epoch weights & hourly set_weights cadence
             rolling_info: Optional[dict[str, Any]] = None
@@ -3473,6 +3666,88 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"[validator] WARNING: embargoed submissions release sweep failed: {exc}", flush=True)
                 state_db.update_epoch(args.epoch, status="published")
 
+            if dash is not None:
+                if dash.progress.snapshot()["status"] != "done":
+                    dash.progress.finish("done")
+                dash.set_status("published" if state_db is None or not args.dry_run else "scored")
+
+            # Post-publish house-momentum shadow finalization & detached CPU EMA update (never blocks publish/weights).
+            try:
+                from teutonic_m1.protocol import house_momentum as _hm
+
+                if _hm_shadow_thread is not None:
+                    _hm_shadow_thread.join(timeout=300.0)
+                    if _hm_shadow_thread.is_alive():
+                        print(
+                            f"[validator] WARNING: shadow house-momentum thread still running after post-publish wait "
+                            f"for epoch {args.epoch}; proceeding without blocking restart",
+                            flush=True,
+                        )
+                    else:
+                        shadow_house_momentum = _hm_shadow_box.get("result")
+                    _hm_shadow_thread = None
+
+                if pool is not None:
+                    pool.close()
+                    pool = None
+
+                if bool(getattr(args, "shadow_house_momentum", True)) and _hm.shadow_house_momentum_enabled():
+                    _gate = locals().get("post_merge_gate")
+                    _applied = bool(locals().get("winners")) and (_gate is None or bool(_gate.get("accepted")))
+                    _comps = _hm.merged_epoch_components(
+                        blended_adapters=locals().get("blended_adapters"),
+                        weighted_winners=locals().get("weighted_winners"),
+                    )
+                    _shm = shadow_house_momentum
+                    if isinstance(_shm, dict):
+                        _shm = dict(_shm)
+                        _shm["merge_applied"] = _applied
+                        _hm.persist_shadow_result(work, args.epoch, _shm)
+                        shadow_house_momentum = _shm
+                    if args.dry_run:
+                        _hm_update = _hm.update_house_momentum(
+                            work,
+                            epoch=args.epoch,
+                            merged_components=_comps,
+                            beta=float(getattr(args, "house_momentum_beta", 0.5)),
+                            rank=max(1, int(getattr(args, "house_momentum_rank", 256))),
+                            device="cpu",
+                            applied=_applied,
+                        )
+                        if isinstance(_shm, dict):
+                            _shm = dict(_shm)
+                            _shm["momentum_update_after_epoch"] = _hm_update
+                            _hm.persist_shadow_result(work, args.epoch, _shm)
+                        print(_hm.summary_line(args.epoch, _shm, _hm_update), flush=True)
+                    else:
+                        if isinstance(_shm, dict):
+                            print(_hm.summary_line(args.epoch, _shm, None), flush=True)
+                        _hm_bg = spawn_background_momentum_update(
+                            work_dir=work,
+                            epoch=args.epoch,
+                            merged_components=_comps,
+                            beta=float(getattr(args, "house_momentum_beta", 0.5)),
+                            rank=max(1, int(getattr(args, "house_momentum_rank", 256))),
+                            applied=_applied,
+                            log_dir=getattr(args, "snapshot_log_dir", None),
+                        )
+                        print(
+                            f"[validator] Spawned background house-momentum EMA update for epoch {args.epoch} "
+                            f"(pid={_hm_bg['pid']}, log={_hm_bg['log_path']})",
+                            flush=True,
+                        )
+                    if dash is not None:
+                        try:
+                            dash.publish(force=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception as exc:  # noqa: BLE001 - momentum bookkeeping must never fail the epoch
+                print(
+                    f"[validator] WARNING: house momentum update failed for epoch {args.epoch}: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
             print(
                 json.dumps(
                     {
@@ -3494,10 +3769,6 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                     indent=2,
                 )
             )
-            if dash is not None:
-                if dash.progress.snapshot()["status"] != "done":
-                    dash.progress.finish("done")
-                dash.set_status("published" if state_db is None or not args.dry_run else "scored")
         except BaseException:
             if dash is not None:
                 try:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -157,6 +159,7 @@ def merge_loras(
     manifest_filename: str = "merge_manifest.json",
     device: str = "auto",
     base_sha256_before: Optional[str] = None,
+    max_workers: int = 8,
 ) -> MergeManifest:
     """Deterministically merge weighted full-layer adapters (2D LoRA + 1D/loop deltas) in FP32.
 
@@ -218,14 +221,18 @@ def merge_loras(
         parsed = parse_adapter_dir(spec.adapter_dir, available_hf_keys=None, device="cpu")
         loaded_adapters.append((spec, parsed))
 
-    # Process base safetensors shards one at a time in sorted order, hashing each
-    # saved shard immediately while warm in page cache for an exact checkpoint_sha256.
+    # Process base safetensors shards (optionally in parallel across a thread pool),
+    # then hash each saved shard in sorted order while warm in page cache for an exact
+    # byte-identical checkpoint_sha256.
     shard_paths = sorted(src_root.glob("*.safetensors"), key=lambda p: p.name)
     if not shard_paths:
         raise FileNotFoundError(f"No .safetensors files found in {src_root}")
-    after_hasher = hashlib.sha256()
-    with torch.no_grad():
-        for shard_path in shard_paths:
+
+    effective_workers = max(1, min(int(max_workers), len(shard_paths)))
+    gpu_lock = threading.Lock() if merge_device.type == "cuda" and effective_workers > 1 else None
+
+    def _process_shard(shard_path: Path) -> Path:
+        with torch.no_grad():
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 metadata = f.metadata()
                 shard_keys = sorted(f.keys())
@@ -257,37 +264,43 @@ def merge_loras(
                     d_contribs = delta_for_key.get(key)
 
                     if l_contribs or d_contribs:
-                        acc = tensor.to(device=merge_device, dtype=torch.float32)
-                        if l_contribs:
-                            for spec, a_t, b_t, transpose_prod in l_contribs:
-                                a_dev = a_t.to(device=merge_device, dtype=torch.float32)
-                                b_dev = b_t.to(device=merge_device, dtype=torch.float32)
-                                delta = compute_lora_delta(
-                                    a_dev,
-                                    b_dev,
-                                    scale=spec.weight * spec.scale,
-                                    transpose_product=transpose_prod,
-                                )
-                                if delta.shape == acc.shape:
-                                    acc = acc + delta
-                                elif delta.T.shape == acc.shape:
-                                    acc = acc + delta.T
-                                else:
-                                    raise ValueError(
-                                        f"LoRA delta shape {tuple(delta.shape)} incompatible with "
-                                        f"base tensor {key!r} shape {tuple(acc.shape)}"
+                        if gpu_lock is not None:
+                            gpu_lock.acquire()
+                        try:
+                            acc = tensor.to(device=merge_device, dtype=torch.float32)
+                            if l_contribs:
+                                for spec, a_t, b_t, transpose_prod in l_contribs:
+                                    a_dev = a_t.to(device=merge_device, dtype=torch.float32)
+                                    b_dev = b_t.to(device=merge_device, dtype=torch.float32)
+                                    delta = compute_lora_delta(
+                                        a_dev,
+                                        b_dev,
+                                        scale=spec.weight * spec.scale,
+                                        transpose_product=transpose_prod,
                                     )
-                        if d_contribs:
-                            for spec, d_t in d_contribs:
-                                d_dev = d_t.to(device=merge_device, dtype=torch.float32)
-                                if d_dev.shape != acc.shape:
-                                    raise ValueError(
-                                        f"Additive delta shape {tuple(d_dev.shape)} != "
-                                        f"base tensor {key!r} shape {tuple(acc.shape)}"
-                                    )
-                                acc = acc + d_dev * float(spec.weight)
+                                    if delta.shape == acc.shape:
+                                        acc = acc + delta
+                                    elif delta.T.shape == acc.shape:
+                                        acc = acc + delta.T
+                                    else:
+                                        raise ValueError(
+                                            f"LoRA delta shape {tuple(delta.shape)} incompatible with "
+                                            f"base tensor {key!r} shape {tuple(acc.shape)}"
+                                        )
+                            if d_contribs:
+                                for spec, d_t in d_contribs:
+                                    d_dev = d_t.to(device=merge_device, dtype=torch.float32)
+                                    if d_dev.shape != acc.shape:
+                                        raise ValueError(
+                                            f"Additive delta shape {tuple(d_dev.shape)} != "
+                                            f"base tensor {key!r} shape {tuple(acc.shape)}"
+                                        )
+                                    acc = acc + d_dev * float(spec.weight)
 
-                        out_tensors[key] = acc.to(dtype=target_dtype).cpu().contiguous()
+                            out_tensors[key] = acc.to(dtype=target_dtype).cpu().contiguous()
+                        finally:
+                            if gpu_lock is not None:
+                                gpu_lock.release()
                     else:
                         out_tensors[key] = (
                             tensor.to(dtype=target_dtype).contiguous()
@@ -297,14 +310,30 @@ def merge_loras(
 
             dst_shard = dst_root / shard_path.name
             save_file(out_tensors, str(dst_shard), metadata=metadata)
-            after_hasher.update(shard_path.name.encode("utf-8"))
-            after_hasher.update(b"\0")
-            with open(dst_shard, "rb") as hf:
-                while True:
-                    chunk = hf.read(8 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    after_hasher.update(chunk)
+            del out_tensors
+            return dst_shard
+
+    def _hash_shard(hasher: Any, shard_name: str, dst_shard: Path) -> None:
+        hasher.update(shard_name.encode("utf-8"))
+        hasher.update(b"\0")
+        with open(dst_shard, "rb") as hf:
+            while True:
+                chunk = hf.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+
+    after_hasher = hashlib.sha256()
+    if effective_workers == 1:
+        for shard_path in shard_paths:
+            dst_shard = _process_shard(shard_path)
+            _hash_shard(after_hasher, shard_path.name, dst_shard)
+    else:
+        with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="merge-shard") as ex:
+            futures = [(sp, ex.submit(_process_shard, sp)) for sp in shard_paths]
+            for shard_path, fut in futures:
+                dst_shard = fut.result()
+                _hash_shard(after_hasher, shard_path.name, dst_shard)
 
     base_sha_after = after_hasher.hexdigest()
     merged_lora_sha = _compute_merged_lora_sha256(specs)
