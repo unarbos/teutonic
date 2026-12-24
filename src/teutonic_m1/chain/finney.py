@@ -516,6 +516,101 @@ class FinneyChainLedger:
             validator_permits=validator_permits,
         )
 
+    def _fetch_channel_commitments_serial(
+        self,
+        mg: MetagraphSnapshot,
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        """Legacy path: one storage query per registered UID (about 0.37 s each on finney)."""
+        sub = self.substrate
+        out: list[tuple[int, str, dict[str, Any]]] = []
+        for uid in mg.uids:
+            hk = mg.hotkeys[uid]
+            res = sub.query("Commitments", "ChannelCommitmentOf", [self.netuid, hk, self.channel])
+            val = res.value if res is not None else None
+            if val:
+                out.append((int(uid), hk, val))
+        return out
+
+    def _fetch_channel_commitments_batched(
+        self,
+        mg: MetagraphSnapshot,
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        """Read every ChannelCommitmentOf entry of (netuid, channel) with a prefix key scan.
+
+        ChannelCommitmentOf is a map (netuid: Identity, hotkey: Twox64Concat, channel: Identity),
+        so all keys under the netuid prefix can be listed with state_getKeysPaged and their values
+        fetched in one state_queryStorageAt call, instead of one RPC round trip per registered UID
+        (~1300 UIDs x ~0.37 s = 8+ minutes per poll, which delayed window close by up to ~15 min).
+        Raises if the node/client does not support the calls or a key does not decode, so the
+        caller can fall back to the serial path.
+        """
+        from scalecodec.base import ScaleBytes
+        from scalecodec.utils.ss58 import ss58_encode
+
+        sub = self.substrate
+        prefix = sub.create_storage_key("Commitments", "ChannelCommitmentOf", [self.netuid]).to_hex()
+        prefix_len = (len(prefix) - 2) // 2
+        keys: list[str] = []
+        start: Optional[str] = None
+        while True:
+            page = sub.rpc_request("state_getKeysPaged", [prefix, 1000, start]).get("result") or []
+            keys.extend(page)
+            if len(page) < 1000:
+                break
+            start = page[-1]
+        selected: dict[str, str] = {}
+        for k in keys:
+            if not str(k).lower().startswith(prefix.lower()):
+                raise RuntimeError(f"unexpected storage key outside prefix: {k}")
+            rest = bytes.fromhex(str(k)[2:])[prefix_len:]
+            if len(rest) != 8 + 32 + 1:
+                raise RuntimeError(f"unexpected ChannelCommitmentOf key length {len(rest)} for {k}")
+            channel = int(rest[40])
+            if channel != int(self.channel):
+                continue
+            selected[str(k)] = ss58_encode(rest[8:40])
+        entries: list[tuple[int, str, dict[str, Any]]] = []
+        if not selected:
+            return entries
+        results = sub.rpc_request("state_queryStorageAt", [list(selected.keys())]).get("result") or []
+        value_type = sub.get_metadata_storage_function(
+            "Commitments", "ChannelCommitmentOf"
+        ).get_value_type_string()
+        hk_to_uid = mg.hotkey_to_uid
+        for changes in results:
+            for key, raw in changes.get("changes", []):
+                if raw is None:
+                    continue
+                hk = selected.get(str(key))
+                if hk is None or hk not in hk_to_uid:
+                    continue  # deregistered hotkey: serial path only visits registered UIDs
+                obj = sub.runtime_config.create_scale_object(
+                    value_type, data=ScaleBytes(raw), metadata=sub.metadata
+                )
+                obj.decode()
+                val = obj.value
+                if val:
+                    entries.append((int(hk_to_uid[hk]), hk, val))
+        return entries
+
+    def _read_channel_commitment_entries(
+        self,
+        mg: MetagraphSnapshot,
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        sub = self.substrate
+        if all(hasattr(sub, a) for a in ("rpc_request", "create_storage_key", "runtime_config", "metadata")):
+            try:
+                return self._fetch_channel_commitments_batched(mg)
+            except Exception as exc:  # noqa: BLE001 - fall back to the serial scan
+                if not getattr(self, "_batch_commit_warned", False):
+                    print(
+                        f"[chain] WARNING: batched ChannelCommitmentOf read failed "
+                        f"({type(exc).__name__}: {exc}); falling back to per-UID queries",
+                        flush=True,
+                    )
+                    self._batch_commit_warned = True
+        return self._fetch_channel_commitments_serial(mg)
+
     def fetch_channel_commitments(
         self,
         *,
@@ -525,15 +620,9 @@ class FinneyChainLedger:
     ) -> list[OnChainCommitment]:
         """Read spec-600 ChannelCommitmentOf entries for registered SN3 hotkeys on self.channel."""
         mg = metagraph or self.fetch_metagraph()
-        sub = self.substrate
         found: list[OnChainCommitment] = []
 
-        for uid in mg.uids:
-            hk = mg.hotkeys[uid]
-            res = sub.query("Commitments", "ChannelCommitmentOf", [self.netuid, hk, self.channel])
-            val = res.value if res is not None else None
-            if not val:
-                continue
+        for uid, hk, val in self._read_channel_commitment_entries(mg):
             blk = int(val.get("block", 0))
             if min_block is not None and blk < min_block:
                 continue
@@ -674,6 +763,64 @@ class FinneyChainLedger:
             "open_block": sb + 1,
             "close_block": close,
             "current_block": now,
+        }
+
+    def ensure_ready_submission_window(
+        self,
+        epoch: int,
+        *,
+        current_block: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Guarantee >= epoch_duration_blocks after the epoch's base checkpoint is published.
+
+        Called by run-epoch right after it opens epoch E. run-epoch E only starts after epoch
+        E-1 has been published, i.e. after the base checkpoint miners train on for epoch E is
+        public, and the epoch's pre-signed PUT URLs are (re)published in the same startup. The
+        window advertised at the previous window close can otherwise end only a few blocks after
+        that (Epoch 59: base published ~15:10Z, close_block 9786210 at 15:16Z, ~6 minutes).
+
+        Applied once per epoch: the ready block is persisted in epochs.window_ready_block, so a
+        restart of run-epoch never extends the window again. Only ever extends close_block:
+            close_block = max(planned_close_block, ready_block + epoch_duration_blocks)
+        Returns a dict describing the decision, or None if not applicable.
+        """
+        if self.window_mode != "fixed-window":
+            return None
+        state = self._epochs.get(epoch)
+        if state is None or state.closed:
+            return None
+        duration = int(self.epoch_duration_blocks)
+        planned = state.planned_close_block
+        if planned is None:
+            planned = self._persisted_planned_close(epoch)
+        if planned is None:
+            planned = int(state.start_block) + duration
+        planned = int(planned)
+        ready_done: Optional[int] = None
+        if self.state_db is not None:
+            ready_done = self.state_db.get_window_ready_block(epoch)
+        elif epoch in getattr(self, "_ready_applied", set()):
+            ready_done = -1
+        if ready_done is not None:
+            return {
+                "epoch": int(epoch), "applied": False, "already_applied": True,
+                "ready_block": None if ready_done < 0 else int(ready_done),
+                "previous_close_block": planned, "close_block": planned, "extended": False,
+            }
+        now = int(self.current_block() if current_block is None else current_block)
+        close = max(planned, now + duration)
+        state.planned_close_block = close
+        if self.state_db is not None:
+            self._persist_planned_window(epoch, int(state.start_block), close)
+            self.state_db.set_window_ready_block(epoch, now)
+        else:
+            if not hasattr(self, "_ready_applied"):
+                self._ready_applied = set()
+            self._ready_applied.add(epoch)
+        return {
+            "epoch": int(epoch), "applied": True, "already_applied": False,
+            "ready_block": now, "previous_close_block": planned, "close_block": close,
+            "extended": close > planned, "duration_blocks": duration,
         }
 
     def open_epoch(self, epoch: int, start_block: Optional[int] = None) -> int:

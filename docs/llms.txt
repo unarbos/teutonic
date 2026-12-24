@@ -54,9 +54,24 @@ submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
    so `close_block` always guarantees at least **150 blocks (~30 min) after
    `latest.json` advertises `submission_epoch = E`**, even if the previous epoch's
    evaluation overran and the advertisement came late. If a window is ever opened
-   after its cutoff, it is extended to `current_block + 150`. Always read
-   `submission_close_block` from `latest.json` rather than assuming
-   `prev_close_block + 150`.
+   after its cutoff, it is extended to `current_block + 150`.
+   **Base-readiness guarantee:** Epoch `E`'s validator run only starts after Epoch
+   `E-1` is published, i.e. after the base checkpoint miners train on for Epoch
+   `E` is public, and it (re)publishes Epoch `E`'s pre-signed PUT URLs at startup.
+   At that point (the *ready block*) the validator enforces, once per epoch,
+   `submission_close_block = max(submission_close_block, ready_block + 150)`, so
+   miners always get at least **150 blocks (~30 min) after both the new base
+   checkpoint is published and pre-signed upload URLs are available**. The
+   extension is logged (`submission window extended for readiness`) and written
+   back to `latest.json`; a validator restart never extends it again. The window
+   advertised when `latest.json` switches to `submission_epoch = E` can therefore
+   be extended later: always read the current `submission_close_block` from
+   `latest.json` rather than assuming `prev_close_block + 150`.
+   **Timely close:** the validator detects the cutoff with a prefix scan of the
+   SN3 channel commitments (seconds per poll, 12 s poll interval), so the window
+   is closed and Epoch `E+1` advertised within about one poll (~1 min) of
+   `submission_close_block`. Commitments count by their on-chain `commit_block`,
+   so a late detection never admits commitments after the cutoff.
 7. **4-epoch submission privacy embargo + 2-step thin-QR SVD blended epoch LoRAs:**
    As soon as Epoch `e`'s window closes, individual miner LoRA submissions stay
    **private** in `teutonic-mech1-submissions` for **4 epochs** (only metadata +

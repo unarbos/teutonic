@@ -217,6 +217,9 @@ class ValidatorStateStore:
             ("eval_seed_block", "INTEGER"),
             ("eval_seed_block_hash", "TEXT"),
             ("eval_seed", "TEXT"),  # decimal string: seeds are uint64 and exceed SQLite's signed INTEGER
+            # Block at which run-epoch first opened the epoch after its base checkpoint was
+            # published (submission-window readiness guarantee); NULL until applied.
+            ("window_ready_block", "INTEGER"),
         ):
             if name not in cols:
                 try:
@@ -388,6 +391,21 @@ class ValidatorStateStore:
         row = self.get_epoch(epoch)
         assert row is not None
         return row
+
+    def get_window_ready_block(self, epoch: int) -> Optional[int]:
+        row = self.get_epoch(epoch)
+        if row is None or row.get("window_ready_block") is None:
+            return None
+        return int(row["window_ready_block"])
+
+    def set_window_ready_block(self, epoch: int, block: int) -> None:
+        """Record (once) the block at which the epoch's readiness guarantee was applied."""
+        self.ensure_epoch(epoch)
+        with self.transaction() as c:
+            c.execute(
+                "UPDATE epochs SET window_ready_block=?, updated_at=? WHERE epoch=? AND window_ready_block IS NULL",
+                (int(block), utc_now_iso(), int(epoch)),
+            )
 
     def record_epoch_close(
         self, epoch: int, close_block: Optional[int], close_reason: Optional[str]

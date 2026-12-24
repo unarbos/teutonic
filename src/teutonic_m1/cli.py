@@ -2485,6 +2485,25 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         f"{_win['close_block']} (current block {_win['current_block']})",
                         flush=True,
                     )
+                    _ready = ledger.ensure_ready_submission_window(args.epoch)
+                    if _ready is not None and _ready.get("applied"):
+                        if _ready.get("extended"):
+                            print(
+                                f"[validator] Epoch {args.epoch} submission window extended for readiness: "
+                                f"close_block {_ready['previous_close_block']} -> {_ready['close_block']} "
+                                f"(ready block {_ready['ready_block']} + {_ready['duration_blocks']}; guarantees "
+                                f">= {_ready['duration_blocks']} blocks after the base checkpoint was published "
+                                f"and pre-signed upload URLs are available)",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[validator] Epoch {args.epoch} submission window readiness guarantee satisfied: "
+                                f"close_block {_ready['close_block']} >= ready block {_ready['ready_block']} + "
+                                f"{_ready['duration_blocks']}",
+                                flush=True,
+                            )
+                        _win = dict(_win, close_block=_ready["close_block"])
                     if not args.dry_run and _win.get("close_block") is not None:
                         public_store.publish_submission_window(
                             submission_epoch=args.epoch,
