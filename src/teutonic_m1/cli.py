@@ -2218,7 +2218,6 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "update-house-momentum":
-        import fcntl
         from teutonic_m1.protocol import house_momentum as _hm
 
         work_dir = Path(args.work_dir)
