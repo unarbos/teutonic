@@ -118,6 +118,34 @@ tr:hover small{color:inherit}
   footer{flex-direction:column;gap:4px}
 }
 #tao-change.is-up{color:var(--good)}#tao-change.is-down{color:var(--bad)}
+
+#holdout-benchmarks{display:flex;flex-direction:column;gap:8px}
+.bench-grid{display:grid;grid-template-columns:repeat(4,1fr);border:var(--border)}
+.bench-card{padding:12px 14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;gap:6px;min-width:0}
+.bench-card:last-child{border-right:0}
+.bench-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.bench-name{color:var(--muted);font:700 9px var(--mono);letter-spacing:.05em;text-transform:uppercase}
+.bench-metric{color:var(--muted);font:9px var(--mono);opacity:.75}
+.bench-val-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.bench-val{font:700 18px/1.1 var(--mono)}
+.bench-delta{font:700 11px/1 var(--mono)}
+.bench-delta.is-good{color:var(--good)}
+.bench-delta.is-bad{color:var(--bad)}
+.bench-delta.is-flat{color:var(--muted)}
+.bench-sub{display:flex;justify-content:space-between;align-items:center;font:9px var(--mono);color:var(--muted)}
+.bench-spark-wrap{position:relative;height:46px;width:100%;margin-top:2px}
+.bench-spark{width:100%;height:46px;display:block;overflow:visible}
+.bench-spark-tip{position:absolute;top:0;right:0;font:9px var(--mono);background:var(--paper);border:1px dotted var(--faint);padding:1px 4px;pointer-events:none;white-space:nowrap}
+@media (max-width:960px){
+  .bench-grid{grid-template-columns:repeat(2,1fr)}
+  .bench-card:nth-child(2){border-right:0}
+  .bench-card:nth-child(-n+2){border-bottom:1px dotted var(--faint)}
+}
+@media (max-width:600px){
+  .bench-grid{grid-template-columns:1fr}
+  .bench-card{border-right:0;border-bottom:1px dotted var(--faint)}
+  .bench-card:last-child{border-bottom:0}
+}
 </style>
 </head>
 <body>
@@ -140,6 +168,38 @@ tr:hover small{color:inherit}
       </div>
     </section>
     <div id="error" class="error-banner" role="alert" hidden>Dashboard refresh failed</div>
+    <section id="holdout-benchmarks" aria-label="Holdout Benchmarks">
+      <div class="section-heading">
+        <h2>HOLDOUT BENCHMARKS <span class="muted">(MONITORING ONLY · VS EPOCH 0 BASELINE)</span></h2>
+        <span id="bench-meta" class="mono">LOADING…</span>
+      </div>
+      <div class="bench-grid" id="bench-grid">
+        <div class="bench-card" data-bench="private_ppl">
+          <div class="bench-head"><span class="bench-name">PRIVATE HOLDOUT PPL</span><span class="bench-metric">PPL ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-private_ppl">--</span><span class="bench-delta is-flat" id="bdel-private_ppl">--</span></div>
+          <div class="bench-sub"><span id="bbase-private_ppl">E0: --</span><span id="bnote-private_ppl">262K TOK · PRIVATE</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-private_ppl" role="img" aria-label="Private Holdout PPL across epochs"></svg><div class="bench-spark-tip" id="btip-private_ppl" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="hellaswag">
+          <div class="bench-head"><span class="bench-name">HELLASWAG</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-hellaswag">--</span><span class="bench-delta is-flat" id="bdel-hellaswag">--</span></div>
+          <div class="bench-sub"><span id="bbase-hellaswag">E0: --</span><span id="bnote-hellaswag">N=1,000 VAL</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-hellaswag" role="img" aria-label="HellaSwag accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-hellaswag" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="arc_challenge">
+          <div class="bench-head"><span class="bench-name">ARC-CHALLENGE</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-arc_challenge">--</span><span class="bench-delta is-flat" id="bdel-arc_challenge">--</span></div>
+          <div class="bench-sub"><span id="bbase-arc_challenge">E0: --</span><span id="bnote-arc_challenge">N=1,172 TEST</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-arc_challenge" role="img" aria-label="ARC-Challenge accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-arc_challenge" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="mmlu_5shot">
+          <div class="bench-head"><span class="bench-name">MMLU (5-SHOT)</span><span class="bench-metric">ACC ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-mmlu_5shot">--</span><span class="bench-delta is-flat" id="bdel-mmlu_5shot">--</span></div>
+          <div class="bench-sub"><span id="bbase-mmlu_5shot">E0: --</span><span id="bnote-mmlu_5shot">N=1,140 · 57 SUBJ</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-mmlu_5shot" role="img" aria-label="MMLU 5-shot accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-mmlu_5shot" hidden></div></div>
+        </div>
+      </div>
+    </section>
     <dl class="weight-grid">
       <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
       <div><dt id="quorum-label">WINDOW COMMITS</dt><dd id="quorum">--</dd></div>
@@ -667,6 +727,142 @@ async function refreshMarket() {
   }
 }
 refreshMarket();
+
+// Holdout benchmarks strip (top of page, monitoring-only, 2x/day).
+const BENCHMARKS_URL = "{{BENCHMARKS_URL}}";
+const BENCH_KEYS = [
+  {key: "private_ppl", metric: "ppl", unit: "ppl", higherIsBetter: false},
+  {key: "hellaswag", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "arc_challenge", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "mmlu_5shot", metric: "acc", unit: "pct", higherIsBetter: true},
+];
+let benchData = null;
+
+function fmtBenchVal(val, unit) {
+  if (val == null || !Number.isFinite(val)) return "--";
+  return unit === "pct" ? (val * 100).toFixed(1) + "%" : val.toFixed(2);
+}
+function fmtBenchDelta(delta, unit) {
+  if (delta == null || !Number.isFinite(delta)) return "--";
+  if (unit === "pct") {
+    const pp = delta * 100;
+    return (pp > 0 ? "+" : "") + pp.toFixed(2) + " pp";
+  }
+  return (delta > 0 ? "+" : "") + delta.toFixed(2);
+}
+function drawBenchSpark(spec, history, baseVal) {
+  const svgEl = el("bchart-" + spec.key);
+  const tipEl = el("btip-" + spec.key);
+  if (!svgEl) return;
+  svgEl.replaceChildren();
+  const pts = [];
+  for (const row of (history || [])) {
+    const sc = row && row.scores && row.scores[spec.key];
+    const v = sc ? finiteNum(sc[spec.metric]) : null;
+    if (v != null) pts.push({epoch: row.epoch, val: v, isBase: !!row.is_baseline});
+  }
+  if (!pts.length) return;
+  const W = 260, H = 46, padX = 6, padY = 6;
+  svgEl.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const vals = pts.map(p => p.val);
+  if (baseVal != null) vals.push(baseVal);
+  let minV = Math.min(...vals), maxV = Math.max(...vals);
+  if (Math.abs(maxV - minV) < 1e-6) { minV -= 0.01; maxV += 0.01; }
+  const spanV = maxV - minV;
+  const minE = pts[0].epoch, maxE = pts[pts.length - 1].epoch;
+  const spanE = Math.max(1, maxE - minE);
+  const xOf = e => pts.length === 1 ? W / 2 : padX + ((e - minE) / spanE) * (W - 2 * padX);
+  const yOf = v => padY + (1 - (v - minV) / spanV) * (H - 2 * padY);
+  const NS = "http://www.w3.org/2000/svg";
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svgEl.appendChild(node);
+    return node;
+  };
+  if (baseVal != null) {
+    const by = yOf(baseVal);
+    add("line", {x1: padX, y1: by, x2: W - padX, y2: by, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "3,3", opacity: 0.65});
+  }
+  if (pts.length > 1) {
+    const d = pts.map((p, i) => (i === 0 ? "M" : "L") + xOf(p.epoch).toFixed(1) + "," + yOf(p.val).toFixed(1)).join(" ");
+    add("path", {d, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6});
+  }
+  for (const p of pts) {
+    const cx = xOf(p.epoch), cy = yOf(p.val);
+    const dot = add("circle", {
+      cx: cx.toFixed(1), cy: cy.toFixed(1), r: p.isBase ? 2.6 : 3.1,
+      fill: p.isBase ? "var(--muted)" : "var(--ink)", stroke: "var(--paper)", "stroke-width": 1,
+      style: "cursor:pointer",
+    });
+    const showTip = () => {
+      if (!tipEl) return;
+      const d = baseVal != null ? p.val - baseVal : null;
+      tipEl.textContent = "E" + p.epoch + ": " + fmtBenchVal(p.val, spec.unit) + (d != null && !p.isBase ? " (" + fmtBenchDelta(d, spec.unit) + ")" : "");
+      tipEl.hidden = false;
+    };
+    const hideTip = () => { if (tipEl) tipEl.hidden = true; };
+    dot.addEventListener("mouseenter", showTip);
+    dot.addEventListener("mouseleave", hideTip);
+  }
+}
+function renderBenchmarks(b) {
+  if (!b) return;
+  const metaEl = el("bench-meta");
+  const latest = b.latest || b.baseline;
+  const base = b.baseline;
+  if (metaEl) {
+    const parts = [];
+    if (latest && latest.epoch != null) parts.push("LATEST: E" + latest.epoch);
+    if (base && base.epoch != null) parts.push("BASE: E" + base.epoch);
+    if (latest && latest.scored_at) parts.push(String(latest.scored_at).slice(0, 16).replace("T", " ") + " UTC");
+    parts.push("2×/DAY");
+    metaEl.textContent = parts.join(" · ");
+  }
+  for (const spec of BENCH_KEYS) {
+    const curObj = latest && latest.scores && latest.scores[spec.key];
+    const baseObj = base && base.scores && base.scores[spec.key];
+    const curVal = curObj ? finiteNum(curObj[spec.metric]) : null;
+    const baseVal = baseObj ? finiteNum(baseObj[spec.metric]) : null;
+    const delta = (curVal != null && baseVal != null) ? (curVal - baseVal) : null;
+    const valEl = el("bval-" + spec.key);
+    const delEl = el("bdel-" + spec.key);
+    const baseEl = el("bbase-" + spec.key);
+    if (valEl) valEl.textContent = fmtBenchVal(curVal, spec.unit);
+    if (baseEl) baseEl.textContent = "E" + (base ? base.epoch : 0) + ": " + fmtBenchVal(baseVal, spec.unit);
+    if (delEl) {
+      if (delta == null || (latest && latest.is_baseline)) {
+        delEl.textContent = latest && latest.is_baseline ? "BASELINE" : "--";
+        delEl.className = "bench-delta is-flat";
+      } else {
+        delEl.textContent = fmtBenchDelta(delta, spec.unit) + " vs E0";
+        const improved = spec.higherIsBetter ? delta > 1e-6 : delta < -1e-6;
+        const regressed = spec.higherIsBetter ? delta < -1e-6 : delta > 1e-6;
+        delEl.className = "bench-delta " + (improved ? "is-good" : (regressed ? "is-bad" : "is-flat"));
+      }
+    }
+    drawBenchSpark(spec, b.history || [], baseVal);
+  }
+}
+async function refreshBenchmarks() {
+  if (!BENCHMARKS_URL) return;
+  try {
+    const res = await fetch(BENCHMARKS_URL + "?t=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw Error(res.status);
+    const snap = await res.json();
+    if (!benchData || snap.generated_at !== benchData.generated_at) {
+      benchData = snap;
+      renderBenchmarks(benchData);
+    }
+  } catch (error) {
+    const metaEl = el("bench-meta");
+    if (metaEl && !benchData) metaEl.textContent = "AWAITING FIRST RUN · 2×/DAY";
+  } finally {
+    setTimeout(refreshBenchmarks, 60000);
+  }
+}
+refreshBenchmarks();
+
 </script>
 </body>
 </html>

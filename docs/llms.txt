@@ -108,6 +108,7 @@ submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
 
 - **Dashboard UI:** https://teutonic.ai
 - **Mechanism 1 Dashboard JSON:** https://teutonic.ai/mech1-dashboard.json
+- **Holdout Benchmarks JSON (monitoring only, 2×/day):** https://teutonic.ai/mech1-benchmarks.json — tracks model progress vs. Epoch 0 genesis baseline on Private Holdout PPL (disjoint post-2025 text, never published), HellaSwag (`acc_norm`, N=1,000), ARC-Challenge (`acc_norm`, full N=1,172), and MMLU 5-shot (`acc`, N=1,140 across 57 subjects). Monitoring only; never used for miner rewards.
 - **Live Market Feed JSON:** https://teutonic.ai/dashboard.json
 - **Public R2 Model & Mailbox Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
 - **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json

@@ -271,6 +271,11 @@ def main(argv=None):
         help="File name of the dashboard data JSON written next to index.html and fetched by it.",
     )
     parser.add_argument(
+        "--benchmarks-url",
+        default="./mech1-benchmarks.json",
+        help="URL of the holdout benchmarks JSON (default: ./mech1-benchmarks.json).",
+    )
+    parser.add_argument(
         "--market-url",
         default="",
         help="Optional URL of the teutonic.ai dashboard.json feed supplying top-bar market prices.",
@@ -289,6 +294,7 @@ def main(argv=None):
         .replace("{{POLL_MS}}", str(round(args.poll_seconds * 1000)))
         .replace("{{DATA_URL}}", "./" + args.data_name)
         .replace("{{MARKET_URL}}", args.market_url)
+        .replace("{{BENCHMARKS_URL}}", args.benchmarks_url)
     )
     shutil.copyfile(ASSETS / "favicon.png", target / "favicon.png")
     (target / args.data_name).write_text(
