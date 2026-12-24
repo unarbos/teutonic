@@ -294,6 +294,7 @@ class LocalHFMultiGPUScorer:
             device_map="auto",
             max_memory=max_mem,
             trust_remote_code=True,
+            use_kernels=False,
         )
         self.model.eval()
         # First parameter device is where input_ids should land.

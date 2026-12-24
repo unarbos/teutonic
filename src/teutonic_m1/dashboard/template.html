@@ -738,9 +738,16 @@ const BENCH_KEYS = [
 ];
 let benchData = null;
 
+function fmtCompactPpl(v) {
+  const a = Math.abs(v);
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  if (a >= 1e3) return (v / 1e3).toFixed(2) + "k";
+  return v.toFixed(2);
+}
 function fmtBenchVal(val, unit) {
   if (val == null || !Number.isFinite(val)) return "--";
-  return unit === "pct" ? (val * 100).toFixed(1) + "%" : val.toFixed(2);
+  return unit === "pct" ? (val * 100).toFixed(1) + "%" : fmtCompactPpl(val);
 }
 function fmtBenchDelta(delta, unit) {
   if (delta == null || !Number.isFinite(delta)) return "--";
@@ -748,7 +755,7 @@ function fmtBenchDelta(delta, unit) {
     const pp = delta * 100;
     return (pp > 0 ? "+" : "") + pp.toFixed(2) + " pp";
   }
-  return (delta > 0 ? "+" : "") + delta.toFixed(2);
+  return (delta > 0 ? "+" : "") + fmtCompactPpl(delta);
 }
 function drawBenchSpark(spec, history, baseVal) {
   const svgEl = el("bchart-" + spec.key);
@@ -764,15 +771,17 @@ function drawBenchSpark(spec, history, baseVal) {
   if (!pts.length) return;
   const W = 260, H = 46, padX = 6, padY = 6;
   svgEl.setAttribute("viewBox", "0 0 " + W + " " + H);
-  const vals = pts.map(p => p.val);
-  if (baseVal != null) vals.push(baseVal);
+  const useLog = spec.unit === "ppl";
+  const tx = v => (useLog ? Math.log10(Math.max(1e-6, v)) : v);
+  const vals = pts.map(p => tx(p.val));
+  if (baseVal != null) vals.push(tx(baseVal));
   let minV = Math.min(...vals), maxV = Math.max(...vals);
   if (Math.abs(maxV - minV) < 1e-6) { minV -= 0.01; maxV += 0.01; }
   const spanV = maxV - minV;
   const minE = pts[0].epoch, maxE = pts[pts.length - 1].epoch;
   const spanE = Math.max(1, maxE - minE);
   const xOf = e => pts.length === 1 ? W / 2 : padX + ((e - minE) / spanE) * (W - 2 * padX);
-  const yOf = v => padY + (1 - (v - minV) / spanV) * (H - 2 * padY);
+  const yOf = v => padY + (1 - (tx(v) - minV) / spanV) * (H - 2 * padY);
   const NS = "http://www.w3.org/2000/svg";
   const add = (tag, attrs) => {
     const node = document.createElementNS(NS, tag);
