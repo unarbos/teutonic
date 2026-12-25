@@ -120,7 +120,10 @@ tr:hover small{color:inherit}
 #tao-change.is-up{color:var(--good)}#tao-change.is-down{color:var(--bad)}
 
 #holdout-benchmarks{display:flex;flex-direction:column;gap:8px}
-.bench-grid{display:grid;grid-template-columns:repeat(4,1fr);border:var(--border)}
+.bench-grid{display:grid;grid-template-columns:repeat(5,1fr);border:var(--border)}
+.bench-domains{display:grid;grid-template-columns:repeat(3,1fr);gap:1px 8px;font:9px var(--mono);color:var(--muted)}
+.bench-domains span b{color:var(--ink);font-weight:700}
+.bench-domains span i{font-style:normal;opacity:.8}
 .bench-card{padding:12px 14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;gap:6px;min-width:0}
 .bench-card:last-child{border-right:0}
 .bench-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
@@ -136,6 +139,11 @@ tr:hover small{color:inherit}
 .bench-spark-wrap{position:relative;height:46px;width:100%;margin-top:2px}
 .bench-spark{width:100%;height:46px;display:block;overflow:visible}
 .bench-spark-tip{position:absolute;top:0;right:0;font:9px var(--mono);background:var(--paper);border:1px dotted var(--faint);padding:1px 4px;pointer-events:none;white-space:nowrap}
+@media (max-width:1200px) and (min-width:961px){
+  .bench-grid{grid-template-columns:repeat(3,1fr)}
+  .bench-card{border-bottom:1px dotted var(--faint)}
+  .bench-card:nth-child(3){border-right:0}
+}
 @media (max-width:960px){
   .bench-grid{grid-template-columns:repeat(2,1fr)}
   .bench-card:nth-child(2){border-right:0}
@@ -175,9 +183,9 @@ tr:hover small{color:inherit}
       </div>
       <div class="bench-grid" id="bench-grid">
         <div class="bench-card" data-bench="private_ppl">
-          <div class="bench-head"><span class="bench-name">PRIVATE HOLDOUT PPL</span><span class="bench-metric">PPL ↓</span></div>
+          <div class="bench-head"><span class="bench-name">PRIVATE HOLDOUT BPB</span><span class="bench-metric">BITS/BYTE ↓</span></div>
           <div class="bench-val-row"><span class="bench-val" id="bval-private_ppl">--</span><span class="bench-delta is-flat" id="bdel-private_ppl">--</span></div>
-          <div class="bench-sub"><span id="bbase-private_ppl">E0: --</span><span id="bnote-private_ppl">262K TOK · PRIVATE</span></div>
+          <div class="bench-sub"><span id="bbase-private_ppl">E0: --</span><span id="bnote-private_ppl">PPL -- · 262K TOK · PRIVATE</span></div>
           <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-private_ppl" role="img" aria-label="Private Holdout PPL across epochs"></svg><div class="bench-spark-tip" id="btip-private_ppl" hidden></div></div>
         </div>
         <div class="bench-card" data-bench="hellaswag">
@@ -198,6 +206,13 @@ tr:hover small{color:inherit}
           <div class="bench-sub"><span id="bbase-mmlu_5shot">E0: --</span><span id="bnote-mmlu_5shot">N=1,140 · 57 SUBJ</span></div>
           <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-mmlu_5shot" role="img" aria-label="MMLU 5-shot accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-mmlu_5shot" hidden></div></div>
         </div>
+        <div class="bench-card" data-bench="uncheatable_bpb">
+          <div class="bench-head"><span class="bench-name">UNCHEATABLEEVAL</span><span class="bench-metric">BITS/BYTE ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-uncheatable_bpb">--</span><span class="bench-delta is-flat" id="bdel-uncheatable_bpb">--</span></div>
+          <div class="bench-sub"><span id="bbase-uncheatable_bpb">E0: --</span><span id="bnote-uncheatable_bpb">2026-10 · 7,500 DOCS</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-uncheatable_bpb" role="img" aria-label="UncheatableEval bits per byte across epochs"></svg><div class="bench-spark-tip" id="btip-uncheatable_bpb" hidden></div></div>
+          <div class="bench-domains" id="bdom-uncheatable_bpb" title="Bits per byte by domain (current vs Epoch 0)"></div>
+        </div>
       </div>
     </section>
     <dl class="weight-grid">
@@ -216,7 +231,7 @@ tr:hover small{color:inherit}
         <div id="mini-loss-tip" hidden></div>
       </div>
       <div class="table-wrap" id="epochs">
-        <table><thead><tr><th>Epoch</th><th>Status</th><th>Merged / Coalition loss</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
+        <table><thead><tr><th>Epoch</th><th>Status</th><th title="Mean NLL in nats per scored token · bits per byte on the same eval slice">Merged / Coalition loss (nats/tok · BPB)</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
         <tbody id="series"></tbody></table>
       </div>
     </section>
@@ -459,10 +474,10 @@ function renderEval(e, p, liveEval, rollingWeights) {
   const evalHead = el("eval-heading");
   if (evalHead) evalHead.textContent = isOptMerge ? "OPTIMAL-WEIGHT MERGE EVALUATIONS" : "LOO EVALUATIONS";
   items.push(["Scoring", isOptMerge ? "Direct Optimal-Weight Merge (min_{α≥0} L)" : "LOO-LCB"]);
-  if (liveEval && liveEval.base_loss != null) items.push(["Base loss", fixed(liveEval.base_loss)]);
+  if (liveEval && liveEval.base_loss != null) items.push(["Base loss", withBpb(liveEval.base_loss, liveEval.epoch ?? (p && p.epoch))]);
   if (liveEval && (liveEval.optimal_merge_loss != null || liveEval.coalition_loss != null)) {
     const optLoss = liveEval.optimal_merge_loss ?? liveEval.coalition_loss;
-    items.push([isOptMerge ? "Optimal merge loss" : "Live coalition loss", fixed(optLoss)]);
+    items.push([isOptMerge ? "Optimal merge loss" : "Live coalition loss", withBpb(optLoss, liveEval.epoch ?? (p && p.epoch))]);
   }
   if (liveEval && liveEval.optimal_merge_gain != null) {
     items.push(["Merge gain (base − opt)", signed(liveEval.optimal_merge_gain)]);
@@ -610,7 +625,7 @@ function drawChart() {
     cursor.setAttribute("x2",x(i));
     cursor.setAttribute("opacity",1);
     const lines = ["EPOCH "+r.epoch+(epochUnfinished(r) ? " ("+label(r.status || "evaluating")+")" : ""),
-      "COALITION  "+fixed(r.coalition_loss ?? r.eval_loss_after_same_slice)];
+      "COALITION  "+withBpb(r.coalition_loss ?? r.eval_loss_after_same_slice, r.epoch)];
     const dp = epochDelta(r);
     if (dp != null) lines.push("Δ VS PREV  "+signed(dp));
     lines.push(mergedText(r), "COMMITTED "+show(r.n_committed));
@@ -628,6 +643,42 @@ new ResizeObserver(drawChart).observe(chart);
 // reloaded the merged checkpoint), so its coalition loss is not comparable. Data left as recorded.
 const EPOCH_NOTES = {1: "Scored on a stale base checkpoint (eval servers had not reloaded the merged model); not comparable."};
 function epochNote(r) { return EPOCH_NOTES[r.epoch] || null; }
+// Display-only BPB conversion of epoch eval losses (nats/token -> bits/byte), from
+// mech1-eval-bpb.json computed from each epoch's published round-0 eval slice.
+let evalBpb = null;
+function epochBpbFactor(epoch) {
+  if (!evalBpb || epoch == null) return null;
+  const e = (evalBpb.epochs || {})[String(epoch)];
+  const st = e && finiteNum(e.round0_scored_tokens), sb = e && finiteNum(e.round0_scored_bytes);
+  return st && sb ? st / (Math.LN2 * sb) : null;
+}
+function withBpb(loss, epoch) {
+  const v = finiteNum(loss);
+  if (v == null) return fixed(loss);
+  const f = epochBpbFactor(epoch);
+  return f == null ? fixed(v) : fixed(v) + " · " + (v * f).toFixed(4) + " BPB";
+}
+function latestEpochBpb() {
+  const rows = ((data && data.epochs) || []).filter(r => !epochUnfinished(r) && epochCoalition(r) != null);
+  if (!rows.length) return null;
+  const r = rows[rows.length - 1];
+  const f = epochBpbFactor(r.epoch);
+  return f == null ? null : epochCoalition(r) * f;
+}
+async function refreshEvalBpb() {
+  try {
+    const res = await fetch("./mech1-eval-bpb.json?t=" + Date.now(), {cache: "no-store"});
+    if (res.ok) {
+      evalBpb = await res.json();
+      if (data) render();
+    }
+  } catch (error) {
+    /* display-only; ignore */
+  } finally {
+    setTimeout(refreshEvalBpb, 300000);
+  }
+}
+refreshEvalBpb();
 function epochCoalition(r) { return r.coalition_loss ?? r.eval_loss_after_same_slice; }
 function epochDelta(r) {
   if (r.delta != null) return r.delta;
@@ -653,6 +704,10 @@ function render() {
   el("current").textContent = "EPOCH "+show(n.current_epoch)+" / K "+show(n.k);
   el("epoch").textContent = show(n.current_epoch);
   el("loss").textContent = fixed(n.latest_loss);
+  {
+    const lb = latestEpochBpb();
+    if (lb != null) el("loss").textContent = fixed(n.latest_loss) + " · " + lb.toFixed(4) + " BPB";
+  }
   let totalDelta = n.total_delta;
   if (totalDelta == null && n.initial_loss != null && n.latest_loss != null) totalDelta = n.latest_loss - n.initial_loss;
   el("delta").textContent = signed(totalDelta);
@@ -665,7 +720,7 @@ function render() {
     const ep = cell(tr,r.epoch);
     if (epochNote(r)) { ep.title = epochNote(r); ep.textContent = r.epoch + " *"; }
     cell(tr,label(r.status || "published"),"verdict");
-    cell(tr,fixed(r.coalition_loss ?? r.eval_loss_after_same_slice));
+    cell(tr,withBpb(r.coalition_loss ?? r.eval_loss_after_same_slice, r.epoch));
     const dp = epochDelta(r);
     cell(tr,signed(dp),tone(dp));
     cell(tr,r.n_committed);
@@ -731,10 +786,11 @@ refreshMarket();
 // Holdout benchmarks strip (top of page, monitoring-only, 2x/day).
 const BENCHMARKS_URL = "{{BENCHMARKS_URL}}";
 const BENCH_KEYS = [
-  {key: "private_ppl", metric: "ppl", unit: "ppl", higherIsBetter: false},
+  {key: "private_ppl", metric: "bpb", unit: "bpb", higherIsBetter: false},
   {key: "hellaswag", metric: "acc_norm", unit: "pct", higherIsBetter: true},
   {key: "arc_challenge", metric: "acc_norm", unit: "pct", higherIsBetter: true},
   {key: "mmlu_5shot", metric: "acc", unit: "pct", higherIsBetter: true},
+  {key: "uncheatable_bpb", metric: "bpb", unit: "bpb", higherIsBetter: false},
 ];
 let benchData = null;
 
@@ -747,7 +803,9 @@ function fmtCompactPpl(v) {
 }
 function fmtBenchVal(val, unit) {
   if (val == null || !Number.isFinite(val)) return "--";
-  return unit === "pct" ? (val * 100).toFixed(1) + "%" : fmtCompactPpl(val);
+  if (unit === "pct") return (val * 100).toFixed(1) + "%";
+  if (unit === "bpb") return val.toFixed(4);
+  return fmtCompactPpl(val);
 }
 function fmtBenchDelta(delta, unit) {
   if (delta == null || !Number.isFinite(delta)) return "--";
@@ -755,6 +813,7 @@ function fmtBenchDelta(delta, unit) {
     const pp = delta * 100;
     return (pp > 0 ? "+" : "") + pp.toFixed(2) + " pp";
   }
+  if (unit === "bpb") return (delta > 0 ? "+" : delta < 0 ? "−" : "") + Math.abs(delta).toFixed(4);
   return (delta > 0 ? "+" : "") + fmtCompactPpl(delta);
 }
 function drawBenchSpark(spec, history, baseVal) {
@@ -850,7 +909,43 @@ function renderBenchmarks(b) {
         delEl.className = "bench-delta " + (improved ? "is-good" : (regressed ? "is-bad" : "is-flat"));
       }
     }
+    if (spec.key === "private_ppl") {
+      const noteEl = el("bnote-private_ppl");
+      const pv = curObj ? finiteNum(curObj.ppl) : null;
+      if (noteEl) noteEl.textContent = "PPL " + (pv != null ? fmtCompactPpl(pv) : "--") + " · 262K TOK · PRIVATE";
+    }
+    if (spec.key === "uncheatable_bpb") renderUncheatableDomains(curObj, baseObj);
     drawBenchSpark(spec, b.history || [], baseVal);
+  }
+}
+const UE_DOMAINS = ["code", "papers", "fiction", "wikipedia", "news", "markdown"];
+function renderUncheatableDomains(curObj, baseObj) {
+  const box = el("bdom-uncheatable_bpb");
+  if (!box) return;
+  box.replaceChildren();
+  const cd = (curObj && curObj.domains) || {};
+  const bd = (baseObj && baseObj.domains) || {};
+  for (const d of UE_DOMAINS) {
+    const c = cd[d] ? finiteNum(cd[d].bpb) : null;
+    const b0 = bd[d] ? finiteNum(bd[d].bpb) : null;
+    if (c == null && b0 == null) continue;
+    const span = document.createElement("span");
+    const name = document.createTextNode(d.toUpperCase() + " ");
+    const val = document.createElement("b");
+    val.textContent = c != null ? c.toFixed(3) : (b0 != null ? b0.toFixed(3) : "--");
+    span.append(name, val);
+    if (c != null && b0 != null && curObj !== baseObj) {
+      const dd = document.createElement("i");
+      const diff = c - b0;
+      dd.textContent = " " + (diff > 0 ? "+" : diff < 0 ? "−" : "") + Math.abs(diff).toFixed(3);
+      span.append(dd);
+    } else if (b0 != null) {
+      const dd = document.createElement("i");
+      dd.textContent = " E0";
+      span.append(dd);
+    }
+    span.title = d + ": " + (c != null ? c.toFixed(4) : "--") + " BPB, Epoch 0 " + (b0 != null ? b0.toFixed(4) : "--");
+    box.append(span);
   }
 }
 async function refreshBenchmarks() {

@@ -17,10 +17,11 @@ BENCHMARKS_SCHEMA_VERSION = 1
 
 BENCHMARK_DEFS: dict[str, dict[str, Any]] = {
     "private_ppl": {
-        "name": "Private Holdout PPL",
-        "short_name": "HOLD-OUT PPL",
-        "metric": "ppl",
-        "unit": "ppl",
+        "name": "Private Holdout BPB",
+        "short_name": "HOLD-OUT BPB",
+        "metric": "bpb",
+        "secondary_metric": "ppl",
+        "unit": "bpb",
         "higher_is_better": False,
         "description": "Fixed private post-2025 corpus (262K tokens, disjoint from training/eval, never published)",
     },
@@ -39,6 +40,14 @@ BENCHMARK_DEFS: dict[str, dict[str, Any]] = {
         "unit": "pct",
         "higher_is_better": True,
         "description": "Grade-school science reasoning (full 1,172-example test split, acc_norm)",
+    },
+    "uncheatable_bpb": {
+        "name": "UncheatableEval BPB",
+        "short_name": "UNCHEATABLE BPB",
+        "metric": "bpb",
+        "unit": "bpb",
+        "higher_is_better": False,
+        "description": "UncheatableEval-2026-10 bits per byte, overall and by domain (all 7,500 docs, official chunking/BOS conventions)",
     },
     "mmlu_5shot": {
         "name": "MMLU (5-shot)",

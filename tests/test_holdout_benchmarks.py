@@ -83,13 +83,13 @@ def test_vllm_scorer_aborts_before_request():
 def test_history_store_deltas_and_publisher_guard(tmp_path: Path):
     hist_path = tmp_path / "benchmarks_history.json"
     base_scores = {
-        "private_ppl": {"ppl": 20.0, "mean_nll": 2.9957},
+        "private_ppl": {"ppl": 20.0, "mean_nll": 2.9957, "bpb": 6.0},
         "hellaswag": {"acc_norm": 0.30, "acc": 0.28, "n": 1000},
         "arc_challenge": {"acc_norm": 0.25, "acc": 0.24, "n": 1172},
         "mmlu_5shot": {"acc": 0.25, "acc_norm": 0.25, "n": 1140},
     }
     live_scores = {
-        "private_ppl": {"ppl": 14.5, "mean_nll": 2.6741},
+        "private_ppl": {"ppl": 14.5, "mean_nll": 2.6741, "bpb": 5.4},
         "hellaswag": {"acc_norm": 0.38, "acc": 0.35, "n": 1000},
         "arc_challenge": {"acc_norm": 0.31, "acc": 0.29, "n": 1172},
         "mmlu_5shot": {"acc": 0.33, "acc_norm": 0.33, "n": 1140},
@@ -101,7 +101,7 @@ def test_history_store_deltas_and_publisher_guard(tmp_path: Path):
     assert payload["monitoring_only"] is True
     assert payload["baseline"]["epoch"] == 0
     assert payload["latest"]["epoch"] == 77
-    assert payload["latest"]["deltas_vs_baseline"]["private_ppl"] == pytest.approx(-5.5)
+    assert payload["latest"]["deltas_vs_baseline"]["private_ppl"] == pytest.approx(-0.6)
     assert payload["latest"]["deltas_vs_baseline"]["hellaswag"] == pytest.approx(0.08)
     assert payload["latest"]["deltas_vs_baseline"]["arc_challenge"] == pytest.approx(0.06)
     assert payload["latest"]["deltas_vs_baseline"]["mmlu_5shot"] == pytest.approx(0.08)

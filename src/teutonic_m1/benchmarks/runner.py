@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import re
 import sys
 import time
@@ -24,6 +25,7 @@ from typing import Any, Callable, Optional, Sequence
 import requests
 
 from teutonic_m1.benchmarks.datasets import load_pinned_tokenizer, prepare_all_datasets
+from teutonic_m1.benchmarks.uncheatable import score_uncheatable
 from teutonic_m1.benchmarks.scorer import (
     BenchmarkAbortedError,
     LocalHFMultiGPUScorer,
@@ -131,6 +133,24 @@ def inspect_eval_servers(base_urls: Sequence[str], *, timeout: float = 5.0) -> t
     return True, "all eval servers healthy and aligned", next(iter(roots))
 
 
+def add_private_ppl_bpb(entry: dict[str, Any], holdout_dir: Path) -> None:
+    """Add bits-per-byte to a private_ppl score from stored NLL and frozen byte count."""
+    bp = Path(holdout_dir) / "private_ppl_v1.bytes.json"
+    if not bp.is_file():
+        return
+    try:
+        info = json.loads(bp.read_text(encoding="utf-8"))
+        n_bytes = int(info["n_scored_bytes"])
+        n_tokens = int(entry.get("n_tokens") or 0)
+        mean_nll = float(entry["mean_nll"])
+    except Exception:  # noqa: BLE001
+        return
+    if n_bytes <= 0 or n_tokens <= 0:
+        return
+    entry["n_bytes"] = n_bytes
+    entry["bpb"] = round(mean_nll * n_tokens / (math.log(2.0) * n_bytes), 6)
+
+
 def evaluate_all_benchmarks(
     scorer: Any,
     holdout_dir: Path,
@@ -150,6 +170,7 @@ def evaluate_all_benchmarks(
     ppl_starts = [1] * len(ppl_seqs)
     ppl_lls = scorer.score_spans(ppl_seqs, ppl_starts, batch_size=ppl_batch_size)
     scores["private_ppl"] = score_ppl_from_logliks(ppl_seqs, ppl_lls)
+    add_private_ppl_bpb(scores["private_ppl"], holdout_dir)
     log(
         f"[benchmarks] private_ppl: ppl={scores['private_ppl']['ppl']:.4f} "
         f"(nll={scores['private_ppl']['mean_nll']:.4f}) in {time.monotonic()-t0:.1f}s"
@@ -157,6 +178,11 @@ def evaluate_all_benchmarks(
 
     def encode_fn(text: str) -> list[int]:
         return tokenizer.encode(text, add_special_tokens=False)
+
+    # 5. UncheatableEval bits per byte (overall + per domain), if installed
+    unc = score_uncheatable(scorer, holdout_dir, batch_size=max(1, ppl_batch_size // 2), log=log)
+    if unc is not None:
+        scores["uncheatable_bpb"] = unc
 
     # 2, 3, 4. HellaSwag, ARC-Challenge, MMLU 5-shot
     mc_files = [
@@ -372,6 +398,85 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         time.sleep(poll_s)
 
 
+def cmd_score_uncheatable_baseline(args: argparse.Namespace) -> int:
+    """Score ONLY UncheatableEval on the Epoch 0 baseline via a temporary vLLM server.
+
+    Merges the result into the existing baseline entry without touching its other scores.
+    """
+    from teutonic_m1.benchmarks.store import save_history
+    from teutonic_m1.benchmarks.uncheatable import score_uncheatable
+
+    holdout_dir = Path(args.holdout_dir)
+    dash_json = Path(args.dashboard_json)
+    if not args.skip_window_check:
+        ok, msg, _ = inspect_submission_window(dash_json, min_remaining_blocks=args.min_start_blocks)
+        if not ok:
+            print(f"[benchmarks] Skipping baseline scoring: {msg}", flush=True)
+            return 2
+    urls = [u.strip() for u in args.eval_urls.split(",") if u.strip()]
+
+    def abort_check() -> Optional[str]:
+        if args.skip_window_check:
+            return None
+        ok_w, reason_w, _ = inspect_submission_window(dash_json, min_remaining_blocks=args.min_abort_blocks)
+        return None if ok_w else reason_w
+
+    t0 = time.monotonic()
+    scorer = VLLMPoolScorer(urls, batch_size=args.batch_size, workers_per_url=args.workers_per_url, abort_check=abort_check)
+    try:
+        res = score_uncheatable(scorer, holdout_dir, batch_size=args.batch_size)
+    except BenchmarkAbortedError as exc:
+        print(f"[benchmarks] ABORTED cleanly to protect validation: {exc}", flush=True)
+        return 5
+    finally:
+        scorer.close()
+    if res is None:
+        print("[benchmarks] UncheatableEval dataset not installed", flush=True)
+        return 6
+    dur = round(time.monotonic() - t0, 1)
+    res = dict(res)
+    res["duration_s"] = dur
+    res["scorer"] = args.scorer_label
+    res["scored_at"] = utc_now_iso()
+    hist_path = holdout_dir / "benchmarks_history.json"
+    hist = load_history(hist_path)
+    base = hist.get("baseline")
+    if not isinstance(base, dict):
+        print("[benchmarks] no baseline entry to merge into", flush=True)
+        return 7
+    base.setdefault("scores", {})["uncheatable_bpb"] = res
+    for r in hist.get("runs") or []:
+        if r.get("is_baseline") and int(r.get("epoch", -1)) == int(base.get("epoch", 0)):
+            r.setdefault("scores", {})["uncheatable_bpb"] = res
+    save_history(hist_path, hist)
+    _publish_history(holdout_dir, hist, Path(args.site_r2_env) if args.site_r2_env else None)
+    print(f"[benchmarks] baseline uncheatable_bpb={res['bpb']} merged in {dur:.1f}s", flush=True)
+    return 0
+
+
+def cmd_backfill_private_bpb(args: argparse.Namespace) -> int:
+    """Add BPB to every stored private_ppl score (baseline + history) from stored NLL."""
+    from teutonic_m1.benchmarks.store import save_history
+
+    holdout_dir = Path(args.holdout_dir)
+    hist_path = holdout_dir / "benchmarks_history.json"
+    hist = load_history(hist_path)
+    n = 0
+    entries = list(hist.get("runs") or [])
+    if isinstance(hist.get("baseline"), dict):
+        entries.append(hist["baseline"])
+    for e in entries:
+        pp = (e.get("scores") or {}).get("private_ppl")
+        if isinstance(pp, dict):
+            add_private_ppl_bpb(pp, holdout_dir)
+            n += 1
+            print(f"[benchmarks] epoch {e.get('epoch')} baseline={bool(e.get('is_baseline'))} ppl={pp.get('ppl')} bpb={pp.get('bpb')}")
+    save_history(hist_path, hist)
+    _publish_history(holdout_dir, hist, Path(args.site_r2_env) if args.site_r2_env else None)
+    print(f"[benchmarks] backfilled private BPB on {n} entries")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="SN3 Mechanism 1 holdout benchmark runner")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -407,6 +512,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sp.add_argument("--interval-hours", type=float, default=12.0)
             sp.add_argument("--poll-seconds", type=float, default=60.0)
 
+    p_ub = sub.add_parser("score-uncheatable-baseline", help="Score UncheatableEval on Epoch 0 via a temporary vLLM server and merge into baseline")
+    p_ub.add_argument("--holdout-dir", default=str(DEFAULT_HOLDOUT_DIR))
+    p_ub.add_argument("--dashboard-json", default=str(DEFAULT_DASHBOARD_JSON))
+    p_ub.add_argument("--eval-urls", default="http://127.0.0.1:8099")
+    p_ub.add_argument("--workers-per-url", type=int, default=4)
+    p_ub.add_argument("--batch-size", type=int, default=4)
+    p_ub.add_argument("--min-start-blocks", type=int, default=60)
+    p_ub.add_argument("--min-abort-blocks", type=int, default=25)
+    p_ub.add_argument("--site-r2-env", default=str(DEFAULT_SITE_R2_ENV))
+    p_ub.add_argument("--scorer-label", default="vllm_tp4_b300_temp")
+    p_ub.add_argument("--skip-window-check", action="store_true")
+
+    p_bf = sub.add_parser("backfill-private-bpb", help="Add BPB to stored private holdout scores")
+    p_bf.add_argument("--holdout-dir", default=str(DEFAULT_HOLDOUT_DIR))
+    p_bf.add_argument("--site-r2-env", default=str(DEFAULT_SITE_R2_ENV))
+
     args = p.parse_args(argv)
     if args.cmd == "prepare":
         prepare_all_datasets(args.holdout_dir, local_checkpoint_dir=args.checkpoint, force=args.force)
@@ -417,6 +538,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_run_live(args)
     if args.cmd == "daemon":
         return cmd_daemon(args)
+    if args.cmd == "score-uncheatable-baseline":
+        return cmd_score_uncheatable_baseline(args)
+    if args.cmd == "backfill-private-bpb":
+        return cmd_backfill_private_bpb(args)
     return 1
 
 
