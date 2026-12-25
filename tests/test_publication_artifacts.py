@@ -331,3 +331,50 @@ def test_publish_post_merge_reeval_base_uses_gate_base_field(tmp_path: Path) -> 
     res = json.loads(fake.objects["published/epoch_0004/eval_results.json"])
     assert res["post_merge_gate"]["per_seq_base_field"] == "per_doc_losses.post_merge_gate.base"
     db.close()
+
+
+def test_publish_epoch_artifacts_includes_optimal_merge_trace_in_eval_audit(tmp_path: Path) -> None:
+    db = ValidatorStateStore(tmp_path / "state.db")
+    db.ensure_epoch(5, start_block=10, status="published")
+    db.update_epoch(5, status="published", close_block=20, close_reason="fixed_window")
+    _job(db, 5, "coalition", "1,2", [1.0, 1.0])
+    _job(db, 5, "loo", "left_out=1|", [1.1, 1.1])
+    _job(db, 5, "loo", "left_out=2|", [1.05, 1.05])
+    store, fake = _store()
+    trace = {
+        "schema_version": 1,
+        "base_loss": 1.2,
+        "ordered_uids": [1, 2],
+        "warm_start": {"selected": "prop@0.5", "best_loss": 1.05, "candidates": []},
+        "sweeps": [
+            {
+                "sweep": 0,
+                "budget_exhausted": False,
+                "steps": [
+                    {
+                        "uid": 1,
+                        "alpha_before": 0.3,
+                        "loss_before": 1.05,
+                        "alpha_after": 0.5,
+                        "loss_after": 1.0,
+                        "updated": True,
+                        "candidates": [{"alpha": 0.0, "loss": 1.1}, {"alpha": 0.5, "loss": 1.0}],
+                    }
+                ],
+            }
+        ],
+        "sweeps_completed": 1,
+        "eval_passes": 10,
+        "converged": True,
+        "budget_exhausted": False,
+        "final_loss": 1.0,
+        "final_weights": {"1": 0.5, "2": 0.25},
+    }
+    publish_epoch_artifacts(db, store, 5, local_dir=tmp_path / "pub", optimal_merge_trace=trace)
+    audit = json.loads(fake.objects["published/epoch_0005/eval_audit.json"])
+    assert audit["optimal_merge_trace"] == trace
+    local_audit = json.loads((tmp_path / "pub" / "eval_audit.json").read_text(encoding="utf-8"))
+    assert local_audit["optimal_merge_trace"] == trace
+    res = json.loads(fake.objects["published/epoch_0005/eval_results.json"])
+    assert "optimal_merge_trace" not in res
+    db.close()

@@ -367,3 +367,71 @@ def test_cli_run_epoch_end_to_end_direct_optimal_merge_no_cancellation(
         assert dash["network"]["scoring_mode"] == SCORING_MODE_DIRECT_OPTIMAL_MERGE
         ep_rows = [e for e in dash["epochs"] if e["epoch"] == 0]
         assert ep_rows and ep_rows[0]["scoring_mode"] == SCORING_MODE_DIRECT_OPTIMAL_MERGE
+
+
+def test_optimize_merge_weights_direct_records_per_sweep_trace() -> None:
+    """optimize_merge_weights_direct records warm-start and per-sweep (uid, alpha, loss) traces for m>=2 and m==1."""
+    vecs = {"a1": (1.0, 0.0), "a2": (0.0, 2.0), "a3": (-0.3, -0.3)}
+    pool = _QuadraticPool(vecs, target=(1.0, 1.0))
+    refs = [_Ref(10, "a1"), _Ref(20, "a2"), _Ref(30, "a3")]
+    seqs = _seqs(10)
+    base_res = pool.loss_coalition(seqs, [])
+
+    opt = optimize_merge_weights_direct(
+        pool=pool,
+        valid_refs=refs,
+        eval_seqs=seqs,
+        base_per_seq=base_res.per_seq_nll,
+        standalone={"miners": {"10": {"solo_delta": 0.4}, "20": {"solo_delta": 0.2}, "30": {"solo_delta": 0.01}}},
+        max_alpha=2.0,
+        max_sweeps=2,
+        eval_budget_seconds=0.0,
+    )
+    assert opt.trace is not None
+    assert opt.trace["schema_version"] == 1
+    assert opt.trace["ordered_uids"] == [10, 20, 30]
+    ws = opt.trace["warm_start"]
+    assert ws is not None
+    assert ws["selected"] is not None
+    assert len(ws["candidates"]) >= 2
+    assert all("name" in c and "loss" in c and "weights" in c for c in ws["candidates"])
+    assert len(opt.trace["sweeps"]) == opt.sweeps_completed
+    first_sweep = opt.trace["sweeps"][0]
+    assert first_sweep["sweep"] == 0
+    assert first_sweep["budget_exhausted"] is False
+    assert [s["uid"] for s in first_sweep["steps"]] == [10, 20, 30]
+    for step in first_sweep["steps"]:
+        assert len(step["candidates"]) >= 1
+        assert all("alpha" in c and "loss" in c for c in step["candidates"])
+        assert isinstance(step["updated"], bool)
+
+    # Single-miner (m == 1) trace
+    opt1 = optimize_merge_weights_direct(
+        pool=pool,
+        valid_refs=[_Ref(10, "a1")],
+        eval_seqs=seqs,
+        base_per_seq=base_res.per_seq_nll,
+        standalone={"miners": {"10": {"solo_delta": 0.4}}},
+        max_alpha=2.0,
+        eval_budget_seconds=0.0,
+    )
+    assert opt1.trace is not None
+    assert opt1.trace["warm_start"] is None
+    assert len(opt1.trace["sweeps"]) == 1
+    assert opt1.trace["sweeps"][0]["steps"][0]["uid"] == 10
+    assert len(opt1.trace["sweeps"][0]["steps"][0]["candidates"]) >= 1
+
+    # Full epoch runner propagates optimization_trace
+    epoch_res, _, _, _ = run_direct_optimal_merge_epoch(
+        pool=pool,
+        valid_refs=refs,
+        sample_round_fn=lambda r: _seqs(10, offset=r * 10),
+        eval_budget_seconds=0.0,
+        lcb_z=2.0,
+        gain_scale=0.05,
+        eval_seq_len=8,
+        epoch=99,
+    )
+    assert epoch_res.optimization_trace is not None
+    assert epoch_res.optimization_trace["schema_version"] == 1
+    assert len(epoch_res.optimization_trace["sweeps"]) >= 1

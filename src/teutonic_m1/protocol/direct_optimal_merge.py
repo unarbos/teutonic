@@ -83,6 +83,7 @@ class DirectOptimalEpochResult:
     converged: bool = True
     scoring_mode: str = SCORING_MODE_DIRECT_OPTIMAL_MERGE
     results: dict[int, DirectOptimalMinerResult] = field(default_factory=dict)
+    optimization_trace: Optional[dict[str, Any]] = None
 
     @property
     def coalition_mean_loss(self) -> float:
@@ -115,6 +116,11 @@ class OptimalMergeOptimizationResult:
     eval_passes: int
     converged: bool
     budget_exhausted: bool
+    trace: Optional[dict[str, Any]] = None
+
+
+def _finite_or_none(v: float) -> Optional[float]:
+    return float(v) if math.isfinite(v) else None
 
 
 def unweighted_seq_mean(res: Any, n_seqs: int) -> tuple[float, list[float]]:
@@ -275,8 +281,9 @@ def optimize_merge_weights_direct(
     t0 = float(clock()) if t_start is None else float(t_start)
 
     if not valid_refs or not eval_seqs or not math.isfinite(base_loss) or cap <= _ZERO_TOL:
+        empty_weights = {int(r.uid): 0.0 for r in valid_refs}
         return OptimalMergeOptimizationResult(
-            weights={int(r.uid): 0.0 for r in valid_refs},
+            weights=empty_weights,
             optimal_loss=base_loss,
             optimal_per_seq=base_list,
             base_loss=base_loss,
@@ -284,6 +291,21 @@ def optimize_merge_weights_direct(
             eval_passes=0,
             converged=True,
             budget_exhausted=False,
+            trace={
+                "schema_version": 1,
+                "base_loss": _finite_or_none(base_loss),
+                "max_alpha": float(cap),
+                "min_improvement": float(min_improvement),
+                "ordered_uids": [],
+                "warm_start": None,
+                "sweeps": [],
+                "sweeps_completed": 0,
+                "eval_passes": 0,
+                "converged": True,
+                "budget_exhausted": False,
+                "final_loss": _finite_or_none(base_loss),
+                "final_weights": {str(int(u)): 0.0 for u in sorted(empty_weights)},
+            },
         )
 
     path_by_uid = {int(r.uid): r.path for r in valid_refs}
@@ -319,14 +341,17 @@ def optimize_merge_weights_direct(
                 seen_v.add(v)
                 uniq_grid.append(v)
         cands = [(v, f"opt:uid={u0}@{v:g}", [(path_by_uid[u0], v)]) for v in uniq_grid]
+        loss_before = best_loss
         res = _eval_wave_parallel(pool, eval_seqs, cands, progress=progress, on_progress=on_progress)
         eval_passes += len(cands)
+        updated_m1 = False
         for v in sorted(res.keys()):
             loss_v, per_seq_v = res[v]
             if math.isfinite(loss_v) and loss_v < best_loss - min_improvement:
                 best_loss = loss_v
                 best_per_seq = per_seq_v
                 alpha[u0] = float(v)
+                updated_m1 = True
         if (
             on_provisional_ready is not None
             and any(float(w) > _ZERO_TOL for w in alpha.values())
@@ -340,6 +365,40 @@ def optimize_merge_weights_direct(
                 )
             except Exception as exc:  # noqa: BLE001
                 print(f"[validator] WARNING: on_provisional_ready callback failed: {exc}", flush=True)
+        m1_trace = {
+            "schema_version": 1,
+            "base_loss": _finite_or_none(base_loss),
+            "max_alpha": float(cap),
+            "min_improvement": float(min_improvement),
+            "ordered_uids": [int(u0)],
+            "warm_start": None,
+            "sweeps": [
+                {
+                    "sweep": 0,
+                    "budget_exhausted": False,
+                    "steps": [
+                        {
+                            "uid": int(u0),
+                            "alpha_before": 0.0,
+                            "loss_before": _finite_or_none(loss_before),
+                            "alpha_after": float(alpha[u0]),
+                            "loss_after": _finite_or_none(best_loss),
+                            "updated": bool(updated_m1),
+                            "candidates": [
+                                {"alpha": float(v), "loss": _finite_or_none(res[v][0])}
+                                for v in sorted(res.keys())
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "sweeps_completed": 1,
+            "eval_passes": int(eval_passes),
+            "converged": True,
+            "budget_exhausted": False,
+            "final_loss": _finite_or_none(best_loss),
+            "final_weights": {str(int(u0)): float(alpha[u0])},
+        }
         return OptimalMergeOptimizationResult(
             weights=alpha,
             optimal_loss=best_loss,
@@ -349,6 +408,7 @@ def optimize_merge_weights_direct(
             eval_passes=eval_passes,
             converged=True,
             budget_exhausted=False,
+            trace=m1_trace,
         )
 
     warm_proposals: list[tuple[str, dict[int, float]]] = []
@@ -368,6 +428,7 @@ def optimize_merge_weights_direct(
 
     warm_cands: list[tuple[int, str, list[tuple[Any, float]]]] = []
     warm_alphas: dict[int, dict[int, float]] = {}
+    warm_names: dict[int, str] = {}
     seen_sigs: set[tuple[tuple[int, float], ...]] = {()}
     for name, wdict in warm_proposals:
         sig = _alpha_signature(wdict)
@@ -376,6 +437,7 @@ def optimize_merge_weights_direct(
         seen_sigs.add(sig)
         idx = len(warm_cands)
         warm_alphas[idx] = wdict
+        warm_names[idx] = name
         warm_cands.append((idx, f"opt:warm:{name}", _weighted_from_alpha(wdict, path_by_uid)))
         if len(warm_cands) >= max(1, min(8, max(len(pool), 7))):
             break
@@ -384,12 +446,26 @@ def optimize_merge_weights_direct(
     warm_res = _eval_wave_parallel(pool, eval_seqs, warm_cands, progress=progress, on_progress=on_progress)
     last_wave_s = max(0.0, float(clock()) - t_wave)
     eval_passes += len(warm_cands)
+    warm_selected: Optional[str] = None
     for idx in sorted(warm_res.keys()):
         loss_c, per_seq_c = warm_res[idx]
         if math.isfinite(loss_c) and loss_c < best_loss - min_improvement:
             best_loss = loss_c
             best_per_seq = per_seq_c
             alpha = dict(warm_alphas[idx])
+            warm_selected = warm_names[idx]
+    warm_start_trace = {
+        "selected": warm_selected,
+        "best_loss": _finite_or_none(best_loss),
+        "candidates": [
+            {
+                "name": warm_names[idx],
+                "loss": _finite_or_none(warm_res[idx][0]),
+                "weights": {str(int(u)): float(w) for u, w in sorted(warm_alphas[idx].items())},
+            }
+            for idx in sorted(warm_res.keys())
+        ],
+    }
 
     if (
         on_provisional_ready is not None
@@ -410,9 +486,11 @@ def optimize_merge_weights_direct(
     budget_exhausted = False
     budget_s = float(eval_budget_seconds)
     n_grid = min(8, max(len(pool), 6))
+    sweeps_trace: list[dict[str, Any]] = []
 
     for sweep in range(max(0, int(max_sweeps))):
         improved = False
+        sweep_steps: list[dict[str, Any]] = []
         for uid in ordered_uids:
             if budget_s > 0.0:
                 elapsed_s = max(0.0, float(clock()) - t0)
@@ -439,6 +517,8 @@ def optimize_merge_weights_direct(
             last_wave_s = max(0.0, float(clock()) - t_wave)
             eval_passes += len(wave_cands)
 
+            alpha_before = float(alpha[uid])
+            loss_before = best_loss
             best_v: Optional[float] = None
             best_v_loss = best_loss
             best_v_per_seq = best_per_seq
@@ -455,6 +535,28 @@ def optimize_merge_weights_direct(
                 best_per_seq = best_v_per_seq
                 improved = True
 
+            sweep_steps.append(
+                {
+                    "uid": int(uid),
+                    "alpha_before": alpha_before,
+                    "loss_before": _finite_or_none(loss_before),
+                    "alpha_after": float(alpha[uid]),
+                    "loss_after": _finite_or_none(best_loss),
+                    "updated": best_v is not None,
+                    "candidates": [
+                        {"alpha": float(v), "loss": _finite_or_none(wave_res[v][0])}
+                        for v in sorted(wave_res.keys())
+                    ],
+                }
+            )
+
+        sweeps_trace.append(
+            {
+                "sweep": int(sweep),
+                "budget_exhausted": bool(budget_exhausted),
+                "steps": sweep_steps,
+            }
+        )
         sweeps_completed += 1
         if budget_exhausted:
             break
@@ -463,6 +565,21 @@ def optimize_merge_weights_direct(
             break
 
     clean_alpha = {u: (float(w) if float(w) > _ZERO_TOL else 0.0) for u, w in alpha.items()}
+    trace = {
+        "schema_version": 1,
+        "base_loss": _finite_or_none(base_loss),
+        "max_alpha": float(cap),
+        "min_improvement": float(min_improvement),
+        "ordered_uids": [int(u) for u in ordered_uids],
+        "warm_start": warm_start_trace,
+        "sweeps": sweeps_trace,
+        "sweeps_completed": int(sweeps_completed),
+        "eval_passes": int(eval_passes),
+        "converged": bool(converged),
+        "budget_exhausted": bool(budget_exhausted),
+        "final_loss": _finite_or_none(best_loss),
+        "final_weights": {str(int(u)): float(w) for u, w in sorted(clean_alpha.items())},
+    }
     return OptimalMergeOptimizationResult(
         weights=clean_alpha,
         optimal_loss=best_loss,
@@ -472,6 +589,7 @@ def optimize_merge_weights_direct(
         eval_passes=eval_passes,
         converged=converged,
         budget_exhausted=budget_exhausted,
+        trace=trace,
     )
 
 
@@ -487,6 +605,7 @@ def score_direct_optimal_merge(
     sweeps_completed: int = 0,
     eval_passes: int = 0,
     converged: bool = True,
+    optimization_trace: Optional[dict[str, Any]] = None,
 ) -> DirectOptimalEpochResult:
     """Compute cheat-proof per-miner marginal gains and emission weights at alpha*."""
     if gain_scale <= 0.0:
@@ -558,6 +677,7 @@ def score_direct_optimal_merge(
         eval_passes=int(eval_passes),
         converged=bool(converged),
         results=results,
+        optimization_trace=optimization_trace,
     )
 
 
@@ -724,6 +844,7 @@ def run_direct_optimal_merge_epoch(
         sweeps_completed=opt.sweeps_completed,
         eval_passes=opt.eval_passes + (len(active_refs) if len(active_refs) > 1 else 0),
         converged=opt.converged,
+        optimization_trace=opt.trace,
     )
 
     elapsed_s = max(0.0, float(clock()) - t_start)

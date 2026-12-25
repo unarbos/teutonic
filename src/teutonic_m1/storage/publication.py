@@ -309,6 +309,7 @@ def build_epoch_publication(
     shadow_optimal_merge: Optional[dict[str, Any]] = None,
     scoring_mode: Optional[str] = None,
     optimal_merge: Optional[dict[str, Any]] = None,
+    optimal_merge_trace: Optional[dict[str, Any]] = None,
     shadow_house_momentum: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build eval_results, eval_audit, per_doc_losses and weights payloads for one epoch from the state DB."""
@@ -670,6 +671,8 @@ def build_epoch_publication(
             "base_loss": standalone.get("base_loss"),
             "miners": standalone.get("miners"),
         }
+    if optimal_merge_trace is not None:
+        audit_out["optimal_merge_trace"] = optimal_merge_trace
     audit_out["submissions_manifest_url"] = links["submissions_manifest_url"]
     audit_out["updated_at_utc"] = _now()
 

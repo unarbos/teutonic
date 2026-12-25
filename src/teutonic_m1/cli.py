@@ -3187,6 +3187,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                             "converged": bool(epoch_res.converged),
                             "blended_lora_mode": bool(blended_specs),
                         }
+                        optimal_merge_trace = getattr(epoch_res, "optimization_trace", None)
                         post_merge_gate: Optional[dict[str, Any]] = None
                         if winners:
                             t_gate = time.monotonic()
@@ -3633,6 +3634,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
                         status="published",
                         scoring_mode=SCORING_MODE_DIRECT_OPTIMAL_MERGE,
                         optimal_merge=locals().get("optimal_merge_summary"),
+                        optimal_merge_trace=locals().get("optimal_merge_trace"),
                         shadow_house_momentum=locals().get("shadow_house_momentum"),
                     )
                     print(
