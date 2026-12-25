@@ -656,7 +656,9 @@ function withBpb(loss, epoch) {
   const v = finiteNum(loss);
   if (v == null) return fixed(loss);
   const f = epochBpbFactor(epoch);
-  return f == null ? fixed(v) : fixed(v) + " · " + (v * f).toFixed(4) + " BPB";
+  if (f != null) return fixed(v) + " · " + (v * f).toFixed(4) + " BPB";
+  const e = evalBpb && (evalBpb.epochs || {})[String(epoch)];
+  return e ? fixed(v) + " · n/a BPB" : fixed(v);
 }
 function latestEpochBpb() {
   const rows = ((data && data.epochs) || []).filter(r => !epochUnfinished(r) && epochCoalition(r) != null);

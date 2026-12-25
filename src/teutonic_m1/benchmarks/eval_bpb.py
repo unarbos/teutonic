@@ -75,6 +75,7 @@ class EvalSliceBytes:
         self.idx2text = {p.index_path: p.text_path for p in pairs}
         self.index_files = glob.glob(str(self.cache_root / "indexes" / "**" / "*.npy"), recursive=True)
         self.loc: dict[str, tuple[str, int, int, int]] = {}
+        self.searched: set[str] = set()
         self.text: dict[str, str] = {}
         self.dtoks: dict[str, list[int]] = {}
 
@@ -93,9 +94,12 @@ class EvalSliceBytes:
         return v
 
     def locate(self, need: set[str]) -> None:
-        missing = need - set(self.loc)
+        # Ids already scanned for and absent are not rescanned (old epochs reference
+        # documents that are no longer in the current dataset indexes).
+        missing = need - set(self.loc) - self.searched
         if not missing:
             return
+        self.searched.update(missing)
         np = self.np
         nb = np.array([bytes.fromhex(d) for d in missing], dtype="V32")
         for f in self.index_files:
@@ -252,16 +256,66 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--dashboard-json", default="/root/validator_work/mech1-dashboard.json")
     ap.add_argument("--site-r2-env", default="")
     ap.add_argument("--max-epoch", type=int, default=10000)
+    ap.add_argument("--retry-errors", action="store_true", help="Recompute epochs previously recorded with an error")
+    ap.add_argument(
+        "--watch-seconds",
+        type=float,
+        default=0.0,
+        help="If > 0, repeat forever with this pause, picking up newly published epochs",
+    )
     args = ap.parse_args(argv)
 
+    shared: list[EvalSliceBytes] = []
+    while True:
+        try:
+            run_once(args, shared)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[eval-bpb] WARNING: {type(exc).__name__}: {exc}", flush=True)
+        if args.watch_seconds <= 0:
+            return 0
+        import time
+
+        time.sleep(args.watch_seconds)
+
+
+def run_once(args: argparse.Namespace, shared: Optional[list["EvalSliceBytes"]] = None) -> int:
     state_path = Path(args.state)
     state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.is_file() else {"epochs": {}}
-    m = EvalSliceBytes(args.cache_root, args.tokenizer, args.doc_cache)
+    if shared:
+        m = shared[0]
+    else:
+        m = EvalSliceBytes(args.cache_root, args.tokenizer, args.doc_cache)
+        if shared is not None:
+            shared.append(m)
+    # One index scan for every published eval doc id (the indexes hold ~284M rows).
+    all_ids: set[str] = set()
+    ep = 0
+    misses = 0
+    while ep <= args.max_epoch and misses < 3:
+        raw = _curl(f"{PUBLIC_R2}/published/epoch_{ep:04d}/eval_audit.json")
+        if raw is None:
+            misses += 1
+            ep += 1
+            continue
+        misses = 0
+        for r in range(6):
+            rows = m.fetch_round(ep, r)
+            if rows is None:
+                break
+            all_ids.update(d for row in rows for d in row)
+        ep += 1
+    print(f"[eval-bpb] locating {len(all_ids)} doc ids in dataset indexes", flush=True)
+    m.locate(all_ids)
+    print(f"[eval-bpb] located {len(all_ids & set(m.loc))}", flush=True)
     ep = 0
     misses = 0
     while ep <= args.max_epoch and misses < 3:
         key = str(ep)
-        if key in state["epochs"] and state["epochs"][key].get("rounds"):
+        prev = (state["epochs"].get(key) or {}).get("rounds") or {}
+        if prev and "error" not in (prev.get("0") or {"error": "missing"}):
+            ep += 1
+            continue
+        if prev and not args.retry_errors:
             ep += 1
             continue
         raw = _curl(f"{PUBLIC_R2}/published/epoch_{ep:04d}/eval_audit.json")
