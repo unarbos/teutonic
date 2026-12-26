@@ -377,12 +377,15 @@ teutonic-miner stream-run \
   --keyfile ~/.bittensor/wallets/miner/hotkeys/h0 \
   --commit-keyfile ~/.bittensor/wallets/miner/coldkey \
   --device cuda \
+  --format teu2 --max-update-bytes 402653184 --teu2-dtype auto --zstd-level 3 \
   --local-steps 8 \
   --lr 1e-4 \
   --gradient-checkpointing \
   --max-burn-tao 0.25 \
   --min-interval-seconds 300
 ```
+
+`stream-run` encodes **TEU2 by default**. Pass `--format teu1` only to keep producing legacy TEU1 files. `--teu2-dtype auto` picks a value type per tensor; `int8`, `fp16`, `bf16`, and `int8-block` force one. Full TEU2 byte layout: section 6.1 above and https://teutonic.ai/async/SPEC.md (section 3.6). The validator still accepts TEU1.
 
 Each `stream-run` round paces **before** training (waiting until both `--min-interval-seconds` and `--min-hotkey-spacing-blocks` have elapsed since the previous commit), then syncs to the latest head right before training, trains and encodes with persistent error feedback (`<work-dir>/error_feedback.safetensors`), checks the live decayed burn price, uploads, and commits **immediately** with no post-training sleep. It verifies that the commit extrinsic succeeded, logs the inclusion block and transaction hash, and retries after 15 seconds on error.
 

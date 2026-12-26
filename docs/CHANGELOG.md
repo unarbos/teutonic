@@ -12,10 +12,16 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
 - **Continuous always-busy GPU scoring (in progress):**
   - Idle scorer GPUs keep accumulating additional eval batches on recent updates to drive down standard error, preempting immediately whenever a new update arrives.
   - Dashboard adds `eval_samples`, `eval_batches`, and `eval_tokens` columns.
-- **TEU2 sparse diff wire format (in progress on `teu2`):**
-  - Compressed byte-budgeted sparse/dense per-tensor diffs with selectable `int8`/`fp16`/`bf16` values alongside backward-compatible `TEU1`.
 
 ## 2026-12-26
+
+- **TEU2 byte-budget update format:**
+  - New `.teu` format: one zstd frame containing a 64-byte `TEU2` header and per-tensor sections. Each section picks dense or sparse indices (fixed-width `u16`/`u32` gaps) and a value type (`int8` with one scale or per-sub-block scales, `fp16`, `bf16`).
+  - Limits: compressed size `<= max_update_bytes` (default 384 MiB = 402,653,184), decompressed size `<= min(4 * max_update_bytes, 2 GiB)`, `total_entries <= 268,435,456`. Zstd dictionaries, windows over 128 MiB, extra frames, and trailing bytes are rejected.
+  - TEU1 files are still accepted and decoded exactly as before. Commitment format, hash chain, ordering, spacing, scoring, and pay are unchanged.
+  - Per-tensor norm cap default raised from `1e-3` to `1e-2` of `max(||W||, 1)`.
+  - Reference miner `stream-run` / `stream-encode` default to TEU2: `--format teu2|teu1`, `--max-update-bytes`, `--teu2-dtype auto|int8|fp16|bf16|int8-block`, `--zstd-level`.
+  - New dependency: `zstandard`.
 
 - **Pay decay measured in applied updates (replaces the 6 h wall-clock half-life):**
   - Miner pay is now `S_m = Σ Δ_i · 2^{-(N - n_i)/H_u}` with `H_u` = one hour of target submissions: `H_u = max(1, round(300 / (half_life_blocks · log2(increase_mult))))` from the live `Commitments.CommitBurnConfig` (netuid 3, channel 1), read from chain each time weights are computed, with the last known value as fallback (23 applied updates at `half_life = 50` blocks, `increase_mult = 1.2`). `--pay-half-life-updates` overrides it when set. `N` and `n_i` count applied updates; `type: reset` entries do not count. Weights are still `max(S_m, 0)` normalized, with 100% to burn UID 0 if no miner is positive.

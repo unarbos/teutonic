@@ -189,7 +189,7 @@ def build_live_settings_markdown(
         f"- **Network:** Finney `netuid={int(cfg.netuid)}`, `mecid={int(cfg.mecid)}`, `channel={int(cfg.channel)}`, commitment prefix `{STREAM_COMMIT_PREFIX}`, `finality_lag_blocks={int(cfg.finality_lag_blocks)}`",
         f"- **Base checkpoint:** `{base_ckpt['prefix']}` (`sha256={base_ckpt['checkpoint_sha256']}`), manifest: {base_ckpt.get('manifest_url', '')}",
         f"- **Head & reset state ({reset_status_note}):** {head_seq_str}`last_reset_seq={last_reset_seq}`, `last_reset_block={last_reset_block}` (always read live values from `stream/log_head.json`).",
-        f"- **Wire format:** `{magic_str}` (v{TEU_VERSION}), `chunk_size={int(cfg.chunk_size)}`, `k={int(cfg.k)}`, `update_bytes={int(schema.expected_file_size):,}` bytes, `{len(schema.tensors)}` tensors, `{int(schema.total_params):,}` params.",
+        f"- **Wire format:** TEU2 (default, zstd-compressed byte-budget sparse/dense diff; see section 6.1) and legacy `{magic_str}` (v{TEU_VERSION}), both accepted. TEU2 limits: `max_update_bytes={int(cfg.max_update_bytes):,}` compressed bytes, `max_total_entries={int(cfg.max_total_entries):,}`. TEU1: `chunk_size={int(cfg.chunk_size)}`, `k={int(cfg.k)}`, `update_bytes={int(schema.expected_file_size):,}` bytes. `{len(schema.tensors)}` tensors, `{int(schema.total_params):,}` params.",
         f"- **Per-tensor norm cap:** `norm_cap_ratio={cfg.norm_cap_ratio:g}`, `norm_cap_floor={cfg.norm_cap_floor:g}`.",
         f"- **Per-hotkey spacing:** `min_hotkey_spacing_blocks={int(cfg.min_hotkey_spacing_blocks)}` blocks (skipped commits logged to `stream/skips.jsonl`).",
         f"- **Commit burn:** {burn_line}",
