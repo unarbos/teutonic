@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -98,6 +99,20 @@ DEFAULT_MINER_INTERVAL_SECONDS = 300.0
 DEFAULT_PREFETCH_WORKERS = 6
 
 
+
+EVAL_POOL_DIR_ENV = "TEUTONIC_EVAL_POOL_DIR"
+
+
+def resolve_eval_pool_dir(cfg_dir: Optional[Path] = None) -> Optional[Path]:
+    """Resolve optional local eval pool directory (default: None / disabled)."""
+    if cfg_dir is not None:
+        return Path(cfg_dir)
+    env_val = os.environ.get(EVAL_POOL_DIR_ENV, "").strip()
+    if env_val:
+        return Path(env_val)
+    return None
+
+
 @dataclass
 class StreamConfig:
     """Runtime configuration for the async streaming validator, scorer, and miner."""
@@ -166,6 +181,7 @@ class StreamConfig:
     genesis_checkpoint_prefix: str = GENESIS_CHECKPOINT_PREFIX
     genesis_checkpoint_sha256: str = GENESIS_CHECKPOINT_SHA256
     fp32_on_cpu: bool = True
+    eval_pool_dir: Optional[Path] = None
 
     @property
     def effective_max_decompressed_bytes(self) -> int:

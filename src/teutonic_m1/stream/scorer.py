@@ -34,11 +34,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from teutonic_m1.data.eval_pool import EvalPoolReader
 from teutonic_m1.data.teutonic_dataset import EpochSampler
 from teutonic_m1.model.config import get_config
 from teutonic_m1.model.modeling import LoopedQwenForCausalLM
 from teutonic_m1.storage.r2 import sha256_file
-from teutonic_m1.stream.config import StreamConfig
+from teutonic_m1.stream.config import StreamConfig, resolve_eval_pool_dir
 from teutonic_m1.stream.master import FP32MasterState, HashChainError
 from teutonic_m1.stream.r2_stream import StreamR2Publisher
 from teutonic_m1.stream.state_db import StreamStateDB
@@ -221,6 +222,14 @@ class StreamScorerWorker:
         self.tokenizer = tokenizer
         self.offline = bool(offline)
         self.offline_texts = offline_texts
+        resolved_pool = (
+            Path(cfg.eval_pool_dir)
+            if cfg.eval_pool_dir is not None
+            else (None if self.offline else resolve_eval_pool_dir(None))
+        )
+        self._eval_pool: Optional[EvalPoolReader] = (
+            EvalPoolReader(resolved_pool) if resolved_pool is not None else None
+        )
         self.data_cache_dir = Path(data_cache_dir) if data_cache_dir else (cfg.work_dir / "data_cache")
         self._master_device = "cpu" if cfg.fp32_on_cpu else device
 
@@ -441,6 +450,16 @@ class StreamScorerWorker:
         seq_len = int(self.cfg.eval_seq_len)
         if self._sample_tokens_fn is not None:
             return self._sample_tokens_fn(seq, seed, n_seqs, seq_len)
+
+        if self._eval_pool is not None:
+            rows, _ = self._eval_pool.sample_batch(
+                seed=seed,
+                epoch=seq,
+                batch_idx=int(batch_idx),
+                n_seqs=n_seqs,
+                seq_len=seq_len,
+            )
+            return rows
 
         sampler = EpochSampler(
             cache_dir=self.data_cache_dir,

@@ -252,7 +252,8 @@ def handle_miner_stream_cmd(
         return 0
 
     if args.cmd == "stream-run":
-        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
+        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL            eval_pool_dir=args.eval_pool_dir,
+        ))
         chain_client = StreamChainClient(
             ws_url=args.ws_url,
             netuid=args.netuid,
@@ -355,6 +356,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--force-takeover", action="store_true", help="Force takeover of active R2 signer lease")
     p_run.add_argument("--spawn-scorers", action="store_true", help="Spawn detached stream-scorer subprocesses")
     p_run.add_argument("--fp32-on-cpu", action=argparse.BooleanOptionalAction, default=True)
+    p_run.add_argument("--eval-pool-dir", type=Path, default=None, help="Optional local pre-tokenized eval pool directory (default: off; also TEUTONIC_EVAL_POOL_DIR)")
     p_run.add_argument("--poll-seconds", type=float, default=3.0)
 
     p_sc = sub.add_parser(
@@ -373,6 +375,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_sc.add_argument("--eval-batch-size", type=int, default=1)
     p_sc.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p_sc.add_argument("--fp32-on-cpu", action=argparse.BooleanOptionalAction, default=False)
+    p_sc.add_argument("--eval-pool-dir", type=Path, default=None, help="Optional local pre-tokenized eval pool directory (default: off; also TEUTONIC_EVAL_POOL_DIR)")
     p_sc.add_argument("--offline", action="store_true")
     p_sc.add_argument("--poll-seconds", type=float, default=2.0)
 
@@ -473,6 +476,7 @@ def handle_validator_stream_cmd(
             eval_seqs=args.eval_seqs,
             eval_seq_len=args.eval_seq_len,
             fp32_on_cpu=args.fp32_on_cpu,
+            eval_pool_dir=args.eval_pool_dir,
         )
         r2_pub = _build_r2_publisher(args)
         chain_client = None if args.offline else StreamChainClient(
@@ -635,6 +639,8 @@ def handle_validator_stream_cmd(
                             "cuda" if torch.cuda.is_available() else "cpu",
                             "--no-fp32-on-cpu",
                         ])
+                        if cfg.eval_pool_dir is not None:
+                            cmd.extend(["--eval-pool-dir", str(cfg.eval_pool_dir)])
                         scorer_procs.append(subprocess.Popen(cmd, env=env))
 
                 last_presigned_t = 0.0
