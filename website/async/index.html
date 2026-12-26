@@ -586,7 +586,7 @@
       #reset-zoom[hidden] {
         display: none;
       }
-      @media (max-width: 940px) {
+      @media (max-width: 1050px) {
         #top-bar {
           display: grid;
           grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -715,6 +715,7 @@
         text-underline-offset: 3px;
       }
       #top-bar b {
+        text-transform: none;
         font-variant-numeric: tabular-nums;
       }
       .table-wrap td {
@@ -1455,18 +1456,11 @@
             Date.now() / 1000 - d.market.usd.as_of < 600
               ? d.market.usd.tao_usd
               : null;
-          const dollars = (tao, suffix = "") => {
-            if (!usd || !Number.isFinite(tao)) return "—";
-            const value = tao * usd;
-            return (
-              "$" + value.toFixed(value > 0 && value < 0.01 ? 4 : 2) + suffix
-            );
-          };
-          el("tao-price").textContent = dollars(1);
-          el("sn3-alpha").textContent = dollars(d.market.alpha_tao);
-          el("sn3-commit").textContent = dollars(latest.cost);
-          el("sn3-emission").textContent = dollars(latest.reward, "/block");
-          el("sn3-burn").textContent = dollars(latest.paid, "/block");
+          el("tao-price").textContent = "1 τ";
+          el("sn3-alpha").textContent = fmt(d.market.alpha_tao, 6, " τ");
+          el("sn3-commit").textContent = fmt(latest.cost, 6, " τ");
+          el("sn3-emission").textContent = fmt(latest.reward, 6, " τ/block");
+          el("sn3-burn").textContent = fmt(latest.paid, 6, " τ/block");
           el("updated").textContent =
             "Validator · " + utc(d.validator.updated_at_utc);
           net = d.network.filter((r) => r.ms >= latest.ms - 21600000);
@@ -1527,9 +1521,6 @@
               Date.now() / 1000 - last.market.usd.as_of >= 600
             ) {
               issues.push("USD price unavailable");
-              site
-                .querySelectorAll("#top-bar b")
-                .forEach((b) => (b.textContent = "—"));
             }
           }
           el("status").textContent = issues.join(" · ");
