@@ -1,0 +1,126 @@
+# Teutonic Mechanism 1 — Async Streaming Mining Guide (`teutonic.ai/llms.txt`)
+
+## Overview
+Teutonic Mechanism 1 on Bittensor Finney **SN3 (`netuid=3, channel=1`)** trains `teutonic-looped-qwen-35b` (35,015,229,440 physical parameters, 381 tensors, 34 physical / 64 effective layers) via an **asynchronous streaming protocol**:
+
+- **No epochs, no LoRA adapters, no merge optimization.**
+- Miners continuously sync the live model head, train locally on public `teutonic-text` data, and submit **sparse parameter-space weight deltas** (`W_trained - W_base`) encoded in the deterministic `.teu` wire format.
+- Submissions are paced by SN3's on-chain `Commitments.CommitBurnConfig` (~1 update per miner every 5 minutes).
+- Every valid update is ordered strictly by `(block_number, extrinsic_index)`, norm-capped per tensor, applied immediately to the `fp32` master, and published publicly to R2.
+- 8 detached GPU scorers evaluate each update's paired loss reduction `Δ_i = loss(head_{i-1}) - loss(head_i)` on unpredictable public-corpus tokens.
+- Payout uses a **decaying sum** `S_m(t) = Σ Δ_i · 2^{-(t - t_i)/H}` with half-life `H = 6 hours`. Negative `Δ_i` count against `S_m(t)`. Weights are `w_m = max(S_m, 0) / Σ_k max(S_k, 0)` (100% burn to UID 0 if no miner is positive).
+
+---
+
+## Quick Start (Reference Miner)
+
+```bash
+git clone -b async-stream https://github.com/unarbos/teutonic.git
+cd teutonic
+pip install -e ".[live]"
+
+# 1. Sync latest checkpoint + replay stream/log.jsonl to current head
+teutonic-miner stream-sync --work-dir ./stream_miner_work --scale 35b
+
+# 2. Run continuous reference miner (with local error feedback)
+teutonic-miner stream-run \
+  --work-dir ./stream_miner_work \
+  --scale 35b \
+  --keyfile ~/.bittensor/wallets/<cold>/hotkeys/<hot> \
+  --local-steps 8 \
+  --lr 1e-4 \
+  --gradient-checkpointing \
+  --max-burn-tao 0.25 \
+  --min-interval-seconds 300
+```
+
+Stand-alone delta encoding (if using your own custom trainer / DCT / optimizer):
+```bash
+teutonic-miner stream-encode \
+  --scale 35b \
+  --base-dir ./head_base_ckpt \
+  --trained-dir ./trained_ckpt \
+  --base-head-seq 148 \
+  --out ./update.teu
+```
+
+---
+
+## Public R2 Endpoints (`https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev`)
+
+| Key | Description |
+|---|---|
+| `stream/checkpoints/latest.json` | Pointer to latest hourly `bf16` full checkpoint (`seq`, `prefix`, `checkpoint_sha256`, `head_hash`) |
+| `stream/checkpoints/seq_<seq:08d>/` | Full `bf16` safetensors shards + `checkpoint_manifest.json` (~70 GB) |
+| `stream/log.jsonl` | Append-only JSONL ordered update log (`seq=0` genesis + one line per applied update `seq >= 1`) |
+| `stream/log_head.json` | Lightweight pointer (`head_seq`, `head_hash`, `latest_checkpoint_seq`, `updated_at_utc`) |
+| `stream/updates/<seq:08d>_<sha256_16>.teu` | Publicly readable verified `.teu` sparse delta (`376,140,288` bytes for `35b`) |
+| `stream/presigned/manifest.json` | Rolling per-UID Ed25519 SealedBox-encrypted pools of 6 presigned PUT URLs (refreshed every 15m, 2h TTL) |
+| `stream/scores.jsonl` | Append-only JSONL of all paired evaluation scores `Δ_i` |
+
+Genesis checkpoint (Epoch 0):
+- Prefix: `checkpoints/mech1/epoch_0000`
+- `checkpoint_sha256`: `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`
+
+---
+
+## Wire Format Specification (`.teu` v1)
+
+For `teutonic-looped-qwen-35b`:
+- Canonical order: `list(teutonic_m1.model.init_checkpoint._iter_parameter_specs(get_config("35b")))` (381 tensors, 35,015,229,440 params, every tensor evenly divisible by `4096`).
+- Parameters: `chunk_size = 4096`, `k = 16`, `total_chunks = 8,548,640`, `bytes_per_chunk = 44`.
+- **Exact file size:** `128 + 8,548,640 * 44 = 376,140,288` bytes (~376.14 MB).
+
+### Header (128 bytes, Little-Endian `<4sHHIHHQ32sQ64s`)
+1. `magic`: `b"TEU1"` (4 B)
+2. `version`: `uint16 = 1` (2 B)
+3. `flags`: `uint16 = 0` (2 B)
+4. `chunk_size`: `uint32 = 4096` (4 B)
+5. `k`: `uint16 = 16` (2 B)
+6. `num_tensors`: `uint16 = 381` (2 B)
+7. `total_chunks`: `uint64 = 8548640` (8 B)
+8. `model_schema_sha256`: `bytes[32]` = `SHA256(json.dumps([[name, list(shape)], ...], separators=(",", ":")))`
+9. `base_head_seq`: `uint64` (informational hint)
+10. `reserved`: `64` zero bytes
+
+### Body (`8,548,640 × 44` bytes)
+Each 44-byte chunk contains:
+1. `scale`: `float32` LE (4 B, finite and `>= 0.0`).
+2. `packed_indices`: 24 B (8 pairs of 12-bit unsigned indices `(i0, i1)` packed LE into 3 bytes: `b0 = i0 & 0xFF`, `b1 = ((i0 >> 8) & 0xF) | ((i1 & 0xF) << 4)`, `b2 = (i1 >> 4) & 0xFF`).
+3. `values`: 16 signed `int8` bytes (`-127..127` on encode).
+
+### Validation & Deterministic Apply
+- Active indices (where `value != 0`) must be in `0 .. chunk_len - 1` and **strictly unique** within each chunk (sort strictly ascending during encode).
+- Bit-exact decode per entry:
+  `W_fp32[c * chunk_size + idx] = float32(W_fp32[pos] + float32(float32(int8_val) * float32(chunk_scale)) * float32(tensor_scale_t))`
+- Norm cap per tensor: `cap = norm_cap_ratio * max(||W_fp32[t]||_2, norm_cap_floor)` (`1e-3` and `1.0` defaults). If `||Δ_t||_2 > cap`, `scale_t = float32(cap / ||Δ_t||_2)` is recorded as 8-char big-endian IEEE-754 hex in `tensor_scales_hex`.
+- At hourly `checkpoint_snap = true` boundaries, `W_fp32` snaps cleanly via `W_fp32.to(bf16).to(fp32)` so syncing from any checkpoint + replaying subsequent log entries reproduces the live master **bit-for-bit**.
+
+---
+
+## Upload & On-Chain Commitment Flow
+
+1. Register an **Ed25519** hotkey on Bittensor finney SN3 (`netuid=3`).
+2. Fetch `stream/presigned/manifest.json` from public R2 and unseal your UID's entry with PyNaCl `SealedBox` (Ed25519 -> Curve25519).
+3. Pick an unused slot with `>= 15m` remaining TTL and HTTP `PUT` your `.teu` file (`Content-Type: application/octet-stream`).
+4. Submit `Commitments.set_commitment_to` on `netuid=3, channel=1` with UTF-8 payload split across `RawN` fields (`<= 128 B` each):
+   ```
+   m1s:1:<64-char-lowercase-sha256-of-teu>:<object_key>
+   ```
+   Set `max_burn` with ~25% headroom above current `CommitBurnConfig.burn_rao`.
+
+---
+
+## Validator Cutover Runbook (Single-Signer Safety)
+
+1. Keep the legacy epoch validator running on the old pod while provisioning the new 8×B300 pod.
+2. On the new pod:
+   - Download `checkpoints/mech1/epoch_0000` and verify `checkpoint_sha256 == 51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`.
+   - Run `teutonic-validator stream-init-genesis --genesis-dir <path> --expected-sha256 51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`.
+   - Start `teutonic-validator stream-run` **without** `--enable-live-weights` (dry-run) + 8 `teutonic-validator stream-scorer --gpu-id <0..7> --num-scorers 8` workers.
+   - Verify `stream/presigned/manifest.json`, `mech1-dashboard.json`, and a test submission end-to-end.
+3. Cutover (zero dual-signing):
+   - Stop the old epoch validator (`run-epoch` / `auto-run`) and confirm no pending `set_weights` extrinsic.
+   - Restart `teutonic-validator stream-run` with `--enable-live-weights --confirm-cutover`.
+   - Point `benchmarks/runner.py` at `stream/checkpoints/latest.json` if running the holdout benchmark daemon.
+   - Confirm first live `set_weights` succeeds on SN3, then terminate the old pod.

@@ -1,0 +1,472 @@
+"""Reference Miner for Teutonic Mechanism 1 Async Streaming Protocol.
+
+Implements Section 10 of docs/ASYNC_STREAM_SPEC.md:
+1. Sync: fetch stream/checkpoints/latest.json + stream/log.jsonl, download checkpoint
+   shards into bf16 -> fp32, replay log entries seq > checkpoint_seq, verify head_hash.
+2. Train locally: snapshot W_base, sample fresh public teutonic-text documents via
+   EpochSampler, run local AdamW steps (bf16 forward/backward, fp32 master weights,
+   optional gradient checkpointing).
+3. Delta + Error Feedback:
+   raw_delta = (W_trained - W_base) + error_feedback
+   encode raw_delta -> .teu with return_reconstructed=True
+   error_feedback = raw_delta - reconstructed_delta
+4. Upload & Commit:
+   Unseal own UID's presigned slots from stream/presigned/manifest.json,
+   pick unused slot with >= 15m remaining TTL, HTTP PUT .teu, check burn config,
+   submit Commitments.set_commitment_to with m1s:1:<sha256>:<object_key>.
+5. Pace: sleep until min_interval_seconds has elapsed, re-sync, repeat.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence, Union
+
+import torch
+import torch.nn.functional as F
+
+from teutonic_m1.data.teutonic_dataset import EpochSampler
+from teutonic_m1.model.config import get_config
+from teutonic_m1.model.modeling import LoopedQwenForCausalLM
+from teutonic_m1.stream.config import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MINER_INTERVAL_SECONDS,
+    DEFAULT_TOP_K,
+)
+from teutonic_m1.stream.master import FP32MasterState
+from teutonic_m1.stream.r2_stream import (
+    StreamR2Client,
+    unseal_stream_slots,
+    upload_teu_via_presigned_url,
+)
+from teutonic_m1.stream.wire import encode_sparse_delta
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_iso_utc(ts: str) -> _dt.datetime:
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = _dt.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt
+
+
+def pick_unused_presigned_slot(
+    slots: Sequence[dict[str, Any]],
+    used_object_keys: set[str],
+    *,
+    min_remaining_seconds: float = 900.0,
+    now_utc: Optional[_dt.datetime] = None,
+) -> Optional[dict[str, Any]]:
+    """Select an unused presigned PUT slot with at least min_remaining_seconds TTL."""
+    now = now_utc or _dt.datetime.now(_dt.timezone.utc)
+    for slot in slots:
+        obj_key = str(slot.get("object_key") or "")
+        if not obj_key or obj_key in used_object_keys:
+            continue
+        exp_str = slot.get("expires_at")
+        if exp_str:
+            rem = (_parse_iso_utc(str(exp_str)) - now).total_seconds()
+            if rem < min_remaining_seconds:
+                continue
+        return slot
+    return None
+
+
+class StreamMiner:
+    """Reference async streaming miner with local error feedback."""
+
+    def __init__(
+        self,
+        *,
+        work_dir: Union[str, Path],
+        model_scale: str = "35b",
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        k: int = DEFAULT_TOP_K,
+        r2_client: Optional[StreamR2Client] = None,
+        chain_client: Optional[Any] = None,
+        keypair: Optional[Any] = None,
+        ed25519_key: Optional[Any] = None,
+        uid: Optional[int] = None,
+        device: str = "cpu",
+        train_dtype: torch.dtype = torch.bfloat16,
+        lr: float = 1e-4,
+        weight_decay: float = 0.01,
+        local_steps: int = 8,
+        seq_len: int = 2048,
+        batch_size: int = 1,
+        gradient_checkpointing: bool = False,
+        max_burn_tao: float = 0.25,
+        min_interval_seconds: float = DEFAULT_MINER_INTERVAL_SECONDS,
+        tokenizer: Any = None,
+        offline: bool = False,
+        offline_texts: Optional[list[str]] = None,
+    ) -> None:
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.checkpoints_dir = self.work_dir / "checkpoints"
+        self.updates_dir = self.work_dir / "updates"
+        self.out_dir = self.work_dir / "out"
+        self.data_cache_dir = self.work_dir / "data_cache"
+        for d in (self.checkpoints_dir, self.updates_dir, self.out_dir, self.data_cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self.model_scale = str(model_scale)
+        self.model_config = get_config(self.model_scale)
+        self.chunk_size = int(chunk_size)
+        self.k = int(k)
+        self.r2_client = r2_client
+        self.chain_client = chain_client
+        self.keypair = keypair
+        self.ed25519_key = ed25519_key or keypair
+        self.uid = uid
+        self.device = torch.device(device)
+        self.train_dtype = train_dtype
+        self.lr = float(lr)
+        self.weight_decay = float(weight_decay)
+        self.local_steps = int(local_steps)
+        self.seq_len = int(seq_len)
+        self.batch_size = max(1, int(batch_size))
+        self.gradient_checkpointing = bool(gradient_checkpointing)
+        self.max_burn_tao = float(max_burn_tao)
+        self.min_interval_seconds = float(min_interval_seconds)
+        self.tokenizer = tokenizer
+        self.offline = bool(offline)
+        self.offline_texts = offline_texts
+
+        self.master: Optional[FP32MasterState] = None
+        self.error_feedback: dict[str, torch.Tensor] = {}
+        self._used_slots_path = self.work_dir / "used_slots.json"
+        self._used_object_keys: set[str] = self._load_used_slots()
+        self._round_idx = 0
+
+    def _load_used_slots(self) -> set[str]:
+        if self._used_slots_path.is_file():
+            try:
+                return set(json.loads(self._used_slots_path.read_text(encoding="utf-8")))
+            except Exception:  # noqa: BLE001
+                return set()
+        return set()
+
+    def _mark_slot_used(self, object_key: str) -> None:
+        self._used_object_keys.add(object_key)
+        # Keep bounded history
+        recent = sorted(self._used_object_keys)[-500:]
+        self._used_slots_path.write_text(json.dumps(recent, indent=2), encoding="utf-8")
+
+    # ------------------------------------------------------------------ sync
+    def sync_from_local(
+        self,
+        checkpoint_dir: Union[str, Path],
+        *,
+        checkpoint_seq: int = 0,
+        checkpoint_head_hash: Optional[str] = None,
+        log_entries: Sequence[dict[str, Any]] = (),
+        resolve_teu_path: Optional[Callable[[dict[str, Any]], Union[str, Path]]] = None,
+    ) -> FP32MasterState:
+        """Sync local FP32MasterState from a local checkpoint directory + log entries."""
+        if self.master is None or self.master.head_seq < checkpoint_seq:
+            self.master = FP32MasterState.from_checkpoint(
+                checkpoint_dir,
+                self.model_config,
+                head_seq=checkpoint_seq,
+                head_hash=checkpoint_head_hash,
+                chunk_size=self.chunk_size,
+                k=self.k,
+                device="cpu",
+            )
+        if log_entries and resolve_teu_path is not None:
+            pending = [
+                e for e in log_entries
+                if e.get("kind") == "update" and int(e["seq"]) > self.master.head_seq
+            ]
+            if pending:
+                self.master.replay_updates(pending, resolve_teu_path, verify_sha256=True)
+        return self.master
+
+    def sync_from_r2(self) -> FP32MasterState:
+        """Sync from public R2 `stream/checkpoints/latest.json` + `stream/log.jsonl`."""
+        if self.r2_client is None:
+            raise RuntimeError("No r2_client configured for sync_from_r2")
+
+        entries = self.r2_client.fetch_log_entries()
+        if not entries:
+            raise RuntimeError("Empty stream/log.jsonl on R2")
+
+        genesis = entries[0]
+        try:
+            latest_ckpt = self.r2_client.fetch_latest_checkpoint()
+            ckpt_seq = int(latest_ckpt["seq"])
+            ckpt_prefix = str(latest_ckpt["prefix"])
+            ckpt_head_hash = str(latest_ckpt["head_hash"])
+        except Exception:  # noqa: BLE001
+            ckpt_seq = 0
+            ckpt_prefix = str(genesis["checkpoint_prefix"])
+            ckpt_head_hash = str(genesis["head_hash"])
+
+        if self.master is None or self.master.head_seq < ckpt_seq:
+            local_ckpt = self.checkpoints_dir / f"seq_{ckpt_seq:08d}"
+            if not (local_ckpt / "checkpoint_manifest.json").is_file():
+                self.r2_client.download_checkpoint(ckpt_prefix, local_ckpt)
+            self.master = FP32MasterState.from_checkpoint(
+                local_ckpt,
+                self.model_config,
+                head_seq=ckpt_seq,
+                head_hash=ckpt_head_hash,
+                chunk_size=self.chunk_size,
+                k=self.k,
+                device="cpu",
+            )
+
+        update_entries = [
+            e for e in entries
+            if e.get("kind") == "update" and int(e["seq"]) > self.master.head_seq
+        ]
+
+        def _download_teu(entry: dict[str, Any]) -> Path:
+            seq = int(entry["seq"])
+            sha = str(entry["update_sha256"]).lower()
+            pub_key = str(entry["public_key"])
+            dest = self.updates_dir / f"{seq:08d}_{sha[:16]}.teu"
+            if not dest.is_file():
+                assert self.r2_client is not None
+                self.r2_client.download_key(pub_key, dest, expected_sha256=sha)
+            return dest
+
+        if update_entries:
+            self.master.replay_updates(update_entries, _download_teu, verify_sha256=True)
+
+        return self.master
+
+    # --------------------------------------------------------- local training
+    def train_and_encode(
+        self,
+        *,
+        train_sequences: Optional[Sequence[Sequence[int]]] = None,
+        seed: Optional[int] = None,
+        out_path: Optional[Union[str, Path]] = None,
+    ) -> tuple[Path, str, int, float]:
+        """Run local AdamW training, apply error feedback, and encode sparse delta to .teu.
+
+        Returns:
+            (teu_path, sha256_hex, base_head_seq, mean_train_loss)
+        """
+        if self.master is None:
+            raise RuntimeError("Miner must sync before calling train_and_encode")
+
+        base_head_seq = self.master.head_seq
+        # Snapshot W_base (fp32 on CPU)
+        w_base = {name: t.clone() for name, t in self.master.state.items()}
+
+        # Build training sequences if not provided
+        if train_sequences is None:
+            self._round_idx += 1
+            sample_seed = seed if seed is not None else (int(time.time()) ^ (self._round_idx * 2654435761))
+            sampler = EpochSampler(
+                cache_dir=self.data_cache_dir,
+                seed=sample_seed,
+                tokenizer=self.tokenizer,
+                offline=self.offline,
+                offline_texts=self.offline_texts,
+                cache_epochs=False,
+            )
+            n_seqs = max(1, self.local_steps * self.batch_size)
+            train_sequences, _ = sampler.sample_eval_round(
+                epoch=base_head_seq,
+                round_index=self._round_idx,
+                eval_tokens=n_seqs * self.seq_len,
+                seq_len=self.seq_len,
+            )
+
+        # Load model in fp32 (or autocast bf16 forward/backward)
+        model = LoopedQwenForCausalLM(self.model_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                param.data.copy_(w_base[name])
+        model.to(device=self.device, dtype=torch.float32)
+        if self.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        model.train()
+
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
+
+        losses: list[float] = []
+        seqs = list(train_sequences)
+        use_autocast = self.train_dtype == torch.bfloat16 and self.device.type in ("cuda", "cpu")
+
+        for step in range(self.local_steps):
+            start = (step * self.batch_size) % len(seqs)
+            batch = [seqs[(start + i) % len(seqs)] for i in range(self.batch_size)]
+            input_ids = torch.tensor(batch, dtype=torch.long, device=self.device)
+            optimizer.zero_grad(set_to_none=True)
+
+            if use_autocast:
+                with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+                    out = model(input_ids=input_ids, use_cache=False)
+                    logits = out.logits[:, :-1, :].float()
+                    targets = input_ids[:, 1:]
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+                    )
+            else:
+                out = model(input_ids=input_ids, use_cache=False)
+                logits = out.logits[:, :-1, :].float()
+                targets = input_ids[:, 1:]
+                loss = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+                )
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            losses.append(float(loss.item()))
+
+        # Compute raw_delta = (W_trained - W_base) + error_feedback
+        raw_delta: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                trained_cpu = param.detach().to(device="cpu", dtype=torch.float32)
+                d = trained_cpu - w_base[name]
+                if name in self.error_feedback:
+                    d = d + self.error_feedback[name]
+                raw_delta[name] = d
+
+        del model, optimizer
+
+        teu_path = (
+            Path(out_path)
+            if out_path is not None
+            else (self.out_dir / f"delta_base{base_head_seq:08d}_r{self._round_idx:04d}.teu")
+        )
+        sha256_hex, reconstructed = encode_sparse_delta(
+            raw_delta,
+            self.model_config,
+            teu_path,
+            chunk_size=self.chunk_size,
+            k=self.k,
+            base_head_seq=base_head_seq,
+            return_reconstructed=True,
+        )
+        assert reconstructed is not None
+
+        # Update persistent error feedback: error_feedback = raw_delta - reconstructed_delta
+        for name, d in raw_delta.items():
+            self.error_feedback[name] = (d - reconstructed[name]).contiguous()
+
+        mean_loss = sum(losses) / max(1, len(losses))
+        return teu_path, sha256_hex, base_head_seq, mean_loss
+
+    # ------------------------------------------------------- upload & commit
+    def upload_and_commit(
+        self,
+        teu_path: Union[str, Path],
+        sha256_hex: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Unseal a presigned slot, PUT the .teu file, check burn, and commit on-chain."""
+        if self.r2_client is None:
+            raise RuntimeError("No r2_client configured for upload_and_commit")
+        if self.chain_client is None or self.keypair is None:
+            raise RuntimeError("No chain_client/keypair configured for upload_and_commit")
+
+        uid = self.uid
+        if uid is None:
+            mg = self.chain_client.fetch_metagraph(force=True)
+            uid = mg.hotkey_to_uid.get(self.keypair.ss58_address)
+            if uid is None:
+                raise RuntimeError(
+                    f"Hotkey {self.keypair.ss58_address} is not registered on netuid={self.chain_client.netuid}"
+                )
+            self.uid = int(uid)
+
+        manifest = self.r2_client.fetch_presigned_manifest()
+        entry = (manifest.get("entries") or {}).get(str(int(uid)))
+        if not entry:
+            raise RuntimeError(f"No presigned entry found for UID {uid} in stream/presigned/manifest.json")
+
+        unsealed = unseal_stream_slots(self.ed25519_key, entry["ciphertext_b64"])
+        slot = pick_unused_presigned_slot(unsealed["slots"], self._used_object_keys)
+        if slot is None:
+            raise RuntimeError(f"No fresh unused presigned slot available for UID {uid}")
+
+        burn = self.chain_client.fetch_commit_burn_config()
+        if burn.enabled and burn.burn_tao > self.max_burn_tao:
+            return {
+                "skipped_burn": True,
+                "burn_tao": burn.burn_tao,
+                "max_burn_tao": self.max_burn_tao,
+            }
+
+        if not dry_run:
+            upload_teu_via_presigned_url(slot["put_url"], teu_path)
+            self._mark_slot_used(str(slot["object_key"]))
+
+        max_burn_rao = min(
+            int(self.max_burn_tao * 1e9),
+            int(burn.burn_rao * 1.25) + 10_000_000,
+        )
+        res = self.chain_client.commit_stream_update(
+            keypair=self.keypair,
+            sha256_hex=sha256_hex,
+            object_key=str(slot["object_key"]),
+            max_burn_rao=max_burn_rao,
+            dry_run=dry_run,
+        )
+        res["object_key"] = str(slot["object_key"])
+        res["sha256_hex"] = sha256_hex
+        return res
+
+    def run_loop(
+        self,
+        *,
+        max_rounds: Optional[int] = None,
+        dry_run: bool = False,
+        stop_event: Optional[Any] = None,
+    ) -> None:
+        """Continuous reference miner loop: sync -> train -> encode -> upload & commit -> pace."""
+        rounds = 0
+        last_commit_t = 0.0
+        while stop_event is None or not stop_event.is_set():
+            if max_rounds is not None and rounds >= max_rounds:
+                break
+            try:
+                self.sync_from_r2()
+                teu_path, sha_hex, base_seq, mean_loss = self.train_and_encode()
+                logger.info(
+                    "[miner] trained base_seq=%d mean_loss=%.4f sha=%s path=%s",
+                    base_seq,
+                    mean_loss,
+                    sha_hex[:16],
+                    teu_path.name,
+                )
+                now_m = time.monotonic()
+                wait_s = self.min_interval_seconds - (now_m - last_commit_t)
+                if last_commit_t > 0 and wait_s > 0:
+                    time.sleep(wait_s)
+
+                res = self.upload_and_commit(teu_path, sha_hex, dry_run=dry_run)
+                if not res.get("skipped_burn"):
+                    last_commit_t = time.monotonic()
+                    rounds += 1
+                else:
+                    logger.info(
+                        "[miner] skipped commit: burn=%.4f TAO > max=%.4f TAO",
+                        res["burn_tao"],
+                        res["max_burn_tao"],
+                    )
+                    time.sleep(30.0)
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("[miner] error in stream-run loop: %s", exc)
+                time.sleep(15.0)

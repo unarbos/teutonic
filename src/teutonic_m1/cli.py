@@ -471,12 +471,27 @@ def _build_miner_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--commit-keyfile", default=None, help="Optional coldkey keyfile for set_commitment_to")
     p_run.add_argument("--max-burn-rao", type=int, default=None)
     p_run.add_argument("--dry-run", action="store_true")
+
+    from teutonic_m1.stream.cli_handlers import register_miner_stream_subparsers
+
+    register_miner_stream_subparsers(sub)
     return p
 
 
 def miner_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_miner_parser()
     args = parser.parse_args(argv)
+
+    if str(args.cmd).startswith("stream-"):
+        from teutonic_m1.stream.cli_handlers import handle_miner_stream_cmd
+
+        rc = handle_miner_stream_cmd(
+            args,
+            load_keypair_fn=_load_keypair,
+            load_ed25519_fn=_load_miner_ed25519_key,
+        )
+        if rc is not None:
+            return rc
 
     if args.cmd == "status":
         latest = fetch_latest_manifest(args.r2_base_url)
@@ -1116,6 +1131,10 @@ def _build_validator_parser() -> argparse.ArgumentParser:
         help="Whether the epoch merge was applied (false carries forward M_t unchanged)",
     )
     p_hm_upd.add_argument("--lock-file", type=Path, default=None, help="Optional lockfile path")
+
+    from teutonic_m1.stream.cli_handlers import register_validator_stream_subparsers
+
+    register_validator_stream_subparsers(sub)
     return p
 
 
@@ -2216,6 +2235,13 @@ def spawn_background_momentum_update(
 def validator_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_validator_parser()
     args = parser.parse_args(argv)
+
+    if str(args.cmd).startswith("stream-"):
+        from teutonic_m1.stream.cli_handlers import handle_validator_stream_cmd
+
+        rc = handle_validator_stream_cmd(args, load_keypair_fn=_load_keypair)
+        if rc is not None:
+            return rc
 
     if args.cmd == "update-house-momentum":
         from teutonic_m1.protocol import house_momentum as _hm

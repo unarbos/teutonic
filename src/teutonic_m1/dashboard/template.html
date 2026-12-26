@@ -176,6 +176,26 @@ tr:hover small{color:inherit}
       </div>
     </section>
     <div id="error" class="error-banner" role="alert" hidden>Dashboard refresh failed</div>
+    <section id="async-stream-panel" aria-label="Async Streaming Status" hidden>
+      <dl class="weight-grid" style="margin-bottom:20px">
+        <div><dt>HEAD SEQ</dt><dd id="as-head-seq">--</dd></div>
+        <div><dt>UPDATES SCORED</dt><dd id="as-scored">--</dd></div>
+        <div><dt>QUEUE DEPTH</dt><dd id="as-queue">--</dd></div>
+        <div><dt>MAX SCORER LAG</dt><dd id="as-lag">--</dd></div>
+        <div><dt>LAST CHECKPOINT</dt><dd id="as-ckpt">--</dd></div>
+        <div><dt>COMMIT BURN</dt><dd id="as-burn">--</dd></div>
+      </dl>
+      <div class="section-heading"><h2>MINER LEADERBOARD (DECAYING SUM · H=<span id="as-hl">6</span>H)</h2><span id="as-weights-meta" class="mono"></span></div>
+      <div class="table-wrap" style="margin-bottom:20px">
+        <table><thead><tr><th>UID</th><th>Hotkey</th><th>Decayed Score</th><th>Weight</th><th>Applied</th><th>Scored</th><th>Last Δ</th><th>Last Submit</th></tr></thead>
+        <tbody id="as-miners"></tbody></table>
+      </div>
+      <div class="section-heading"><h2>RECENT STREAM UPDATES</h2><span id="as-stream-meta" class="mono"></span></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>Seq</th><th>UID</th><th>Block:Idx</th><th>Status</th><th>Δ Loss</th><th>SE</th><th>Loss Before</th><th>Loss After</th><th>Capped</th><th>Snap</th></tr></thead>
+        <tbody id="as-updates"></tbody></table>
+      </div>
+    </section>
     <section id="holdout-benchmarks" aria-label="Holdout Benchmarks">
       <div class="section-heading">
         <h2>HOLDOUT BENCHMARKS <span class="muted">(MONITORING ONLY · VS EPOCH 0 BASELINE)</span></h2>
@@ -700,7 +720,59 @@ function mergedCell(r) {
 function mergedText(r) {
   return "MERGED " + (epochUnfinished(r) ? mergedCell(r) : r.n_merged);
 }
+function renderAsyncStream() {
+  const s = data.stream || {};
+  const n = data.network || {};
+  const w = data.weights || {};
+  const panel = el("async-stream-panel");
+  if (panel) panel.hidden = false;
+  for (const id of ["mini-loss", "eval-section"]) {
+    const node = el(id);
+    if (node) node.hidden = true;
+  }
+  const badge = el("scoring-badge");
+  if (badge) badge.textContent = "MECHANISM 1 / ASYNC STREAMING (DECAYING-SUM)";
+  hash(el("base"), s.head_hash);
+  el("current").textContent = "HEAD SEQ " + show(s.head_seq) + " / BLOCK " + show(n.current_block) + " / K " + show(s.k) + "/" + show(s.chunk_size);
+  el("as-head-seq").textContent = show(s.head_seq);
+  el("as-scored").textContent = show(s.updates_scored) + " / " + show(s.updates_applied);
+  el("as-queue").textContent = show(s.queue_depth);
+  el("as-lag").textContent = show(s.scorer_lag_max);
+  el("as-ckpt").textContent = "SEQ " + show(s.last_checkpoint_seq);
+  el("as-burn").textContent = n.commit_burn_tao != null ? Number(n.commit_burn_tao).toFixed(4) + " τ" : "--";
+  el("as-hl").textContent = show(s.half_life_hours);
+  el("as-stream-meta").textContent = "REJECTED " + show(s.updates_rejected) + " · NORM CAP " + show(s.norm_cap_ratio) + " · " + show(s.update_bytes) + " B";
+  el("as-weights-meta").textContent = w.last_submitted_at_utc ? ("LAST WEIGHTS " + w.last_submitted_at_utc) : "WEIGHTS PENDING";
+  table("as-miners", data.miners || [], (tr, m) => {
+    cell(tr, m.uid);
+    cell(tr, (m.hotkey || "").slice(0, 14) + "…");
+    cell(tr, m.decayed_score != null ? Number(m.decayed_score).toFixed(6) : "--", m.decayed_score > 0 ? "good" : (m.decayed_score < 0 ? "bad" : ""));
+    cell(tr, m.weight != null ? (Number(m.weight) * 100).toFixed(2) + "%" : "--");
+    cell(tr, m.submissions_applied);
+    cell(tr, m.submissions_scored);
+    cell(tr, m.last_delta != null ? signed(m.last_delta) : "--", m.last_delta > 0 ? "good" : (m.last_delta < 0 ? "bad" : ""));
+    cell(tr, m.last_submit_at_utc || "--");
+  });
+  table("as-updates", data.recent_updates || [], (tr, u) => {
+    cell(tr, u.seq);
+    cell(tr, u.uid);
+    cell(tr, show(u.block) + ":" + show(u.extrinsic_index));
+    cell(tr, label(u.status || "applied"), "verdict");
+    cell(tr, u.delta_loss != null ? signed(u.delta_loss) : "--", u.delta_loss > 0 ? "good" : (u.delta_loss < 0 ? "bad" : ""));
+    cell(tr, u.se != null ? Number(u.se).toFixed(5) : "--");
+    cell(tr, u.loss_before != null ? Number(u.loss_before).toFixed(4) : "--");
+    cell(tr, u.loss_after != null ? Number(u.loss_after).toFixed(4) : "--");
+    cell(tr, u.norm_capped_count);
+    cell(tr, u.checkpoint_snap ? "YES" : "");
+  });
+}
 function render() {
+  if (data && data.mode === "async_stream") {
+    renderAsyncStream();
+    return;
+  }
+  const panel = el("async-stream-panel");
+  if (panel) panel.hidden = true;
   const n = data.network;
   hash(el("base"),n.base_sha256);
   el("current").textContent = "EPOCH "+show(n.current_epoch)+" / K "+show(n.k);
@@ -745,7 +817,9 @@ async function refresh() {
     const response = await fetch("{{DATA_URL}}?t=" + Date.now(),{cache:"no-store"});
     if (!response.ok) throw Error(response.status);
     const snapshot = await response.json();
-    if (!data || snapshot.generated_at !== data.generated_at) {
+    const snapKey = snapshot.updated_at_utc || snapshot.generated_at;
+    const prevKey = data ? (data.updated_at_utc || data.generated_at) : null;
+    if (!data || snapKey !== prevKey) {
       data = snapshot;
       render();
     }
