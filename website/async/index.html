@@ -586,10 +586,10 @@
       #reset-zoom[hidden] {
         display: none;
       }
-      @media (max-width: 760px) {
+      @media (max-width: 940px) {
         #top-bar {
           display: grid;
-          grid-template-columns: repeat(4, minmax(0, 1fr));
+          grid-template-columns: repeat(5, minmax(0, 1fr));
           gap: 8px 4px;
         }
         #top-bar #llms-link {
@@ -599,7 +599,7 @@
           order: 0;
         }
         #top-bar #theme-toggle {
-          grid-area: 1/3 / 2/5;
+          grid-area: 1/4 / 2/6;
           justify-self: end;
           width: auto;
         }
@@ -721,24 +721,42 @@
         padding-top: 6px;
         padding-bottom: 6px;
       }
+      #top-bar > span {
+        white-space: nowrap;
+      }
+      #tao-price {
+        color: var(--volume);
+      }
+      #sn3-alpha {
+        color: #715381;
+      }
+      :root[data-theme="dark"] #sn3-alpha {
+        color: #bda5ce;
+      }
+      #sn3-commit {
+        color: var(--fee);
+      }
       #sn3-emission {
+        color: var(--reward);
         text-transform: none;
       }
-      @media (max-width: 440px) {
+      #sn3-burn {
+        color: var(--inflow);
+        text-transform: none;
+      }
+      @media (max-width: 595px) {
         #top-bar {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
-        #top-bar #llms-link {
-          grid-area: 1/1;
+          grid-template-columns: repeat(6, minmax(0, 1fr));
         }
         #top-bar #theme-toggle {
-          grid-area: 1/2;
+          grid-area: 1/5/2/7;
         }
         #top-bar > span {
           grid-row: auto;
+          grid-column: span 2;
         }
-        #top-bar > span b {
-          display: inline;
+        #top-bar > span:nth-last-of-type(-n + 2) {
+          grid-column: span 3;
         }
       }
     </style>
@@ -757,7 +775,11 @@
         <span>COMMIT <b id="sn3-commit">—</b></span>
         <span
           title="Estimated miner emission per block, averaged over the last hour"
-          >EMISSION <b id="sn3-emission">—</b></span
+          >MINER EMISSION <b id="sn3-emission">—</b></span
+        >
+        <span
+          title="Total commitment fees paid in the last hour divided by all blocks in that hour"
+          >BURN <b id="sn3-burn">—</b></span
         >
         <button id="theme-toggle" type="button">DARK</button>
       </header>
@@ -1446,6 +1468,7 @@
           el("sn3-alpha").textContent = dollars(d.market.alpha_tao);
           el("sn3-commit").textContent = dollars(latest.cost);
           el("sn3-emission").textContent = dollars(latest.reward, "/block");
+          el("sn3-burn").textContent = dollars(latest.paid, "/block");
           el("updated").textContent =
             "Validator · " + utc(d.validator.updated_at_utc);
           net = d.network.filter((r) => r.ms >= latest.ms - 21600000);
