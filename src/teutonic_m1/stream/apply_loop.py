@@ -156,6 +156,12 @@ def init_stream_genesis(
     )
 
     if r2_publisher is not None:
+        r2_publisher.publish_latest_checkpoint(
+            seq=0,
+            prefix=cfg.genesis_checkpoint_prefix,
+            checkpoint_sha256=actual_sha,
+            head_hash=actual_sha,
+        )
         r2_publisher.publish_log_and_head(
             cfg.log_path,
             head_seq=0,

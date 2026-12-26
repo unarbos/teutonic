@@ -93,6 +93,8 @@ class StreamMiner:
         r2_client: Optional[StreamR2Client] = None,
         chain_client: Optional[Any] = None,
         keypair: Optional[Any] = None,
+        commit_keypair: Optional[Any] = None,
+        hotkey_ss58: Optional[str] = None,
         ed25519_key: Optional[Any] = None,
         uid: Optional[int] = None,
         device: str = "cpu",
@@ -125,6 +127,8 @@ class StreamMiner:
         self.r2_client = r2_client
         self.chain_client = chain_client
         self.keypair = keypair
+        self.commit_keypair = commit_keypair
+        self.hotkey_ss58 = hotkey_ss58 or (keypair.ss58_address if keypair is not None else None)
         self.ed25519_key = ed25519_key or keypair
         self.uid = uid
         self.device = torch.device(device)
@@ -416,7 +420,8 @@ class StreamMiner:
             int(burn.burn_rao * 1.25) + 10_000_000,
         )
         res = self.chain_client.commit_stream_update(
-            keypair=self.keypair,
+            keypair=self.commit_keypair or self.keypair,
+            hotkey_ss58=self.hotkey_ss58,
             sha256_hex=sha256_hex,
             object_key=str(slot["object_key"]),
             max_burn_rao=max_burn_rao,

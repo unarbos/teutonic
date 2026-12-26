@@ -107,6 +107,8 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--uid", type=int, default=None)
     p_run.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
     p_run.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
+    p_run.add_argument("--commit-key-uri", default=None, help="Optional coldkey/funding URI for set_commitment_to")
+    p_run.add_argument("--commit-keyfile", default=None, help="Optional coldkey/funding keyfile for set_commitment_to")
     p_run.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p_run.add_argument("--lr", type=float, default=1e-4)
     p_run.add_argument("--weight-decay", type=float, default=0.01)
@@ -209,6 +211,11 @@ def handle_miner_stream_cmd(
             channel=args.channel,
         )
         kp = load_keypair_fn(args.key_uri, args.keyfile, ed25519=True) if (args.key_uri or args.keyfile) else None
+        commit_kp = (
+            load_keypair_fn(args.commit_key_uri, args.commit_keyfile, ed25519=False)
+            if (args.commit_key_uri or args.commit_keyfile)
+            else None
+        )
         ed_key = load_ed25519_fn(args.key_uri, args.keyfile) if (args.key_uri or args.keyfile) else None
         miner = StreamMiner(
             work_dir=args.work_dir,
@@ -218,6 +225,7 @@ def handle_miner_stream_cmd(
             r2_client=r2_client,
             chain_client=chain_client,
             keypair=kp,
+            commit_keypair=commit_kp,
             ed25519_key=ed_key,
             uid=args.uid,
             device=args.device,
@@ -461,8 +469,22 @@ def handle_validator_stream_cmd(
                         env["CUDA_VISIBLE_DEVICES"] = str(g)
                         cmd = [
                             sys.executable,
-                            "-m",
-                            "teutonic_m1.cli",
+                            "-c",
+                            "import sys; from teutonic_m1.cli import validator_main; sys.exit(validator_main())",
+                            "--ws-url",
+                            str(args.ws_url),
+                            "--netuid",
+                            str(args.netuid),
+                            "--mecid",
+                            str(args.mecid),
+                            "--channel",
+                            str(args.channel),
+                        ]
+                        if getattr(args, "r2_env", None):
+                            cmd.extend(["--r2-env", str(args.r2_env)])
+                        if getattr(args, "submissions_r2_env", None):
+                            cmd.extend(["--submissions-r2-env", str(args.submissions_r2_env)])
+                        cmd.extend([
                             "stream-scorer",
                             "--work-dir",
                             str(cfg.work_dir),
@@ -476,7 +498,10 @@ def handle_validator_stream_cmd(
                             str(g),
                             "--num-scorers",
                             str(cfg.num_scorers),
-                        ]
+                            "--device",
+                            "cuda" if torch.cuda.is_available() else "cpu",
+                            "--no-fp32-on-cpu",
+                        ])
                         scorer_procs.append(subprocess.Popen(cmd, env=env))
 
                 last_presigned_t = 0.0

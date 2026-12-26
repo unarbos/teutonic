@@ -10,6 +10,7 @@ Implements Section 7 of docs/ASYNC_STREAM_SPEC.md:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -69,8 +70,13 @@ class PyTorchLoopedQwenEvaluator:
         self.device = torch.device(device)
         self.dtype = dtype
         self.batch_size = max(1, int(batch_size))
-        self.model = LoopedQwenForCausalLM(model_config)
-        self.model.to(device=self.device, dtype=self.dtype)
+        orig_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(self.dtype)
+        try:
+            with torch.device(self.device):
+                self.model = LoopedQwenForCausalLM(model_config)
+        finally:
+            torch.set_default_dtype(orig_dtype)
         self.model.eval()
         self._param_map = dict(self.model.named_parameters())
 
@@ -195,6 +201,25 @@ class StreamScorerWorker:
         genesis = self.db.get_genesis()
         if genesis is None:
             raise RuntimeError("No genesis found in state DB; run stream-init-genesis first.")
+        # Start from the latest local checkpoint <= (next_unscored_seq - 1) if available
+        nxt = self.db.next_unscored_update_for_gpu(self.gpu_id, self.num_scorers)
+        max_ckpt_seq = (int(nxt["seq"]) - 1) if nxt is not None else self.db.get_head_seq()
+        last_ckpt_seq = self.db.get_meta_int("last_checkpoint_seq", 0)
+        if last_ckpt_seq > 0 and last_ckpt_seq <= max_ckpt_seq:
+            cand_dir = self.db.get_meta("last_checkpoint_local_dir") or str(
+                self.cfg.checkpoints_dir / f"seq_{last_ckpt_seq:08d}"
+            )
+            u = self.db.get_update(last_ckpt_seq)
+            if u is not None and Path(cand_dir).is_dir():
+                return FP32MasterState.from_checkpoint(
+                    cand_dir,
+                    self.model_config,
+                    head_seq=last_ckpt_seq,
+                    head_hash=str(u["head_hash"]),
+                    chunk_size=self.cfg.chunk_size,
+                    k=self.cfg.k,
+                    device=device,
+                )
         ckpt_dir = self.db.get_meta("genesis_local_dir") or str(
             self.cfg.checkpoints_dir / "seq_00000000"
         )
@@ -334,14 +359,20 @@ class StreamScorerWorker:
             last_scored_seq=self.last_scored_seq,
         )
 
-        # Append to scores.jsonl and optionally upload to R2
-        with open(self.cfg.scores_log_path, "a", encoding="utf-8") as sf:
-            sf.write(json.dumps(score_rec, separators=(",", ":")) + "\n")
-        if self.r2_publisher is not None:
+        # Append to scores.jsonl and optionally upload to R2 under cross-process flock
+        lock_path = self.cfg.scores_log_path.with_suffix(".lock")
+        with open(lock_path, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                self.r2_publisher.publish_scores_log(self.cfg.scores_log_path)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to publish stream/scores.jsonl: %s", exc)
+                with open(self.cfg.scores_log_path, "a", encoding="utf-8") as sf:
+                    sf.write(json.dumps(score_rec, separators=(",", ":")) + "\n")
+                if self.r2_publisher is not None:
+                    try:
+                        self.r2_publisher.publish_scores_log(self.cfg.scores_log_path)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Failed to publish stream/scores.jsonl: %s", exc)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
         logger.info(
             "[scorer gpu=%d] seq=%d uid=%d delta=%+.6f (se=%.6f) before=%.4f after=%.4f in %.1fs",

@@ -221,6 +221,16 @@ def _extrinsic_signer_ss58(ext_dict: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _extract_hotkey_ss58(val: Any) -> Optional[str]:
+    if isinstance(val, str) and val:
+        return val
+    if isinstance(val, dict):
+        for k in ("Id", "Address32", "value"):
+            if isinstance(val.get(k), str) and val[k]:
+                return val[k]
+    return None
+
+
 def parse_block_stream_commitments(
     *,
     block_number: int,
@@ -229,6 +239,7 @@ def parse_block_stream_commitments(
     netuid: int,
     channel: int,
     hotkey_to_uid: dict[str, int],
+    mecid: Optional[int] = None,
     refresh_metagraph: Optional[Any] = None,
 ) -> list[StreamChainCommitment]:
     """Parse all valid `m1s:1:` Commitments.set_commitment_to extrinsics in one block.
@@ -268,6 +279,12 @@ def parse_block_stream_commitments(
                 continue
             if c_netuid != int(netuid) or c_channel != int(channel):
                 continue
+            if mecid is not None and "mecid" in args and args["mecid"] is not None:
+                try:
+                    if int(args["mecid"]) != int(mecid):
+                        continue
+                except (TypeError, ValueError):
+                    continue
 
             info = args.get("info")
             if not isinstance(info, dict):
@@ -276,16 +293,17 @@ def parse_block_stream_commitments(
             if payload is None:
                 continue
 
-            uid = hotkey_to_uid.get(signer)
+            target_hotkey = _extract_hotkey_ss58(args.get("hotkey")) or signer
+            uid = hotkey_to_uid.get(target_hotkey)
             if uid is None and refresh_metagraph is not None and not refreshed:
                 refreshed = True
                 new_map = refresh_metagraph()
                 if isinstance(new_map, dict):
                     hotkey_to_uid.clear()
                     hotkey_to_uid.update(new_map)
-                    uid = hotkey_to_uid.get(signer)
+                    uid = hotkey_to_uid.get(target_hotkey)
             if uid is None:
-                logger.debug("Ignoring stream commitment from unregistered hotkey %s", signer)
+                logger.debug("Ignoring stream commitment from unregistered hotkey %s", target_hotkey)
                 continue
 
             results.append(
@@ -293,7 +311,7 @@ def parse_block_stream_commitments(
                     block_number=int(block_number),
                     extrinsic_index=int(ext_idx),
                     uid=int(uid),
-                    hotkey=signer,
+                    hotkey=target_hotkey,
                     sha256_hex=payload.sha256_hex,
                     object_key=payload.object_key,
                     commit_timestamp_utc=ts_utc,
@@ -402,6 +420,7 @@ class StreamChainClient:
         keypair: Any,
         sha256_hex: str,
         object_key: str,
+        hotkey_ss58: Optional[str] = None,
         max_burn_rao: Optional[int] = None,
         dry_run: bool = False,
         wait_for_inclusion: bool = True,
@@ -412,13 +431,18 @@ class StreamChainClient:
         if max_burn_rao is None:
             burn = self.fetch_commit_burn_config()
             max_burn_rao = int(burn.burn_rao * 1.25) + 10_000_000
+        target_hk = (hotkey_ss58 or (keypair.ss58_address if keypair is not None else "")).strip()
+        if not target_hk:
+            raise ValueError("hotkey_ss58 or keypair with ss58_address is required")
 
         call = self.substrate.compose_call(
             call_module="Commitments",
             call_function="set_commitment_to",
             call_params={
                 "netuid": self.netuid,
+                "mecid": self.mecid,
                 "channel": self.channel,
+                "hotkey": target_hk,
                 "info": info,
                 "max_burn": int(max_burn_rao),
             },
@@ -467,5 +491,6 @@ class StreamChainClient:
             netuid=self.netuid,
             channel=self.channel,
             hotkey_to_uid=hk_map,
+            mecid=self.mecid,
             refresh_metagraph=_refresh,
         )

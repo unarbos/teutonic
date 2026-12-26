@@ -261,6 +261,31 @@ class StreamR2Publisher:
             cache_control="no-cache, must-revalidate",
         )
 
+    def publish_latest_checkpoint(
+        self,
+        *,
+        seq: int,
+        prefix: str,
+        checkpoint_sha256: str,
+        head_hash: str,
+    ) -> Optional[dict[str, Any]]:
+        if self.public_store is None:
+            return None
+        latest = {
+            "schema_version": 1,
+            "seq": int(seq),
+            "prefix": str(prefix).rstrip("/"),
+            "checkpoint_sha256": str(checkpoint_sha256),
+            "head_hash": str(head_hash),
+            "updated_at_utc": _utc_iso(),
+        }
+        self.public_store.upload_json(
+            STREAM_LATEST_CHECKPOINT_KEY,
+            latest,
+            cache_control="no-cache, must-revalidate",
+        )
+        return latest
+
     def publish_scores_log(self, scores_log_path: Union[str, Path]) -> None:
         if self.public_store is None:
             return
