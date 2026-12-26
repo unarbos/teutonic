@@ -1347,7 +1347,7 @@
             "</g>" +
             path(
               a.map((r, i) => x(i) + "," + y(r.mean)),
-              "ink",
+              "volume",
             );
           if (size < 20)
             h += a
@@ -1357,7 +1357,7 @@
                   x(i) +
                   '" cy="' +
                   y(r.mean) +
-                  '" r="3" fill="var(--ink)"/>',
+                  '" r="3" fill="var(--volume)"/>',
               )
               .join("");
           svg.innerHTML = h + '<g class="cursor"></g>';
@@ -1369,7 +1369,7 @@
               x(i) +
               '" cy="' +
               y(r.mean) +
-              '" r="4" fill="var(--ink)"/>';
+              '" r="4" fill="var(--volume)"/>';
             el("detail").textContent =
               "#" +
               r.n +
