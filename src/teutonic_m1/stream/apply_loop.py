@@ -12,6 +12,7 @@ Implements Section 6 of docs/ASYNC_STREAM_SPEC.md:
 from __future__ import annotations
 
 import concurrent.futures
+import datetime as _dt
 import json
 import logging
 import shutil
@@ -38,6 +39,21 @@ from teutonic_m1.stream.state_db import StreamStateDB
 from teutonic_m1.stream.wire import TEUValidationError, build_canonical_schema, validate_teu_file
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_utc_timestamp(ts: Optional[str]) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        s = str(ts).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = _dt.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return float(dt.timestamp())
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _compute_local_checkpoint_sha256(ckpt_dir: Path) -> str:
@@ -243,8 +259,7 @@ def perform_stream_reset(
         reset_fields = db.get_log_head_reset_fields(r2_public_url=cfg.r2_public_url)
 
     with open(cfg.log_path, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps(entry, separators=(",", ":")) + "
-")
+        lf.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
     if r2_publisher is not None:
         r2_publisher.publish_latest_checkpoint(
@@ -387,7 +402,14 @@ class StreamApplyEngine:
         )
         self._inflight_prefetch: set[tuple[int, int]] = set()
         self._prefetch_lock = threading.Lock()
-        self._last_checkpoint_monotonic = time.monotonic()
+        # Use persisted wall-clock timestamp so validator restarts never postpone hourly checkpoints
+        last_ckpt_iso = db.get_meta("last_checkpoint_at_utc")
+        if not last_ckpt_iso:
+            gen = db.get_genesis()
+            if gen is not None:
+                last_ckpt_iso = gen.get("created_at_utc")
+        parsed_ts = _parse_utc_timestamp(last_ckpt_iso)
+        self._last_checkpoint_wall_ts = parsed_ts if parsed_ts is not None else time.time()
         self._last_checkpoint_seq = db.get_meta_int("last_checkpoint_seq", 0)
         self._bg_futures: list[concurrent.futures.Future] = []
 
@@ -604,7 +626,7 @@ class StreamApplyEngine:
 
     # --------------------------------------------------------- serial applier
     def _should_checkpoint_snap(self, next_seq: int) -> bool:
-        elapsed = time.monotonic() - self._last_checkpoint_monotonic
+        elapsed = time.time() - self._last_checkpoint_wall_ts
         if self.cfg.checkpoint_interval_seconds > 0 and elapsed >= self.cfg.checkpoint_interval_seconds:
             return True
         if (
@@ -658,8 +680,7 @@ class StreamApplyEngine:
                     reason="before_reset_block",
                 )
                 with open(self.cfg.skips_log_path, "a", encoding="utf-8") as sf:
-                    sf.write(json.dumps(skip_rec, separators=(",", ":")) + "
-")
+                    sf.write(json.dumps(skip_rec, separators=(",", ":")) + "\n")
                 if self.r2_publisher is not None:
                     self._publish_pool.submit(self._publish_skips_bg, self.cfg.skips_log_path)
                 logger.info(
@@ -758,7 +779,7 @@ class StreamApplyEngine:
                 )
                 ckpt_sha = str(manifest["checkpoint_sha256"])
                 ckpt_local_dir = str(ckpt_dir.resolve())
-                self._last_checkpoint_monotonic = time.monotonic()
+                self._last_checkpoint_wall_ts = time.time()
                 self._last_checkpoint_seq = next_seq
                 fut = self._ckpt_upload_pool.submit(
                     self._upload_checkpoint_bg, ckpt_dir, next_seq, new_head_hash

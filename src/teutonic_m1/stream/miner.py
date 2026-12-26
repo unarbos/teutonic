@@ -221,8 +221,7 @@ class StreamMiner:
             "last_llms_version": self._last_llms_version,
         }
         tmp_path = self._sync_state_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "
-", encoding="utf-8")
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp_path, self._sync_state_path)
 
     def check_llms_version(self) -> Optional[dict[str, Any]]:

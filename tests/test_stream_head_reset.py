@@ -20,7 +20,7 @@ from teutonic_m1.stream.apply_loop import (
     perform_stream_reset,
     recover_master_state,
 )
-from teutonic_m1.stream.chain import StreamCommitment
+from teutonic_m1.stream.chain import StreamChainCommitment
 from teutonic_m1.stream.config import StreamConfig
 from teutonic_m1.stream.dashboard import build_stream_dashboard
 from teutonic_m1.stream.llms import (
@@ -119,10 +119,11 @@ def _make_tiny_teu(tmp_path: Path, name: str, scale_val: float, base_head_seq: i
     out = tmp_path / name
     encode_sparse_delta(
         deltas,
-        schema,
+        model_cfg,
         out,
+        chunk_size=64,
+        k=4,
         base_head_seq=base_head_seq,
-        uid=1,
     )
     return out, sha256_file(out)
 
@@ -304,10 +305,10 @@ def test_validator_drops_commitments_before_reset_block(tmp_path: Path) -> None:
         def current_block(self) -> int:
             return 212
 
-        def scan_block(self, blk: int) -> list[StreamCommitment]:
+        def scan_block(self, blk: int) -> list[StreamChainCommitment]:
             if blk == 205:
                 return [
-                    StreamCommitment(
+                    StreamChainCommitment(
                         block_number=205,
                         extrinsic_index=1,
                         uid=1,
@@ -320,7 +321,7 @@ def test_validator_drops_commitments_before_reset_block(tmp_path: Path) -> None:
                 ]
             if blk == 210:
                 return [
-                    StreamCommitment(
+                    StreamChainCommitment(
                         block_number=210,
                         extrinsic_index=1,
                         uid=2,
@@ -585,3 +586,66 @@ def test_llms_render_determinism_and_site_publisher_guard(tmp_path: Path) -> Non
     assert s3.puts[0]["Key"] == "llms.txt"
     assert s3.puts[0]["ContentType"] == "text/plain; charset=utf-8"
     assert (tmp_path / "llms.txt").read_text(encoding="utf-8") == txt1
+
+
+def test_hourly_checkpoint_persists_wall_clock_across_restarts(tmp_path: Path) -> None:
+    cfg = StreamConfig(
+        model_scale="tiny",
+        chunk_size=64,
+        k=4,
+        work_dir=tmp_path / "val_ckpt_persist",
+        min_hotkey_spacing_blocks=0,
+        checkpoint_interval_seconds=3600.0,
+    )
+    pub = _FakeR2Publisher()
+    init_stream_genesis(cfg, start_block=300, r2_publisher=pub, offline=True, seed=0)
+
+    # Backdate last_checkpoint_at_utc by 2 hours to simulate >1h elapsed with no hourly checkpoint yet
+    with StreamStateDB(cfg.state_db_path) as db:
+        db.set_meta("last_checkpoint_at_utc", "2020-01-01T00:00:00Z")
+
+    teu1, sha1 = _make_tiny_teu(tmp_path, "c1.teu", 1e-3, base_head_seq=0)
+    teu2, sha2 = _make_tiny_teu(tmp_path, "c2.teu", 1e-3, base_head_seq=1)
+
+    # First fresh engine (simulating restart): next applied update MUST trigger checkpoint_snap=True
+    with StreamStateDB(cfg.state_db_path) as db:
+        master = recover_master_state(cfg, db, device="cpu")
+        eng1 = StreamApplyEngine(
+            cfg, db, master, r2_publisher=pub,
+            download_fn=lambda k, d, u: Path(shutil.copy2(teu1, d)),
+        )
+        db.record_block_commitments(
+            301,
+            [{
+                "block_number": 301, "extrinsic_index": 1, "uid": 1, "hotkey": "hk1",
+                "sha256_hex": sha1, "object_key": "submissions/c1.teu",
+                "commit_timestamp_utc": "2026-12-26T18:30:00Z", "raw_payload": "m1s:1:a",
+            }],
+        )
+        applied1 = eng1.step_once(wait_prefetch=True)
+        eng1.shutdown(wait=True)
+        assert len(applied1) == 1
+        assert applied1[0]["checkpoint_snap"] is True
+        assert db.get_meta_int("last_checkpoint_seq", 0) == 1
+        assert db.get_meta("last_checkpoint_at_utc") != "2020-01-01T00:00:00Z"
+
+    # Second fresh engine immediately after restart: elapsed < 3600s -> checkpoint_snap=False
+    with StreamStateDB(cfg.state_db_path) as db:
+        master = recover_master_state(cfg, db, device="cpu")
+        eng2 = StreamApplyEngine(
+            cfg, db, master, r2_publisher=pub,
+            download_fn=lambda k, d, u: Path(shutil.copy2(teu2, d)),
+        )
+        db.record_block_commitments(
+            302,
+            [{
+                "block_number": 302, "extrinsic_index": 1, "uid": 2, "hotkey": "hk2",
+                "sha256_hex": sha2, "object_key": "submissions/c2.teu",
+                "commit_timestamp_utc": "2026-12-26T18:31:00Z", "raw_payload": "m1s:1:b",
+            }],
+        )
+        applied2 = eng2.step_once(wait_prefetch=True)
+        eng2.shutdown(wait=True)
+        assert len(applied2) == 1
+        assert applied2[0]["checkpoint_snap"] is False
+        assert db.get_meta_int("last_checkpoint_seq", 0) == 1
