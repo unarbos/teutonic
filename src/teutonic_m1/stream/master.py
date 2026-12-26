@@ -32,6 +32,7 @@ from teutonic_m1.stream.config import (
     DEFAULT_TOP_K,
 )
 from teutonic_m1.stream.wire import (
+    apply_sparse_patch_to_state,
     apply_teu_to_state,
     build_canonical_schema,
     compute_tensor_delta_norms,
@@ -274,6 +275,7 @@ class FP32MasterState:
         norm_cap_floor: float = DEFAULT_NORM_CAP_FLOOR,
         recorded_tensor_scales_hex: Optional[Mapping[str, str]] = None,
         checkpoint_snap: bool = False,
+        patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     ) -> tuple[dict[str, str], str]:
         """Apply a validated .teu update in-place, advance head_seq and head_hash.
 
@@ -302,6 +304,7 @@ class FP32MasterState:
             self.model_config,
             tensor_scales=scales_by_idx,
             delta_sq_out=delta_sq_out,
+            patch_out=patch_out if not checkpoint_snap else None,
         )
         if delta_sq_out is not None and self._tensor_sq_norms_f64 is not None:
             for nm, dsq in delta_sq_out.items():
@@ -433,6 +436,20 @@ class FP32MasterState:
             encoding="utf-8",
         )
         return manifest
+
+    def step_with_cached_patch(
+        self,
+        patch: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+        *,
+        direction: str,
+        new_head_seq: int,
+        new_head_hash: str,
+    ) -> None:
+        """Apply a cached sparse patch forward or backward bit-for-bit."""
+        apply_sparse_patch_to_state(self.state, patch, direction=direction)
+        self.head_seq = int(new_head_seq)
+        self.head_hash = str(new_head_hash)
+        self._tensor_sq_norms_f64 = None
 
     def replay_updates(
         self,

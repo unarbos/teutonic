@@ -42,6 +42,7 @@ STREAM_PRESIGNED_MANIFEST_KEY = "stream/presigned/manifest.json"
 STREAM_LOG_KEY = "stream/log.jsonl"
 STREAM_LOG_HEAD_KEY = "stream/log_head.json"
 STREAM_SCORES_KEY = "stream/scores.jsonl"
+STREAM_SCORE_BATCHES_KEY = "stream/score_batches.jsonl"
 STREAM_SKIPS_KEY = "stream/skips.jsonl"
 STREAM_LATEST_CHECKPOINT_KEY = "stream/checkpoints/latest.json"
 STREAM_SIGNER_LEASE_KEY = "stream/signer_lease.json"
@@ -333,6 +334,16 @@ class StreamR2Publisher:
         self.public_store.upload_file(
             scores_log_path,
             STREAM_SCORES_KEY,
+            content_type="application/x-ndjson",
+            cache_control="no-cache, must-revalidate",
+        )
+
+    def publish_score_batches_log(self, score_batches_log_path: Union[str, Path]) -> None:
+        if self.public_store is None:
+            return
+        self.public_store.upload_file(
+            score_batches_log_path,
+            STREAM_SCORE_BATCHES_KEY,
             content_type="application/x-ndjson",
             cache_control="no-cache, must-revalidate",
         )

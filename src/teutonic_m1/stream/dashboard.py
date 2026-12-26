@@ -70,6 +70,7 @@ def build_stream_dashboard(
     all_updates = db.list_updates(after_seq=0)
     score_rows = db.list_scores_with_timestamps()
     score_by_seq = {int(r["seq"]): r for r in score_rows}
+    score_batch_counts = db.get_score_batch_counts()
 
     # Build hotkey -> uid map from caller or fallback to observed updates
     hk_to_uid: dict[str, int] = dict(hotkey_to_uid) if hotkey_to_uid is not None else {}
@@ -143,6 +144,9 @@ def build_stream_dashboard(
                 "se": float(sc["se"]) if sc is not None else None,
                 "loss_before": float(sc["loss_before"]) if sc is not None else None,
                 "loss_after": float(sc["loss_after"]) if sc is not None else None,
+                "eval_samples": int(sc["n_seqs"]) if sc is not None else 0,
+                "eval_tokens": int(sc["total_tokens"]) if sc is not None else 0,
+                "eval_batches": int(score_batch_counts.get(seq, 1)) if sc is not None else 0,
                 "norm_capped_count": int(u["norm_capped_count"]),
                 "checkpoint_snap": bool(u["checkpoint_snap"]),
                 "applied_at_utc": u["applied_at_utc"],

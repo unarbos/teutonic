@@ -170,7 +170,8 @@ Module: `src/teutonic_m1/stream/r2_stream.py` (extends `teutonic_m1.storage.r2`)
 | `teutonic-mech1` | `stream/log_head.json` | Validator (every apply) | Small JSON pointer: `head_seq`, `head_hash`, `latest_checkpoint_seq`, `updated_at_utc` |
 | `teutonic-mech1` | `stream/checkpoints/seq_<seq:08d>/` | Validator (hourly, bg) | Full `bf16` safetensors checkpoint shards + `checkpoint_manifest.json` |
 | `teutonic-mech1` | `stream/checkpoints/latest.json` | Validator (hourly, bg) | Pointer to latest full checkpoint (`seq`, `checkpoint_sha256`, `prefix`, `head_hash`) |
-| `teutonic-mech1` | `stream/scores.jsonl` | Validator (as scored) | Append-only JSONL of all paired evaluation scores `Δ_i` |
+| `teutonic-mech1` | `stream/scores.jsonl` | Scorers (as scored/refined) | Latest aggregated paired evaluation score `Δ_i` per `seq` (one line per seq) |
+| `teutonic-mech1` | `stream/score_batches.jsonl` | Scorers (as scored/refined) | Append-only JSONL of every per-batch evaluation `(seq, batch_idx)` for full reproducibility |
 | `teutonic-mech1` | `stream/signer_lease.json` | Validator (on start/hb) | Active signer heartbeat for single-signer safety |
 | `teutonic-site` | `mech1-dashboard.json` | Validator (every 15s) | Live streaming dashboard JSON (schema v3) |
 
@@ -292,6 +293,23 @@ Each scorer `gpu_id` (of `num_scorers = 8`) maintains its own `current_seq` (sta
 6. **Persist score:** Insert into SQLite `stream_scores` (`seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash, n_seqs, total_tokens, loss_before, loss_after, delta_loss, se, per_seq_json, eval_seconds, scored_at_utc`) and append to `stream/scores.jsonl` on R2.
 7. Update `current_seq = seq` and repeat. (Per-sequence losses and `se` are persisted now so adaptive sample-size extension can be added later without changing the schema.)
 
+### 7.3 Continuous 100%-Utilization Refinement & Preemption
+To eliminate idle GPU cycles and drive down evaluation standard error (`se`) on recent updates:
+1. **New updates come first (Preemption):**
+   - Any free GPU immediately claims the lowest-seq unclaimed unscored update (`batch_idx = 0`) whose seed block is mined (`current_block >= block_number + seed_delay_blocks`) via the SQLite lease table `stream_score_claims`.
+   - GPUs running refinement batches (`batch_idx >= 1`) check for unclaimed ready updates between mini-batches / sequences (~0.5–1s granularity). When a new update becomes ready, one GPU raises `PreemptedError`, releases its refinement claim, and immediately scores the incoming update's `batch_idx = 0`.
+2. **Continuous refinement when caught up:**
+   - When no unclaimed ready unscored updates exist, every GPU continuously claims and evaluates additional deterministic batches (`batch_idx = 1, 2, ...`) on existing scored updates.
+   - **Deterministic batch seeds:**
+     - `batch_idx = 0`: `SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{later_block_hash}")[:8]` (exact legacy formula).
+     - `batch_idx >= 1`: `SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{later_block_hash}:batch:{batch_idx}")[:8]` with `round_index = batch_idx`.
+   - **Priority:** Maximize effective pay-weight uncertainty `max(se_i, 1e-6) * sqrt(n_done / (n_done + active_claims)) * 2^(-age_i / H)`. Because `se_i` decreases as `1 / sqrt(n_seqs)` and in-flight claims discount `se_i`, the 8 GPUs automatically spread across high-SE recent updates with zero duplicate `(seq, batch_idx)` work.
+3. **Bit-exact bidirectional state stepping:**
+   - Each scorer caches exact sparse `(pos, old_fp32, new_fp32)` patches in host RAM for the most recent `scorer_patch_cache_size` (default 16) non-snap updates (~1.6 GB host RAM/seq, 0 extra VRAM). Stepping forward or backward between recent heads is bit-exact and takes ~25ms per step; stepping across a `checkpoint_snap` or older seq falls back to the nearest local checkpoint + replay.
+4. **Atomic aggregation & publishing:**
+   - Each completed batch is persisted to `stream_score_batches (seq, batch_idx)` and atomically aggregated into the single `stream_scores` row for `seq` (token-weighted mean `loss_before`/`loss_after`, `delta_loss = loss_before - loss_after`, combined per-sequence `se`, total `n_seqs`, `total_tokens`). Validator weight computation (`weights.py`) reads `stream_scores` unchanged.
+   - Per-batch records are appended to `stream/score_batches.jsonl` and aggregated summaries are published to `stream/scores.jsonl` on R2 in a background thread so network I/O never stalls GPU compute.
+
 ---
 
 ## 8. Scoring Rule & Weight Setting
@@ -359,6 +377,7 @@ Published every 15s to `teutonic-site` R2 bucket under key `mech1-dashboard.json
     {
       "seq": 148, "uid": 42, "hotkey": "5F...", "block": 7123495, "extrinsic_index": 2,
       "status": "scored", "delta_loss": 0.0011, "se": 0.0003, "loss_before": 2.841, "loss_after": 2.840,
+      "eval_samples": 128, "eval_tokens": 212400, "eval_batches": 4,
       "norm_capped_count": 0, "checkpoint_snap": false, "applied_at_utc": "...", "scored_at_utc": "..."
     }
   ],

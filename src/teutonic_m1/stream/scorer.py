@@ -1,20 +1,30 @@
-"""Detached 8-GPU scoring engine for Teutonic Mechanism 1 Async Streaming.
+"""Detached 8-GPU continuous scoring engine for Teutonic Mechanism 1 Async Streaming.
 
 Implements Section 7 of docs/ASYNC_STREAM_SPEC.md:
 - Completely decoupled from the apply loop; never blocks training.
-- Worker gpu_id scores updates where (seq - 1) % num_scorers == gpu_id.
-- Derives an unpredictable seed from (seq, update_sha256, later_block_hash).
-- Evaluates paired loss_before (head_{seq-1}) vs loss_after (head_seq) on the
-  EXACT SAME public-corpus token sequences using direct PyTorch LoopedQwenForCausalLM.
+- 100% GPU utilization: any GPU immediately claims and scores newly applied updates
+  (batch_idx=0) first; when no new updates are waiting, all GPUs continuously refine
+  existing updates (batch_idx=1, 2, ...) prioritized by decayed pay-weight uncertainty
+  (se_i * 2^(-age_i / half_life)).
+- Sub-second preemption: refinement batches check for incoming ready updates between
+  forward passes and immediately yield to score new updates first.
+- Multi-GPU coordination via SQLite lease claims (stream_score_claims) with zero
+  duplicate work and atomic aggregation into stream_scores + stream_score_batches.
+- Bit-exact bidirectional model state stepping via host-RAM sparse patch cache
+  (~25ms per step, zero extra GPU VRAM).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import dataclasses
 import fcntl
 import hashlib
+import inspect
 import json
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
@@ -26,23 +36,47 @@ import torch.nn.functional as F
 from teutonic_m1.data.teutonic_dataset import EpochSampler
 from teutonic_m1.model.config import get_config
 from teutonic_m1.model.modeling import LoopedQwenForCausalLM
+from teutonic_m1.storage.r2 import sha256_file
 from teutonic_m1.stream.config import StreamConfig
-from teutonic_m1.stream.master import FP32MasterState
+from teutonic_m1.stream.master import FP32MasterState, HashChainError
 from teutonic_m1.stream.r2_stream import StreamR2Publisher
 from teutonic_m1.stream.state_db import StreamStateDB
 
 logger = logging.getLogger(__name__)
 
 
+class PreemptedError(Exception):
+    """Raised mid-refinement when an incoming unscored update preempts this GPU."""
+
+
 def derive_stream_eval_seed(
     seq: int,
     update_sha256: str,
     later_block_hash: str,
+    batch_idx: int = 0,
 ) -> int:
-    """Derive deterministic unpredictable 64-bit eval seed per Section 7.2."""
-    msg = f"teutonic-m1-stream-v1:{int(seq)}:{update_sha256.lower()}:{later_block_hash}"
+    """Derive deterministic unpredictable 64-bit eval seed per Section 7.2.
+
+    batch_idx=0 preserves the exact legacy v1 seed formula so existing base scores
+    remain bit-for-bit reproducible. batch_idx>=1 appends ':batch:{batch_idx}'.
+    """
+    if int(batch_idx) == 0:
+        msg = f"teutonic-m1-stream-v1:{int(seq)}:{update_sha256.lower()}:{later_block_hash}"
+    else:
+        msg = (
+            f"teutonic-m1-stream-v1:{int(seq)}:{update_sha256.lower()}"
+            f":{later_block_hash}:batch:{int(batch_idx)}"
+        )
     digest = hashlib.sha256(msg.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "little")
+
+
+@dataclasses.dataclass
+class _CachedSeqPatch:
+    seq: int
+    prev_head_hash: str
+    head_hash: str
+    patch: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
 class StreamLossEvaluator(Protocol):
@@ -51,7 +85,10 @@ class StreamLossEvaluator(Protocol):
     def sync_from_fp32(self, fp32_state: Mapping[str, torch.Tensor]) -> None: ...
 
     def evaluate_sequences(
-        self, token_sequences: Sequence[Sequence[int]]
+        self,
+        token_sequences: Sequence[Sequence[int]],
+        *,
+        should_preempt: Optional[Callable[[], bool]] = None,
     ) -> tuple[float, list[float], int]: ...
 
 
@@ -89,7 +126,10 @@ class PyTorchLoopedQwenEvaluator:
 
     @torch.no_grad()
     def evaluate_sequences(
-        self, token_sequences: Sequence[Sequence[int]]
+        self,
+        token_sequences: Sequence[Sequence[int]],
+        *,
+        should_preempt: Optional[Callable[[], bool]] = None,
     ) -> tuple[float, list[float], int]:
         """Compute token-weighted mean NLL (nats/token) and per-sequence NLLs."""
         per_seq: list[float] = []
@@ -98,15 +138,15 @@ class PyTorchLoopedQwenEvaluator:
 
         seqs = list(token_sequences)
         for start in range(0, len(seqs), self.batch_size):
+            if should_preempt is not None and should_preempt():
+                raise PreemptedError("Preempted before mini-batch")
             batch = seqs[start : start + self.batch_size]
-            # Process individually if lengths differ, otherwise batched
             same_len = all(len(s) == len(batch[0]) for s in batch)
             if same_len and len(batch) > 1:
                 input_ids = torch.tensor(batch, dtype=torch.long, device=self.device)
                 out = self.model(input_ids=input_ids, use_cache=False)
                 logits = out.logits[:, :-1, :].float()
                 targets = input_ids[:, 1:]
-                # Per-token NLL: [B, T-1]
                 nll = F.cross_entropy(
                     logits.reshape(-1, logits.size(-1)),
                     targets.reshape(-1),
@@ -120,6 +160,8 @@ class PyTorchLoopedQwenEvaluator:
                     total_tokens += seq_n
             else:
                 for seq in batch:
+                    if should_preempt is not None and should_preempt():
+                        raise PreemptedError("Preempted before sequence")
                     if len(seq) < 2:
                         per_seq.append(0.0)
                         continue
@@ -144,7 +186,7 @@ class PyTorchLoopedQwenEvaluator:
 
 
 class StreamScorerWorker:
-    """Detached scorer worker for GPU partition `gpu_id` of `num_scorers`."""
+    """Detached GPU scorer worker with immediate preemption and continuous refinement."""
 
     def __init__(
         self,
@@ -179,6 +221,7 @@ class StreamScorerWorker:
         self.offline = bool(offline)
         self.offline_texts = offline_texts
         self.data_cache_dir = Path(data_cache_dir) if data_cache_dir else (cfg.work_dir / "data_cache")
+        self._master_device = "cpu" if cfg.fp32_on_cpu else device
 
         self.model_config = get_config(cfg.model_scale)
         self.evaluator: StreamLossEvaluator = evaluator or PyTorchLoopedQwenEvaluator(
@@ -187,9 +230,34 @@ class StreamScorerWorker:
             dtype=eval_dtype,
             batch_size=eval_batch_size,
         )
+        # Check if evaluator.evaluate_sequences accepts should_preempt
+        try:
+            sig = inspect.signature(self.evaluator.evaluate_sequences)
+            self._eval_supports_preempt = "should_preempt" in sig.parameters
+        except (TypeError, ValueError):
+            self._eval_supports_preempt = False
 
-        # Initialize scorer's fp32 master from genesis (or latest checkpoint <= first unscored seq)
-        self.master = self._init_master(device="cpu" if cfg.fp32_on_cpu else device)
+        # Bounded host-RAM cache of exact sparse (old_f32, new_f32) patches for fast bidirectional stepping
+        self._patch_cache: dict[int, _CachedSeqPatch] = {}
+        self._max_patch_cache = max(0, int(cfg.scorer_patch_cache_size))
+
+        # Cached chain head block to keep should_preempt() sub-millisecond
+        self._cached_block: Optional[int] = None
+        self._cached_block_ts: float = 0.0
+
+        # Background R2 publisher so network I/O never stalls GPU evaluation
+        self._publish_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"scorer-pub-{self.gpu_id}")
+            if r2_publisher is not None
+            else None
+        )
+        self._publish_future: Optional[concurrent.futures.Future[None]] = None
+
+        # Clear any stale leases left behind by a previous crashed instance of this gpu_id
+        self.db.release_all_claims_for_gpu(self.gpu_id)
+
+        # Initialize scorer's fp32 master from genesis (or latest local checkpoint)
+        self.master = self._init_master(device=self._master_device)
         self.last_scored_seq = 0
         self.db.update_scorer_heartbeat(
             self.gpu_id,
@@ -197,13 +265,21 @@ class StreamScorerWorker:
             last_scored_seq=self.last_scored_seq,
         )
 
-    def _init_master(self, *, device: str = "cpu") -> FP32MasterState:
+    def close(self) -> None:
+        self.db.release_all_claims_for_gpu(self.gpu_id)
+        if self._publish_pool is not None:
+            self._publish_pool.shutdown(wait=True)
+            self._publish_pool = None
+
+    def _init_master(self, *, device: str = "cpu", max_seq: Optional[int] = None) -> FP32MasterState:
         genesis = self.db.get_genesis()
         if genesis is None:
             raise RuntimeError("No genesis found in state DB; run stream-init-genesis first.")
-        # Start from the latest local checkpoint <= (next_unscored_seq - 1) if available
-        nxt = self.db.next_unscored_for_gpu(self.gpu_id, self.num_scorers)
-        max_ckpt_seq = (int(nxt["seq"]) - 1) if nxt is not None else self.db.get_head_seq()
+        if max_seq is None:
+            nxt = self.db.next_unscored_for_gpu(self.gpu_id, self.num_scorers)
+            max_ckpt_seq = (int(nxt["seq"]) - 1) if nxt is not None else self.db.get_head_seq()
+        else:
+            max_ckpt_seq = int(max_seq)
         last_ckpt_seq = self.db.get_meta_int("last_checkpoint_seq", 0)
         if last_ckpt_seq > 0 and last_ckpt_seq <= max_ckpt_seq:
             cand_dir = self.db.get_meta("last_checkpoint_local_dir") or str(
@@ -240,21 +316,52 @@ class StreamScorerWorker:
         fname = f"{int(update['seq']):08d}_{str(update['update_sha256'])[:16]}.teu"
         return self.cfg.updates_dir / fname
 
-    def _get_seed_block_hash(self, update: Mapping[str, Any]) -> Optional[tuple[int, str]]:
+    def _get_current_block_cached(self, *, ttl_seconds: float = 2.0) -> Optional[int]:
+        if self.chain_client is None:
+            return None
+        now = time.monotonic()
+        if self._cached_block is not None and (now - self._cached_block_ts) < ttl_seconds:
+            return self._cached_block
+        try:
+            blk = int(self.chain_client.current_block())
+            self._cached_block = blk
+            self._cached_block_ts = now
+            return blk
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[scorer gpu=%d] current_block() failed: %s", self.gpu_id, exc)
+            return self._cached_block
+
+    def _max_ready_block(self) -> Optional[int]:
+        cur = self._get_current_block_cached()
+        if cur is None:
+            return None
+        return cur - int(self.cfg.seed_delay_blocks)
+
+    def _should_preempt(self) -> bool:
+        return self.db.has_unclaimed_unscored_update(max_block_number=self._max_ready_block())
+
+    def _get_seed_block_hash(
+        self, update: Mapping[str, Any], *, batch_idx: int = 0
+    ) -> Optional[tuple[int, str]]:
+        # For refinement batches, reuse the persisted seed_block/hash from batch 0 (zero chain RPC)
+        if int(batch_idx) > 0:
+            existing = self.db.get_score(int(update["seq"]))
+            if existing is not None:
+                return int(existing["seed_block"]), str(existing["seed_block_hash"])
+
         seed_block = int(update["block_number"]) + int(self.cfg.seed_delay_blocks)
         if self.chain_client is None:
-            # Offline/test fallback: deterministic synthetic hash from (seed_block, update_sha256)
             synth = hashlib.sha256(
                 f"offline-block:{seed_block}:{update['update_sha256']}".encode("utf-8")
             ).hexdigest()
             return seed_block, f"0x{synth}"
-        cur_block = int(self.chain_client.current_block())
-        if cur_block < seed_block:
+        cur_block = self._get_current_block_cached(ttl_seconds=1.0)
+        if cur_block is None or cur_block < seed_block:
             return None
         bh = str(self.chain_client.get_block_hash(seed_block))
         return seed_block, bh
 
-    def _sample_tokens(self, seq: int, seed: int) -> list[list[int]]:
+    def _sample_tokens(self, seq: int, seed: int, batch_idx: int = 0) -> list[list[int]]:
         n_seqs = int(self.cfg.eval_seqs)
         seq_len = int(self.cfg.eval_seq_len)
         if self._sample_tokens_fn is not None:
@@ -270,60 +377,229 @@ class StreamScorerWorker:
         )
         rows, _ = sampler.sample_eval_round(
             epoch=seq,
-            round_index=0,
+            round_index=int(batch_idx),
             eval_tokens=n_seqs * seq_len,
             seq_len=seq_len,
         )
+        if self.tokenizer is None and not self.offline:
+            try:
+                self.tokenizer = sampler._get_tokenizer()
+            except Exception:  # noqa: BLE001
+                pass
         return rows
 
-    def score_next_once(self) -> Optional[dict[str, Any]]:
-        """Attempt to score the next unscored update assigned to this GPU worker.
+    def _store_patch(self, cached: _CachedSeqPatch) -> None:
+        if self._max_patch_cache <= 0:
+            return
+        self._patch_cache[cached.seq] = cached
+        # Evict lowest seqs to keep a contiguous window at the top of the stream
+        while len(self._patch_cache) > self._max_patch_cache:
+            oldest_seq = min(self._patch_cache.keys())
+            del self._patch_cache[oldest_seq]
 
-        Returns the persisted score dict, or None if no assigned update is ready yet.
-        """
-        update = self.db.next_unscored_for_gpu(
-            self.gpu_id, self.num_scorers, after_seq=self.master.head_seq
-        )
-        if update is None:
-            self.db.update_scorer_heartbeat(
-                self.gpu_id,
-                current_seq=self.master.head_seq,
-                last_scored_seq=self.last_scored_seq,
+    def _apply_single_update_with_cache(self, entry: Mapping[str, Any]) -> None:
+        seq = int(entry["seq"])
+        if seq != self.master.head_seq + 1:
+            raise HashChainError(
+                f"Non-contiguous step: expected {self.master.head_seq + 1}, got {seq}"
             )
-            return None
+        prev_expected = str(entry["prev_head_hash"])
+        if self.master.head_hash != prev_expected:
+            raise HashChainError(
+                f"prev_head_hash mismatch at seq={seq}: master={self.master.head_hash} != log={prev_expected}"
+            )
+        snap = bool(entry.get("checkpoint_snap", False))
+        expected_hash = str(entry["head_hash"])
 
+        cached = self._patch_cache.get(seq)
+        if (
+            not snap
+            and cached is not None
+            and cached.prev_head_hash == self.master.head_hash
+            and cached.head_hash == expected_hash
+        ):
+            self.master.step_with_cached_patch(
+                cached.patch,
+                direction="forward",
+                new_head_seq=seq,
+                new_head_hash=expected_hash,
+            )
+            return
+
+        teu_path = self._resolve_teu_path(entry)
+        update_sha = str(entry["update_sha256"]).lower()
+        actual_sha = sha256_file(teu_path)
+        if actual_sha != update_sha:
+            raise HashChainError(
+                f"SHA-256 mismatch for seq={seq} ({teu_path}): {actual_sha} != {update_sha}"
+            )
+        scales_hex = entry.get("tensor_scales_hex") or {}
+        patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = (
+            {} if (not snap and self._max_patch_cache > 0) else None
+        )
+        _, new_hash = self.master.apply_update(
+            teu_path,
+            update_sha,
+            recorded_tensor_scales_hex=scales_hex,
+            checkpoint_snap=snap,
+            patch_out=patch_out,
+        )
+        if new_hash != expected_hash:
+            raise HashChainError(
+                f"head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
+            )
+        if patch_out is not None:
+            self._store_patch(
+                _CachedSeqPatch(
+                    seq=seq,
+                    prev_head_hash=prev_expected,
+                    head_hash=new_hash,
+                    patch=patch_out,
+                )
+            )
+
+    def _seek_master_to(self, target_seq: int) -> None:
+        """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
+        target_seq = int(target_seq)
+        if self.master.head_seq == target_seq:
+            return
+
+        if target_seq > self.master.head_seq:
+            inter = self.db.list_updates(after_seq=self.master.head_seq, up_to_seq=target_seq)
+            for u in inter:
+                self._apply_single_update_with_cache(u)
+            if self.master.head_seq != target_seq:
+                raise HashChainError(
+                    f"Failed to advance master to seq={target_seq} (reached {self.master.head_seq})"
+                )
+            return
+
+        # Moving backward: use exact cached sparse undo patches if contiguous range is cached
+        needed = range(target_seq + 1, self.master.head_seq + 1)
+        if all(s in self._patch_cache for s in needed):
+            for s in range(self.master.head_seq, target_seq, -1):
+                cached = self._patch_cache[s]
+                if cached.head_hash != self.master.head_hash:
+                    raise HashChainError(
+                        f"Backward patch head_hash mismatch at seq={s}: "
+                        f"master={self.master.head_hash} != cached={cached.head_hash}"
+                    )
+                self.master.step_with_cached_patch(
+                    cached.patch,
+                    direction="backward",
+                    new_head_seq=s - 1,
+                    new_head_hash=cached.prev_head_hash,
+                )
+            return
+
+        # Fallback: reload from nearest local checkpoint <= target_seq (or genesis) and replay forward
+        logger.info(
+            "[scorer gpu=%d] Reloading master from checkpoint to reach seq=%d (from %d)",
+            self.gpu_id,
+            target_seq,
+            self.master.head_seq,
+        )
+        self._patch_cache.clear()
+        self.master = self._init_master(device=self._master_device, max_seq=target_seq)
+        if self.master.head_seq < target_seq:
+            self._seek_master_to(target_seq)
+
+    def _publish_logs(self, batch_rec: dict[str, Any]) -> None:
+        """Persist scores.jsonl (aggregated) and score_batches.jsonl (append-only) and push to R2."""
+        all_scores = self.db.list_all_scores()
+        lock_path = self.cfg.scores_log_path.with_suffix(".lock")
+        with open(lock_path, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                tmp_scores = self.cfg.scores_log_path.with_suffix(".jsonl.tmp")
+                with open(tmp_scores, "w", encoding="utf-8") as sf:
+                    for rec in all_scores:
+                        sf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                os.replace(tmp_scores, self.cfg.scores_log_path)
+
+                with open(self.cfg.score_batches_log_path, "a", encoding="utf-8") as bf:
+                    bf.write(json.dumps(batch_rec, separators=(",", ":")) + "\n")
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+        if self.r2_publisher is not None and self._publish_pool is not None:
+            if self._publish_future is None or self._publish_future.done():
+                self._publish_future = self._publish_pool.submit(self._upload_logs_r2)
+
+    def _upload_logs_r2(self) -> None:
+        if self.r2_publisher is None:
+            return
+        lock_path = self.cfg.scores_log_path.with_suffix(".lock")
+        with open(lock_path, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    self.r2_publisher.publish_scores_log(self.cfg.scores_log_path)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to publish stream/scores.jsonl: %s", exc)
+                if self.cfg.score_batches_log_path.is_file():
+                    try:
+                        self.r2_publisher.publish_score_batches_log(self.cfg.score_batches_log_path)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Failed to publish stream/score_batches.jsonl: %s", exc)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _eval_with_optional_preempt(
+        self,
+        token_seqs: list[list[int]],
+        preempt_cb: Optional[Callable[[], bool]],
+    ) -> tuple[float, list[float], int]:
+        if preempt_cb is not None and self._eval_supports_preempt:
+            return self.evaluator.evaluate_sequences(token_seqs, should_preempt=preempt_cb)
+        return self.evaluator.evaluate_sequences(token_seqs)
+
+    def _score_claimed(
+        self,
+        update: Mapping[str, Any],
+        *,
+        batch_idx: int,
+        preemptible: bool,
+    ) -> Optional[dict[str, Any]]:
         target_seq = int(update["seq"])
-        seed_info = self._get_seed_block_hash(update)
+        seed_info = self._get_seed_block_hash(update, batch_idx=batch_idx)
         if seed_info is None:
-            # Later seed block not mined yet; wait
+            self.db.release_score_claim(target_seq, batch_idx, gpu_id=self.gpu_id)
             return None
         seed_block, seed_block_hash = seed_info
 
+        preempt_cb: Optional[Callable[[], bool]] = self._should_preempt if preemptible else None
         t0 = time.monotonic()
 
-        # 1. Replay intermediate updates (current_seq + 1 .. target_seq - 1)
-        if target_seq - 1 > self.master.head_seq:
-            inter = self.db.list_updates(
-                after_seq=self.master.head_seq, up_to_seq=target_seq - 1
-            )
-            self.master.replay_updates(inter, self._resolve_teu_path, verify_sha256=True)
+        # 1. Position master at head_{seq-1}
+        self._seek_master_to(target_seq - 1)
+        if preempt_cb is not None and preempt_cb():
+            raise PreemptedError("Preempted before sampling")
 
-        # 2. Sample deterministic unpredictable public-corpus tokens
+        # 2. Sample deterministic unpredictable public-corpus tokens for (seq, batch_idx)
         seed = derive_stream_eval_seed(
-            target_seq, str(update["update_sha256"]), seed_block_hash
+            target_seq, str(update["update_sha256"]), seed_block_hash, batch_idx=batch_idx
         )
-        token_seqs = self._sample_tokens(target_seq, seed)
+        token_seqs = self._sample_tokens(target_seq, seed, batch_idx=batch_idx)
+        if preempt_cb is not None and preempt_cb():
+            raise PreemptedError("Preempted before loss_before eval")
 
         # 3. Evaluate head_{seq-1}
         self.evaluator.sync_from_fp32(self.master.state)
-        loss_before, per_seq_before, total_tokens = self.evaluator.evaluate_sequences(token_seqs)
+        loss_before, per_seq_before, total_tokens = self._eval_with_optional_preempt(
+            token_seqs, preempt_cb
+        )
 
-        # 4. Apply update `seq` (exact recorded scales + snap) to reach head_seq
-        self.master.replay_updates([update], self._resolve_teu_path, verify_sha256=True)
+        # 4. Step master forward to head_seq (using cached patch or .teu replay)
+        self._apply_single_update_with_cache(update)
+        if preempt_cb is not None and preempt_cb():
+            raise PreemptedError("Preempted before loss_after eval")
 
         # 5. Evaluate head_seq on the EXACT SAME token sequences
         self.evaluator.sync_from_fp32(self.master.state)
-        loss_after, per_seq_after, _ = self.evaluator.evaluate_sequences(token_seqs)
+        loss_after, per_seq_after, _ = self._eval_with_optional_preempt(
+            token_seqs, preempt_cb
+        )
 
         eval_seconds = time.monotonic() - t0
         delta_loss = float(loss_before - loss_after)
@@ -333,8 +609,9 @@ class StreamScorerWorker:
         else:
             se = 0.0
 
-        score_rec = self.db.record_score(
+        batch_rec, agg_rec = self.db.record_score_batch(
             seq=target_seq,
+            batch_idx=batch_idx,
             uid=int(update["uid"]),
             hotkey=str(update["hotkey"]),
             gpu_id=self.gpu_id,
@@ -352,40 +629,92 @@ class StreamScorerWorker:
             eval_seconds=eval_seconds,
         )
 
-        self.last_scored_seq = target_seq
+        self.last_scored_seq = max(self.last_scored_seq, target_seq)
         self.db.update_scorer_heartbeat(
             self.gpu_id,
-            current_seq=self.master.head_seq,
+            current_seq=max(self.master.head_seq, self.last_scored_seq),
             last_scored_seq=self.last_scored_seq,
         )
 
-        # Append to scores.jsonl and optionally upload to R2 under cross-process flock
-        lock_path = self.cfg.scores_log_path.with_suffix(".lock")
-        with open(lock_path, "a+b") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            try:
-                with open(self.cfg.scores_log_path, "a", encoding="utf-8") as sf:
-                    sf.write(json.dumps(score_rec, separators=(",", ":")) + "\n")
-                if self.r2_publisher is not None:
-                    try:
-                        self.r2_publisher.publish_scores_log(self.cfg.scores_log_path)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("Failed to publish stream/scores.jsonl: %s", exc)
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        self._publish_logs(batch_rec)
 
         logger.info(
-            "[scorer gpu=%d] seq=%d uid=%d delta=%+.6f (se=%.6f) before=%.4f after=%.4f in %.1fs",
+            "[scorer gpu=%d] seq=%d batch=%d uid=%d batch_delta=%+.6f agg_delta=%+.6f "
+            "(agg_se=%.6f n_seqs=%d batches=%d) in %.1fs",
             self.gpu_id,
             target_seq,
+            batch_idx,
             int(update["uid"]),
             delta_loss,
-            se,
-            loss_before,
-            loss_after,
+            float(agg_rec["delta_loss"]),
+            float(agg_rec["se"]),
+            int(agg_rec["n_seqs"]),
+            int(agg_rec["eval_batches"]),
             eval_seconds,
         )
-        return score_rec
+        return agg_rec
+
+    def score_next_once(self, *, allow_refinement: bool = True) -> Optional[dict[str, Any]]:
+        """Score the highest-priority work item: new unscored updates first, then refinement.
+
+        If a refinement batch is preempted by an incoming ready update, immediately yields,
+        releases the refinement claim, and scores the incoming update in the same call.
+        """
+        while True:
+            # 1. Priority 1: newly applied unscored updates (batch_idx=0)
+            update = self.db.claim_next_unscored(
+                self.gpu_id,
+                lease_seconds=self.cfg.scorer_claim_lease_seconds,
+                max_block_number=self._max_ready_block(),
+            )
+            if update is not None:
+                try:
+                    return self._score_claimed(update, batch_idx=0, preemptible=False)
+                except Exception:
+                    self.db.release_score_claim(int(update["seq"]), 0, gpu_id=self.gpu_id)
+                    raise
+
+            # 2. Priority 2: continuous refinement on existing scored seqs (batch_idx>=1)
+            if not allow_refinement:
+                self.db.update_scorer_heartbeat(
+                    self.gpu_id,
+                    current_seq=self.master.head_seq,
+                    last_scored_seq=self.last_scored_seq,
+                )
+                return None
+
+            ref = self.db.claim_next_refinement(
+                self.gpu_id,
+                lease_seconds=self.cfg.scorer_claim_lease_seconds,
+                half_life_hours=self.cfg.half_life_hours,
+                lookback_half_lives=self.cfg.lookback_half_lives,
+                max_batches=self.cfg.max_refinement_batches,
+            )
+            if ref is None:
+                self.db.update_scorer_heartbeat(
+                    self.gpu_id,
+                    current_seq=self.master.head_seq,
+                    last_scored_seq=self.last_scored_seq,
+                )
+                return None
+
+            ref_update, batch_idx = ref
+            t_start = time.monotonic()
+            try:
+                return self._score_claimed(ref_update, batch_idx=batch_idx, preemptible=True)
+            except PreemptedError:
+                self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
+                logger.info(
+                    "[scorer gpu=%d] preempted refinement seq=%d batch=%d after %.2fs for incoming update",
+                    self.gpu_id,
+                    int(ref_update["seq"]),
+                    batch_idx,
+                    time.monotonic() - t_start,
+                )
+                continue
+            except Exception:
+                self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
+                raise
 
     def run_forever(
         self,
@@ -393,13 +722,16 @@ class StreamScorerWorker:
         poll_interval_seconds: float = 2.0,
         stop_event: Optional[Any] = None,
     ) -> None:
-        while stop_event is None or not stop_event.is_set():
-            try:
-                res = self.score_next_once()
-                if res is None:
-                    time.sleep(poll_interval_seconds)
-            except KeyboardInterrupt:
-                break
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("[scorer gpu=%d] Error in scoring loop: %s", self.gpu_id, exc)
-                time.sleep(max(2.0, poll_interval_seconds))
+        try:
+            while stop_event is None or not stop_event.is_set():
+                try:
+                    res = self.score_next_once(allow_refinement=True)
+                    if res is None:
+                        time.sleep(poll_interval_seconds)
+                except KeyboardInterrupt:
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("[scorer gpu=%d] Error in scoring loop: %s", self.gpu_id, exc)
+                    time.sleep(max(2.0, poll_interval_seconds))
+        finally:
+            self.close()

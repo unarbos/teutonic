@@ -99,6 +99,9 @@ class StreamConfig:
     eval_seq_len: int = DEFAULT_EVAL_SEQ_LEN
     half_life_hours: float = DEFAULT_HALF_LIFE_HOURS
     lookback_half_lives: float = DEFAULT_LOOKBACK_HALF_LIVES
+    max_refinement_batches: int = 0
+    scorer_claim_lease_seconds: float = 300.0
+    scorer_patch_cache_size: int = 16
 
     # Weights & safety
     weights_interval_seconds: float = DEFAULT_WEIGHTS_INTERVAL_SECONDS
@@ -149,6 +152,10 @@ class StreamConfig:
     @property
     def scores_log_path(self) -> Path:
         return self.work_dir / "scores.jsonl"
+
+    @property
+    def score_batches_log_path(self) -> Path:
+        return self.work_dir / "score_batches.jsonl"
 
     @property
     def skips_log_path(self) -> Path:

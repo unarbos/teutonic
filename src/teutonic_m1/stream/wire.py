@@ -507,7 +507,8 @@ def _apply_tensor_from_mmap(
     t_scale: np.float32,
     *,
     return_delta_sq: bool = False,
-) -> Union[bool, tuple[bool, float]]:
+    return_patch: bool = False,
+) -> Union[bool, tuple[bool, float], tuple[bool, float, Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]]]:
     byte_off = TEU_HEADER_SIZE + layout.chunk_offset * schema.bytes_per_chunk
     chunks = np.frombuffer(mm, dtype=dt, count=layout.n_chunks, offset=byte_off)
     chunk_scales = chunks["scale"]
@@ -515,6 +516,8 @@ def _apply_tensor_from_mmap(
 
     active = (values != 0) & (chunk_scales[:, None] != np.float32(0.0))
     if not np.any(active):
+        if return_patch:
+            return (False, 0.0, None)
         return (False, 0.0) if return_delta_sq else False
 
     indices = unpack_12bit_indices(chunks["packed_idx"], schema.k)
@@ -533,6 +536,7 @@ def _apply_tensor_from_mmap(
 
     flat = tensor.view(-1)
     delta_sq = 0.0
+    patch_tuple: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
     if tensor.device.type == "cpu":
         w_np = flat.numpy()
         old = w_np[pos]
@@ -542,6 +546,9 @@ def _apply_tensor_from_mmap(
             old64 = old.astype(np.float64)
             new64 = new.astype(np.float64)
             delta_sq = float(np.sum((new64 - old64) * (new64 + old64), dtype=np.float64))
+        if return_patch:
+            pos_store = pos.astype(np.uint32) if flat.numel() < (1 << 32) else pos.astype(np.int64)
+            patch_tuple = (pos_store, old.copy(), new.copy())
     else:
         pos_t = torch.from_numpy(pos).to(device=tensor.device, dtype=torch.long)
         val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
@@ -552,6 +559,15 @@ def _apply_tensor_from_mmap(
             old64 = old_t.to(dtype=torch.float64)
             new64 = new_t.to(dtype=torch.float64)
             delta_sq = float(torch.sum((new64 - old64) * (new64 + old64)).item())
+        if return_patch:
+            pos_store = pos.astype(np.uint32) if flat.numel() < (1 << 32) else pos.astype(np.int64)
+            patch_tuple = (
+                pos_store,
+                old_t.detach().cpu().numpy().copy(),
+                new_t.detach().cpu().numpy().copy(),
+            )
+    if return_patch:
+        return (True, delta_sq, patch_tuple)
     return (True, delta_sq) if return_delta_sq else True
 
 
@@ -673,6 +689,7 @@ def apply_teu_to_state(
     *,
     tensor_scales: Optional[Mapping[int, Union[float, np.float32, str]]] = None,
     delta_sq_out: Optional[dict[str, float]] = None,
+    patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     max_workers: int = 8,
 ) -> int:
     """Apply a validated .teu sparse delta in-place to an fp32 state_dict deterministically.
@@ -722,19 +739,25 @@ def apply_teu_to_state(
         work.append((layout, tensor, t_scale))
 
     want_dsq = delta_sq_out is not None
+    want_patch = patch_out is not None
     modified = 0
     with open(path, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            def _do_one(item: tuple[TensorChunkLayout, torch.Tensor, np.float32]) -> tuple[str, bool, float]:
+            def _do_one(
+                item: tuple[TensorChunkLayout, torch.Tensor, np.float32]
+            ) -> tuple[str, bool, float, Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
                 lay, ten, sc = item
                 res = _apply_tensor_from_mmap(
-                    mm, lay, schema, dt, ten, sc, return_delta_sq=want_dsq
+                    mm, lay, schema, dt, ten, sc, return_delta_sq=want_dsq, return_patch=want_patch
                 )
+                if want_patch:
+                    mod, dsq, p = res  # type: ignore[misc]
+                    return lay.name, bool(mod), float(dsq), p
                 if want_dsq:
                     mod, dsq = res  # type: ignore[misc]
-                    return lay.name, bool(mod), float(dsq)
-                return lay.name, bool(res), 0.0
+                    return lay.name, bool(mod), float(dsq), None
+                return lay.name, bool(res), 0.0, None
 
             workers = min(max(1, int(max_workers)), len(work)) if (all_cpu and len(work) > 1 and schema.total_chunks >= 4096) else 1
             if workers > 1:
@@ -743,12 +766,42 @@ def apply_teu_to_state(
             else:
                 results = [_do_one(item) for item in work]
 
-            for name, mod, dsq in results:
+            for name, mod, dsq, p in results:
                 if mod:
                     modified += 1
                     if delta_sq_out is not None:
                         delta_sq_out[name] = dsq
+                    if patch_out is not None and p is not None:
+                        patch_out[name] = p
         finally:
             mm.close()
 
+    return modified
+
+
+def apply_sparse_patch_to_state(
+    state_dict: Mapping[str, torch.Tensor],
+    patch: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    direction: str = "backward",
+) -> int:
+    """Bit-exact in-place sparse step ('backward' restores old_f32, 'forward' writes new_f32)."""
+    if direction not in ("backward", "forward"):
+        raise ValueError(f"direction must be 'backward' or 'forward', got {direction!r}")
+    val_idx = 1 if direction == "backward" else 2
+    modified = 0
+    for name, entry in patch.items():
+        pos_arr = entry[0]
+        vals = entry[val_idx]
+        tensor = state_dict[name]
+        flat = tensor.view(-1)
+        if tensor.device.type == "cpu":
+            flat.numpy()[pos_arr] = vals
+        else:
+            pos_t = torch.from_numpy(pos_arr.astype(np.int64, copy=False)).to(
+                device=tensor.device, dtype=torch.long
+            )
+            val_t = torch.from_numpy(vals).to(device=tensor.device, dtype=torch.float32)
+            flat[pos_t] = val_t
+        modified += 1
     return modified

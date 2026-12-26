@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -21,6 +23,18 @@ def _utc_now() -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _parse_utc_ts(ts: Any) -> float:
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    s = str(ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = _dt.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.timestamp()
 
 
 _SCHEMA_SQL = """
@@ -98,6 +112,42 @@ CREATE TABLE IF NOT EXISTS stream_scores (
 CREATE INDEX IF NOT EXISTS idx_scores_hotkey
     ON stream_scores (hotkey, seq);
 
+CREATE TABLE IF NOT EXISTS stream_score_batches (
+    seq INTEGER NOT NULL,
+    batch_idx INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    hotkey TEXT NOT NULL,
+    gpu_id INTEGER NOT NULL,
+    seed TEXT NOT NULL,
+    seed_block INTEGER NOT NULL,
+    seed_block_hash TEXT NOT NULL,
+    n_seqs INTEGER NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    loss_before REAL NOT NULL,
+    loss_after REAL NOT NULL,
+    delta_loss REAL NOT NULL,
+    se REAL NOT NULL,
+    per_seq_json TEXT NOT NULL,
+    eval_seconds REAL NOT NULL,
+    scored_at_utc TEXT NOT NULL,
+    PRIMARY KEY (seq, batch_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_score_batches_seq
+    ON stream_score_batches (seq, batch_idx);
+
+CREATE TABLE IF NOT EXISTS stream_score_claims (
+    seq INTEGER NOT NULL,
+    batch_idx INTEGER NOT NULL,
+    gpu_id INTEGER NOT NULL,
+    claimed_at_utc TEXT NOT NULL,
+    lease_expires_at REAL NOT NULL,
+    PRIMARY KEY (seq, batch_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_score_claims_gpu
+    ON stream_score_claims (gpu_id);
+
 CREATE TABLE IF NOT EXISTS stream_weight_submissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     submitted_at_utc TEXT NOT NULL,
@@ -156,6 +206,20 @@ class StreamStateDB:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=30000;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO stream_score_batches (
+                    seq, batch_idx, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                    n_seqs, total_tokens, loss_before, loss_after, delta_loss, se,
+                    per_seq_json, eval_seconds, scored_at_utc
+                )
+                SELECT
+                    seq, 0, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                    n_seqs, total_tokens, loss_before, loss_after, delta_loss, se,
+                    per_seq_json, eval_seconds, scored_at_utc
+                FROM stream_scores
+                """
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -835,6 +899,33 @@ class StreamStateDB:
                     now,
                 ),
             )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO stream_score_batches (
+                    seq, batch_idx, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                    n_seqs, total_tokens, loss_before, loss_after, delta_loss,
+                    se, per_seq_json, eval_seconds, scored_at_utc
+                ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(seq),
+                    int(uid),
+                    hotkey,
+                    int(gpu_id),
+                    str(int(seed)),
+                    int(seed_block),
+                    seed_block_hash,
+                    int(n_seqs),
+                    int(total_tokens),
+                    float(loss_before),
+                    float(loss_after),
+                    float(delta_loss),
+                    float(se),
+                    per_seq_payload,
+                    float(eval_seconds),
+                    now,
+                ),
+            )
         return {
             "seq": int(seq),
             "uid": int(uid),
@@ -852,6 +943,448 @@ class StreamStateDB:
             "eval_seconds": float(eval_seconds),
             "scored_at_utc": now,
         }
+
+    def has_unclaimed_unscored_update(
+        self,
+        *,
+        max_block_number: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        """Fast check: is there an unscored update with no active claim (and ready seed block)?"""
+        t_now = float(now_ts) if now_ts is not None else time.time()
+        with self._lock:
+            if max_block_number is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT 1 FROM stream_updates u
+                    LEFT JOIN stream_scores s ON s.seq = u.seq
+                    LEFT JOIN stream_score_claims c
+                        ON c.seq = u.seq AND c.batch_idx = 0 AND c.lease_expires_at >= ?
+                    WHERE s.seq IS NULL
+                      AND c.seq IS NULL
+                      AND u.block_number <= ?
+                    LIMIT 1
+                    """,
+                    (t_now, int(max_block_number)),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT 1 FROM stream_updates u
+                    LEFT JOIN stream_scores s ON s.seq = u.seq
+                    LEFT JOIN stream_score_claims c
+                        ON c.seq = u.seq AND c.batch_idx = 0 AND c.lease_expires_at >= ?
+                    WHERE s.seq IS NULL
+                      AND c.seq IS NULL
+                    LIMIT 1
+                    """,
+                    (t_now,),
+                ).fetchone()
+            return row is not None
+
+    def claim_next_unscored(
+        self,
+        gpu_id: int,
+        *,
+        lease_seconds: float = 300.0,
+        max_block_number: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomically claim the smallest unscored seq (batch_idx=0) for gpu_id."""
+        t_now = float(now_ts) if now_ts is not None else time.time()
+        now_iso = _utc_now()
+        expires = t_now + max(10.0, float(lease_seconds))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "DELETE FROM stream_score_claims WHERE lease_expires_at < ?",
+                    (t_now,),
+                )
+                if max_block_number is not None:
+                    row = self._conn.execute(
+                        """
+                        SELECT u.* FROM stream_updates u
+                        LEFT JOIN stream_scores s ON s.seq = u.seq
+                        LEFT JOIN stream_score_claims c
+                            ON c.seq = u.seq AND c.batch_idx = 0
+                        WHERE s.seq IS NULL
+                          AND c.seq IS NULL
+                          AND u.block_number <= ?
+                        ORDER BY u.seq ASC
+                        LIMIT 1
+                        """,
+                        (int(max_block_number),),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        """
+                        SELECT u.* FROM stream_updates u
+                        LEFT JOIN stream_scores s ON s.seq = u.seq
+                        LEFT JOIN stream_score_claims c
+                            ON c.seq = u.seq AND c.batch_idx = 0
+                        WHERE s.seq IS NULL
+                          AND c.seq IS NULL
+                        ORDER BY u.seq ASC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                seq = int(row["seq"])
+                self._conn.execute(
+                    """
+                    INSERT INTO stream_score_claims (seq, batch_idx, gpu_id, claimed_at_utc, lease_expires_at)
+                    VALUES (?, 0, ?, ?, ?)
+                    """,
+                    (seq, int(gpu_id), now_iso, expires),
+                )
+                self._conn.execute("COMMIT")
+                return self._decode_update_row(row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def claim_next_refinement(
+        self,
+        gpu_id: int,
+        *,
+        lease_seconds: float = 300.0,
+        half_life_hours: float = 6.0,
+        lookback_half_lives: float = 16.0,
+        max_batches: int = 0,
+        now_ts: Optional[float] = None,
+    ) -> Optional[tuple[dict[str, Any], int]]:
+        """Atomically claim the highest pay-weight-uncertainty refinement batch (seq, batch_idx>=1).
+
+        Priority = max(se, 1e-6) * sqrt(n_done / (n_done + active_claims)) * 2^(-age / H).
+        """
+        t_now = float(now_ts) if now_ts is not None else time.time()
+        now_iso = _utc_now()
+        expires = t_now + max(10.0, float(lease_seconds))
+        h_sec = max(1.0, float(half_life_hours) * 3600.0)
+        max_age = float(lookback_half_lives) * h_sec if lookback_half_lives and lookback_half_lives > 0 else None
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "DELETE FROM stream_score_claims WHERE lease_expires_at < ?",
+                    (t_now,),
+                )
+                rows = self._conn.execute(
+                    """
+                    SELECT
+                        u.*,
+                        s.se AS score_se,
+                        COALESCE((SELECT COUNT(*) FROM stream_score_batches b WHERE b.seq = u.seq), 1) AS n_done,
+                        COALESCE((SELECT MAX(b.batch_idx) FROM stream_score_batches b WHERE b.seq = u.seq), 0) AS max_done_batch,
+                        COALESCE((SELECT COUNT(*) FROM stream_score_claims c WHERE c.seq = u.seq), 0) AS active_claims,
+                        COALESCE((SELECT MAX(c.batch_idx) FROM stream_score_claims c WHERE c.seq = u.seq), -1) AS max_claimed_batch
+                    FROM stream_updates u
+                    JOIN stream_scores s ON s.seq = u.seq
+                    ORDER BY u.seq DESC
+                    """
+                ).fetchall()
+
+                best_key: Optional[tuple[float, int]] = None
+                best_row: Optional[sqlite3.Row] = None
+                best_batch_idx: int = 1
+
+                for r in rows:
+                    n_done = max(1, int(r["n_done"]))
+                    active_claims = max(0, int(r["active_claims"]))
+                    if max_batches > 0 and (n_done + active_claims) >= int(max_batches):
+                        continue
+                    t_i = _parse_utc_ts(r["commit_timestamp_utc"])
+                    age = max(0.0, t_now - t_i)
+                    if max_age is not None and age > max_age:
+                        continue
+                    decay = math.pow(2.0, -age / h_sec)
+                    se_val = float(r["score_se"])
+                    if not math.isfinite(se_val) or se_val < 1e-6:
+                        se_val = 1e-6
+                    eff_se = se_val * math.sqrt(float(n_done) / float(n_done + active_claims))
+                    priority = eff_se * decay
+                    seq = int(r["seq"])
+                    key = (priority, seq)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_row = r
+                        best_batch_idx = max(int(r["max_done_batch"]), int(r["max_claimed_batch"])) + 1
+
+                if best_row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+
+                seq = int(best_row["seq"])
+                self._conn.execute(
+                    """
+                    INSERT INTO stream_score_claims (seq, batch_idx, gpu_id, claimed_at_utc, lease_expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (seq, int(best_batch_idx), int(gpu_id), now_iso, expires),
+                )
+                self._conn.execute("COMMIT")
+                u_dict = self._decode_update_row(best_row)
+                for extra in ("score_se", "n_done", "max_done_batch", "active_claims", "max_claimed_batch"):
+                    u_dict.pop(extra, None)
+                return u_dict, int(best_batch_idx)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def release_score_claim(
+        self, seq: int, batch_idx: int, gpu_id: Optional[int] = None
+    ) -> None:
+        with self._lock:
+            if gpu_id is None:
+                self._conn.execute(
+                    "DELETE FROM stream_score_claims WHERE seq = ? AND batch_idx = ?",
+                    (int(seq), int(batch_idx)),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM stream_score_claims WHERE seq = ? AND batch_idx = ? AND gpu_id = ?",
+                    (int(seq), int(batch_idx), int(gpu_id)),
+                )
+
+    def release_all_claims_for_gpu(self, gpu_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM stream_score_claims WHERE gpu_id = ?",
+                (int(gpu_id),),
+            )
+
+    def record_score_batch(
+        self,
+        *,
+        seq: int,
+        batch_idx: int,
+        uid: int,
+        hotkey: str,
+        gpu_id: int,
+        seed: int,
+        seed_block: int,
+        seed_block_hash: str,
+        n_seqs: int,
+        total_tokens: int,
+        loss_before: float,
+        loss_after: float,
+        delta_loss: float,
+        se: float,
+        per_seq_before: list[float],
+        per_seq_after: list[float],
+        eval_seconds: float,
+        scored_at_utc: Optional[str] = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Persist one evaluation batch and atomically update the aggregated stream_scores row."""
+        now = scored_at_utc or _utc_now()
+        batch_per_seq_payload = json.dumps(
+            {"before": per_seq_before, "after": per_seq_after},
+            separators=(",", ":"),
+        )
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO stream_score_batches (
+                        seq, batch_idx, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                        n_seqs, total_tokens, loss_before, loss_after, delta_loss,
+                        se, per_seq_json, eval_seconds, scored_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(seq),
+                        int(batch_idx),
+                        int(uid),
+                        hotkey,
+                        int(gpu_id),
+                        str(int(seed)),
+                        int(seed_block),
+                        seed_block_hash,
+                        int(n_seqs),
+                        int(total_tokens),
+                        float(loss_before),
+                        float(loss_after),
+                        float(delta_loss),
+                        float(se),
+                        batch_per_seq_payload,
+                        float(eval_seconds),
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    "DELETE FROM stream_score_claims WHERE seq = ? AND batch_idx = ?",
+                    (int(seq), int(batch_idx)),
+                )
+                batch_rows = self._conn.execute(
+                    "SELECT * FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC",
+                    (int(seq),),
+                ).fetchall()
+
+                agg_tokens = 0
+                sum_lb = 0.0
+                sum_la = 0.0
+                agg_eval_s = 0.0
+                all_before: list[float] = []
+                all_after: list[float] = []
+                for br in batch_rows:
+                    toks = int(br["total_tokens"])
+                    agg_tokens += toks
+                    sum_lb += float(br["loss_before"]) * toks
+                    sum_la += float(br["loss_after"]) * toks
+                    agg_eval_s += float(br["eval_seconds"])
+                    ps = json.loads(br["per_seq_json"])
+                    all_before.extend(float(x) for x in ps.get("before", []))
+                    all_after.extend(float(x) for x in ps.get("after", []))
+
+                agg_n_seqs = len(all_before)
+                agg_lb = sum_lb / max(1, agg_tokens)
+                agg_la = sum_la / max(1, agg_tokens)
+                agg_delta = float(agg_lb - agg_la)
+                diffs = [b - a for b, a in zip(all_before, all_after)]
+                if len(diffs) > 1:
+                    mean_d = sum(diffs) / len(diffs)
+                    var_d = sum((d - mean_d) ** 2 for d in diffs) / (len(diffs) - 1)
+                    agg_se = math.sqrt(max(0.0, var_d)) / math.sqrt(len(diffs))
+                else:
+                    agg_se = 0.0
+
+                b0 = batch_rows[0]
+                agg_per_seq_payload = json.dumps(
+                    {"before": all_before, "after": all_after},
+                    separators=(",", ":"),
+                )
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO stream_scores (
+                        seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                        n_seqs, total_tokens, loss_before, loss_after, delta_loss,
+                        se, per_seq_json, eval_seconds, scored_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(seq),
+                        int(b0["uid"]),
+                        str(b0["hotkey"]),
+                        int(b0["gpu_id"]),
+                        str(b0["seed"]),
+                        int(b0["seed_block"]),
+                        str(b0["seed_block_hash"]),
+                        int(agg_n_seqs),
+                        int(agg_tokens),
+                        float(agg_lb),
+                        float(agg_la),
+                        float(agg_delta),
+                        float(agg_se),
+                        agg_per_seq_payload,
+                        float(agg_eval_s),
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        batch_rec = {
+            "seq": int(seq),
+            "batch_idx": int(batch_idx),
+            "uid": int(uid),
+            "hotkey": hotkey,
+            "gpu_id": int(gpu_id),
+            "seed": int(seed),
+            "seed_block": int(seed_block),
+            "seed_block_hash": seed_block_hash,
+            "n_seqs": int(n_seqs),
+            "total_tokens": int(total_tokens),
+            "loss_before": float(loss_before),
+            "loss_after": float(loss_after),
+            "delta_loss": float(delta_loss),
+            "se": float(se),
+            "eval_seconds": float(eval_seconds),
+            "scored_at_utc": now,
+        }
+        agg_rec = {
+            "seq": int(seq),
+            "uid": int(b0["uid"]),
+            "hotkey": str(b0["hotkey"]),
+            "gpu_id": int(b0["gpu_id"]),
+            "seed": int(b0["seed"]),
+            "seed_block": int(b0["seed_block"]),
+            "seed_block_hash": str(b0["seed_block_hash"]),
+            "n_seqs": int(agg_n_seqs),
+            "total_tokens": int(agg_tokens),
+            "eval_batches": len(batch_rows),
+            "loss_before": float(agg_lb),
+            "loss_after": float(agg_la),
+            "delta_loss": float(agg_delta),
+            "se": float(agg_se),
+            "eval_seconds": float(agg_eval_s),
+            "scored_at_utc": now,
+        }
+        return batch_rec, agg_rec
+
+    def list_score_batches(self, seq: Optional[int] = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if seq is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM stream_score_batches ORDER BY seq ASC, batch_idx ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC",
+                    (int(seq),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_score_batch_counts(self) -> dict[int, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, COUNT(*) AS cnt FROM stream_score_batches GROUP BY seq"
+            ).fetchall()
+            return {int(r["seq"]): int(r["cnt"]) for r in rows}
+
+    def list_all_scores(self) -> list[dict[str, Any]]:
+        """Return all aggregated score summary dicts ordered by seq ASC (for scores.jsonl)."""
+        counts = self.get_score_batch_counts()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
+                       n_seqs, total_tokens, loss_before, loss_after, delta_loss,
+                       se, eval_seconds, scored_at_utc
+                FROM stream_scores
+                ORDER BY seq ASC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                seq = int(r["seq"])
+                out.append(
+                    {
+                        "seq": seq,
+                        "uid": int(r["uid"]),
+                        "hotkey": str(r["hotkey"]),
+                        "gpu_id": int(r["gpu_id"]),
+                        "seed": int(r["seed"]),
+                        "seed_block": int(r["seed_block"]),
+                        "seed_block_hash": str(r["seed_block_hash"]),
+                        "n_seqs": int(r["n_seqs"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "eval_batches": int(counts.get(seq, 1)),
+                        "loss_before": float(r["loss_before"]),
+                        "loss_after": float(r["loss_after"]),
+                        "delta_loss": float(r["delta_loss"]),
+                        "se": float(r["se"]),
+                        "eval_seconds": float(r["eval_seconds"]),
+                        "scored_at_utc": str(r["scored_at_utc"]),
+                    }
+                )
+            return out
 
     def get_score(self, seq: int) -> Optional[dict[str, Any]]:
         with self._lock:
