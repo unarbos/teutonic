@@ -804,7 +804,7 @@
                 <th>UID</th>
                 <th>Status</th>
                 <th>Loss reduction</th>
-                <th>Samples</th>
+                <th>Eval tokens</th>
                 <th>File size</th>
                 <th colspan="1">Time</th>
               </tr>
@@ -1025,23 +1025,25 @@
             );
           }
         }
-        function sampleCell(update) {
+        function evalCell(update) {
           const {
             eval_samples: seqs,
             eval_batches: batches,
             eval_tokens: tokens,
           } = update || {};
           const valid = (n) => Number.isSafeInteger(n) && n >= 0;
-          if (!valid(seqs) || !valid(batches)) return "<td>–</td>";
-          const label =
-            seqs.toLocaleString("en-US") +
-            (seqs === 1 ? " seq" : " seqs") +
-            " · " +
-            batches.toLocaleString("en-US") +
-            (batches === 1 ? " batch" : " batches");
-          const hint = valid(tokens)
-            ? ' title="' + tokens.toLocaleString("en-US") + ' tokens"'
-            : "";
+          const detail =
+            valid(seqs) && valid(batches)
+              ? seqs.toLocaleString("en-US") +
+                (seqs === 1 ? " seq" : " seqs") +
+                " · " +
+                batches.toLocaleString("en-US") +
+                (batches === 1 ? " batch" : " batches")
+              : "";
+          const hint = detail && valid(tokens) ? ' title="' + detail + '"' : "";
+          const label = valid(tokens)
+            ? tokens.toLocaleString("en-US")
+            : detail || "–";
           return '<td class="samples"' + hint + ">" + label + "</td>";
         }
         function feed(data) {
@@ -1118,7 +1120,7 @@
                   '">' +
                   signed(r.delta_loss) +
                   "</td>" +
-                  sampleCell(evaluations.get(r.seq)) +
+                  evalCell({ ...r, ...evaluations.get(r.seq) }) +
                   "<td>" +
                   link +
                   "</td><td>" +

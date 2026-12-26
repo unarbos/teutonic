@@ -91,6 +91,26 @@ class DashboardTests(unittest.TestCase):
         d["miners"][0]["submissions_scored"] = 1
         self.assertEqual(snapshot()["miners"][0]["wins"], 0)
         self.assertEqual(snapshot()["miners"][0]["total_loss"], -1)
+        self.assertNotIn("eval_samples", snapshot()["updates"][0])
+        d["updated_at_utc"] = "v"
+        score.update(n_seqs=32, total_tokens=49911)
+        row = snapshot()["updates"][0]
+        self.assertEqual(
+            (row["eval_samples"], row["eval_batches"], row["eval_tokens"]),
+            (32, 1, 49911),
+        )
+        d["recent_updates"][0].update(
+            eval_samples=96, eval_batches=3, eval_tokens=151000
+        )
+        row = snapshot()["updates"][0]
+        self.assertEqual(
+            (row["eval_samples"], row["eval_batches"], row["eval_tokens"]),
+            (96, 3, 151000),
+        )
+        d["recent_updates"] = []
+        self.assertEqual(snapshot()["updates"][0]["eval_batches"], 1)
+        d["recent_updates"] = [dict(score, status="scored", scored_at_utc="v")]
+        self.assertNotIn("eval_samples", snapshot()["updates"][0])
         update["public_key"] = "../bad"
         with self.assertRaises(ValueError):
             snapshot()

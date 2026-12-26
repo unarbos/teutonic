@@ -129,6 +129,48 @@ def history():
     return blocks[::-1]
 
 
+def sample_counts(score, logged):
+    """Prefer the snapshot's cumulative totals, then an exact matching score record."""
+
+    def valid(n):
+        return type(n) is int and n >= 0
+
+    fields = ("eval_samples", "eval_batches", "eval_tokens")
+    for source in (score, logged):
+        if not source or any(
+            source.get(k) != score.get(k)
+            for k in ("seq", "hotkey", "scored_at_utc", "delta_loss")
+        ):
+            continue
+        if valid(source.get("eval_samples")) and valid(source.get("eval_batches")):
+            return {k: source[k] for k in fields if valid(source.get(k))}
+    # Original scorer recorded exactly one evaluation batch for each update.
+    if not logged or any(
+        logged.get(k) != score.get(k)
+        for k in (
+            "seq",
+            "hotkey",
+            "scored_at_utc",
+            "delta_loss",
+            "loss_before",
+            "loss_after",
+        )
+    ):
+        return {}
+    n, t = logged.get("n_seqs"), logged.get("total_tokens")
+    if (
+        not valid(n)
+        or not valid(t)
+        or not n
+        or any(
+            k in logged
+            for k in ("batch_idx", "batch_index", "eval_batches", "batch_count")
+        )
+    ):
+        return {}
+    return dict(eval_samples=n, eval_tokens=t, eval_batches=1)
+
+
 def build(d, log, score_log, blocks, usd):
     if d["mode"] != "async_stream" or d["network"]["netuid"] != 3:
         raise ValueError("unexpected validator")
@@ -140,6 +182,7 @@ def build(d, log, score_log, blocks, usd):
         for s in score_log
         if s["seq"] <= head and s["scored_at_utc"] <= d["updated_at_utc"]
     }
+    logged = scores.copy()
     for u in d["recent_updates"]:
         if u["status"] == "scored":
             scores[u["seq"]] = u
@@ -194,6 +237,7 @@ def build(d, log, score_log, blocks, usd):
                     )
                 }
             )
+            row.update(sample_counts(sc, logged.get(i)))
             st["wins"] += int(sc["delta_loss"] > 0)
             st["total_loss"] += sc["delta_loss"]
             st["scored"] += 1

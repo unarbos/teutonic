@@ -95,11 +95,15 @@ python3 -m http.server 8080 --bind 127.0.0.1</pre>
         · <a href="/async/SPEC.md">Protocol</a>
       </li>
       <li>
-        The Samples column matches <code>validator.recent_updates</code> by
-        sequence. It shows <code>eval_samples</code> sequences and
-        <code>eval_batches</code> batches. Hover for <code>eval_tokens</code>. A
-        dash means counts are unavailable, including updates outside the
-        validator’s recent window.
+        The Eval tokens column matches <code>validator.recent_updates</code> by
+        sequence. It shows the actual <code>eval_tokens</code> count. Hover for
+        <code>eval_samples</code> sequences and
+        <code>eval_batches</code> batches. When only those counts are available
+        they appear with their units instead. Older scores use matching records
+        in <code>scores.jsonl</code>. The original scorer recorded one batch,
+        with <code>n_seqs</code> sequences and <code>total_tokens</code> tokens.
+        The public <code>updates</code> array includes these backfilled counts.
+        A dash means no verified count is available.
       </li>
       <li>
         <code>updates</code> joins the logs by sequence through the validator
