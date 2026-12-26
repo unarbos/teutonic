@@ -586,20 +586,20 @@
       #reset-zoom[hidden] {
         display: none;
       }
-      @media (max-width: 680px) {
+      @media (max-width: 760px) {
         #top-bar {
           display: grid;
-          grid-template-columns: repeat(3, 1fr);
+          grid-template-columns: repeat(4, minmax(0, 1fr));
           gap: 8px 4px;
         }
         #top-bar #llms-link {
-          grid-area: 1/1;
+          grid-area: 1/1 / 2/3;
           justify-self: start;
           margin: 0;
           order: 0;
         }
         #top-bar #theme-toggle {
-          grid-area: 1/3;
+          grid-area: 1/3 / 2/5;
           justify-self: end;
           width: auto;
         }
@@ -721,6 +721,26 @@
         padding-top: 6px;
         padding-bottom: 6px;
       }
+      #sn3-emission {
+        text-transform: none;
+      }
+      @media (max-width: 440px) {
+        #top-bar {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        #top-bar #llms-link {
+          grid-area: 1/1;
+        }
+        #top-bar #theme-toggle {
+          grid-area: 1/2;
+        }
+        #top-bar > span {
+          grid-row: auto;
+        }
+        #top-bar > span b {
+          display: inline;
+        }
+      }
     </style>
   </head>
   <body>
@@ -734,7 +754,11 @@
         >
         <span>TAO <b id="tao-price">—</b> <span id="tao-change"></span></span>
         <span>SN3 ALPHA <b id="sn3-alpha">—</b></span>
-        <span>SN3 REG <b id="sn3-reg">—</b></span>
+        <span>COMMIT <b id="sn3-commit">—</b></span>
+        <span
+          title="Estimated miner emission per block, averaged over the last hour"
+          >EMISSION <b id="sn3-emission">—</b></span
+        >
         <button id="theme-toggle" type="button">DARK</button>
       </header>
 
@@ -1411,9 +1435,17 @@
             Date.now() / 1000 - d.market.usd.as_of < 600
               ? d.market.usd.tao_usd
               : null;
-          el("tao-price").textContent = usd ? "$" + fmt(usd, 2) : "—";
-          el("sn3-alpha").textContent = fmt(d.market.alpha_tao, 6, " τ");
-          el("sn3-reg").textContent = fmt(d.market.registration_tao, 6, " τ");
+          const dollars = (tao, suffix = "") => {
+            if (!usd || !Number.isFinite(tao)) return "—";
+            const value = tao * usd;
+            return (
+              "$" + value.toFixed(value > 0 && value < 0.01 ? 4 : 2) + suffix
+            );
+          };
+          el("tao-price").textContent = dollars(1);
+          el("sn3-alpha").textContent = dollars(d.market.alpha_tao);
+          el("sn3-commit").textContent = dollars(latest.cost);
+          el("sn3-emission").textContent = dollars(latest.reward, "/block");
           el("updated").textContent =
             "Validator · " + utc(d.validator.updated_at_utc);
           net = d.network.filter((r) => r.ms >= latest.ms - 21600000);
@@ -1472,8 +1504,12 @@
             if (
               !last.market.usd.as_of ||
               Date.now() / 1000 - last.market.usd.as_of >= 600
-            )
+            ) {
               issues.push("USD price unavailable");
+              site
+                .querySelectorAll("#top-bar b")
+                .forEach((b) => (b.textContent = "—"));
+            }
           }
           el("status").textContent = issues.join(" · ");
         }
