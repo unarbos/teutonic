@@ -770,16 +770,16 @@
           title="Agent-readable guide: zero to mining on SN3"
           >LLMS.TXT</a
         >
-        <span>TAO <b id="tao-price">—</b> <span id="tao-change"></span></span>
-        <span>SN3 ALPHA <b id="sn3-alpha">—</b></span>
-        <span>COMMIT <b id="sn3-commit">—</b></span>
+        <span>TAO: <b id="tao-price">—</b> <span id="tao-change"></span></span>
+        <span>ALPHA: <b id="sn3-alpha">—</b></span>
+        <span title="Current cost of one commitment">COMMITS: <b id="sn3-commit">—</b></span>
         <span
-          title="Estimated miner emission per block, averaged over the last hour"
-          >MINER EMISSION <b id="sn3-emission">—</b></span
+          title="Estimated miner incentive per block, averaged over the last hour"
+          >INCENTIVE: <b id="sn3-emission">—</b></span
         >
         <span
           title="Total commitment fees paid in the last hour divided by all blocks in that hour"
-          >BURN <b id="sn3-burn">—</b></span
+          >BURN: <b id="sn3-burn">—</b></span
         >
         <button id="theme-toggle" type="button">DARK</button>
       </header>
@@ -815,19 +815,17 @@
           <span id="block-time"></span>
         </div>
         <div class="summary">
-          <span class="fee"><b id="cost"></b>Commit cost</span>
-          <span class="inflow"><b id="paid"></b>Fees paid / block</span>
-          <span class="reward"
-            ><b id="perblock"></b>Miner emission / block</span
-          >
-          <span class="volume"><b id="rate"></b>Commitments</span>
+          <span class="fee"><b id="cost"></b>Commits</span>
+          <span class="inflow"><b id="paid"></b>Burn</span>
+          <span class="reward"><b id="perblock"></b>Incentive</span>
+          <span class="volume"><b id="rate"></b>Commit rate</span>
         </div>
         <svg
           class="plot"
           id="activity"
           height="224"
           role="img"
-          aria-label="Three lines on the left TAO axis show current commitment cost, average fees paid per block and average miner payout per block. Blue shading shows commitments per hour on the right axis."
+          aria-label="Three lines on the left TAO axis show Commits (current cost per commitment), Burn (average fees paid per block) and Incentive (average miner payout per block). Blue shading shows commitments per hour on the right axis."
         ></svg>
       </section>
       <section>
@@ -1279,8 +1277,8 @@
                     ')"/>',
                 )
                 .join("");
-            el("perblock").textContent = fmt(r.reward, 6, " τ");
-            el("paid").textContent = fmt(r.paid, 6, " τ");
+            el("perblock").textContent = fmt(r.reward, 6, " τ/block");
+            el("paid").textContent = fmt(r.paid, 6, " τ/block");
             el("cost").textContent = fmt(r.cost, 6, " τ");
             el("rate").textContent =
               r.count + (r.complete ? " / hr" : " so far");
