@@ -18,10 +18,10 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
 ## 2026-12-26
 
 - **Pay decay measured in applied updates (replaces the 6 h wall-clock half-life):**
-  - Miner pay is now `S_m = Σ Δ_i · 2^{-(N - n_i)/H_u}` with `H_u = pay_half_life_updates = 50` applied updates (CLI `--pay-half-life-updates`). `N` and `n_i` count applied updates; `type: reset` entries do not count. Weights are still `max(S_m, 0)` normalized, with 100% to burn UID 0 if no miner is positive.
-  - The lookback cutoff is unchanged in meaning: `lookback_half_lives = 16`, now `16 * H_u = 800` applied updates.
-  - `H_u = 50` was chosen after replaying `stream/log.jsonl` and `stream/scores.jsonl` (29 updates). Prediction of each miner's share of positive Δ over the next 10 updates, next 20 updates, and next hour was nearly flat across `H_u` in {10, 20, 30, 50, 75, 100, 150} and wall-clock 1 h, 2 h, 6 h (Spearman spread about 0.04, L1 spread about 0.01), so the default 50 was kept.
-  - Dashboard `stream` gains `pay_half_life_updates` and `pay_decay: "updates"`; `half_life_hours` is kept but no longer used for pay.
+  - Miner pay is now `S_m = Σ Δ_i · 2^{-(N - n_i)/H_u}` with `H_u` = one hour of target submissions: `H_u = max(1, round(300 / (half_life_blocks · log2(increase_mult))))` from the live `Commitments.CommitBurnConfig` (netuid 3, channel 1), read from chain each time weights are computed, with the last known value as fallback (23 applied updates at `half_life = 50` blocks, `increase_mult = 1.2`). `--pay-half-life-updates` overrides it when set. `N` and `n_i` count applied updates; `type: reset` entries do not count. Weights are still `max(S_m, 0)` normalized, with 100% to burn UID 0 if no miner is positive.
+  - The lookback cutoff is unchanged in meaning: `lookback_half_lives = 16`, now `16 * H_u` applied updates (368 at `H_u = 23`).
+  - Tying `H_u` to the burn target rate means retuning the commit burn retunes pay automatically.
+  - Dashboard `stream` gains `pay_half_life_updates`, `pay_half_life_source` (`chain`, `last_known`, `default`, or `override`) and `pay_decay: "updates"`; `half_life_hours` is kept but no longer used for pay.
 
 - **18:25Z — `llms.txt` source-of-truth mandate & `llms_version` banner:**
   - Added machine-checkable `llms_version` (`sha256` + `updated_at_utc`) and explicit requirement that miners/agents re-fetch `https://teutonic.ai/llms.txt` before every round (and at least every few minutes) and follow changes immediately.

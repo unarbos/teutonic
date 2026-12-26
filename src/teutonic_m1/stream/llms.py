@@ -26,6 +26,7 @@ from teutonic_m1.stream.config import (
     StreamConfig,
 )
 from teutonic_m1.stream.state_db import StreamStateDB
+from teutonic_m1.stream.weights import resolve_pay_half_life_updates
 from teutonic_m1.stream.wire import build_canonical_schema
 
 SITE_LLMS_KEY = "llms.txt"
@@ -116,6 +117,9 @@ def build_live_settings_markdown(
 ) -> str:
     """Render the deterministic 'Live settings' markdown section from actual validator config."""
     model_cfg = get_config(cfg.model_scale)
+    pay_h_u, _pay_h_src = resolve_pay_half_life_updates(
+        db, None, override=cfg.pay_half_life_updates, burn_config=burn_config
+    )
     schema = build_canonical_schema(model_cfg, chunk_size=cfg.chunk_size, k=cfg.k)
     r2_base = cfg.r2_public_url.rstrip("/")
 
@@ -190,7 +194,7 @@ def build_live_settings_markdown(
         f"- **Per-hotkey spacing:** `min_hotkey_spacing_blocks={int(cfg.min_hotkey_spacing_blocks)}` blocks (skipped commits logged to `stream/skips.jsonl`).",
         f"- **Commit burn:** {burn_line}",
         f"- **Eval:** `eval_seqs={int(cfg.eval_seqs)}`, `eval_seq_len={int(cfg.eval_seq_len)}`, `seed_delay_blocks={int(cfg.seed_delay_blocks)}`, `num_scorers={int(cfg.num_scorers)}`, corpus: {DEFAULT_DATA_MANIFEST_URL}, tokenizer: `{DEFAULT_TOKENIZER_ID}` @ `{DEFAULT_TOKENIZER_REV}`.",
-        f"- **Pay & weights:** Decaying sum of paired `delta_loss = loss_before - loss_after` with half-life `pay_half_life_updates={cfg.pay_half_life_updates:g}` applied updates (`S_m = sum delta_i * 2^(-(N - n_i) / H_u)`; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if no positive scores).",
+        f"- **Pay & weights:** Decaying sum of paired `delta_loss = loss_before - loss_after` with half-life `pay_half_life_updates={pay_h_u:g}` applied updates (one hour of target submissions, `round(300 / (half_life_blocks * log2(increase_mult)))` from the live channel-1 commit-burn config) (`S_m = sum delta_i * 2^(-(N - n_i) / H_u)`; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if no positive scores).",
         "- **Machine-readable public endpoints:**",
         f"  - Head & reset pointer: {r2_base}/stream/log_head.json",
         f"  - Append-only log: {r2_base}/stream/log.jsonl",

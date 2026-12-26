@@ -293,7 +293,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
     p_run.add_argument("--checkpoint-max-updates", type=int, default=None)
     p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS, help="Legacy wall-clock half-life (no longer used for pay)")
-    p_run.add_argument("--pay-half-life-updates", type=float, default=DEFAULT_PAY_HALF_LIFE_UPDATES, help="Pay decay half-life in applied updates (reset entries do not count)")
+    p_run.add_argument("--pay-half-life-updates", type=float, default=None, help="Override the pay decay half-life in applied updates. Default: derived live from the channel-1 commit-burn config as round(300 / (half_life_blocks * log2(increase_mult)))")
     p_run.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
     p_run.add_argument("--finality-lag-blocks", type=int, default=DEFAULT_FINALITY_LAG_BLOCKS)
     p_run.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS, help="Minimum blocks between applied updates from the same hotkey (0 disables)")
@@ -373,7 +373,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_llms.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
     p_llms.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
     p_llms.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
-    p_llms.add_argument("--pay-half-life-updates", type=float, default=DEFAULT_PAY_HALF_LIFE_UPDATES)
+    p_llms.add_argument("--pay-half-life-updates", type=float, default=None, help="Override the pay half-life shown in llms.txt (default: derived from the commit-burn config)")
     p_llms.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
     p_llms.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS)
     p_llms.add_argument("--template", type=Path, default=None)
@@ -543,7 +543,7 @@ def handle_validator_stream_cmd(
                 weight_setter = StreamWeightSetter(
                     cfg, db, chain_client=chain_client, keypair=kp, signer_guard=guard
                 )
-                dash_pub = StreamDashboardPublisher(site_pub, cfg, db)
+                dash_pub = StreamDashboardPublisher(site_pub, cfg, db, chain_client=chain_client)
                 schema = build_canonical_schema(
                     get_config(cfg.model_scale), chunk_size=cfg.chunk_size, k=cfg.k
                 )

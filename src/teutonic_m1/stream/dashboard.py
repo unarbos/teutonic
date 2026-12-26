@@ -14,7 +14,7 @@ from teutonic_m1.model.config import get_config
 from teutonic_m1.stream.config import StreamConfig
 from teutonic_m1.stream.master import is_reset_entry
 from teutonic_m1.stream.state_db import StreamStateDB
-from teutonic_m1.stream.weights import compute_stream_weights
+from teutonic_m1.stream.weights import compute_stream_weights, resolve_pay_half_life_updates
 from teutonic_m1.stream.wire import build_canonical_schema
 
 STREAM_DASHBOARD_SCHEMA_VERSION = 3
@@ -39,6 +39,7 @@ def build_stream_dashboard(
     next_weights_due_utc: Optional[str] = None,
     recent_limit: int = 50,
     now_ts: Optional[float] = None,
+    chain_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Assemble the schema-v3 `mech1-dashboard.json` payload for async streaming."""
     model_cfg = get_config(cfg.model_scale)
@@ -85,13 +86,16 @@ def build_stream_dashboard(
         int(u["seq"]) for u in all_updates
         if u.get("entry_type") == "reset" or u.get("type") == "reset" or u.get("kind") == "reset"
     ]
+    pay_h_u, pay_h_src = resolve_pay_half_life_updates(
+        db, chain_client, override=cfg.pay_half_life_updates
+    )
     decayed_scores, normalized_weights, dests, weights_u16 = compute_stream_weights(
         score_rows,
         hk_to_uid,
         head_seq=int(head_seq),
         reset_seqs=reset_seqs,
         now_ts=now_ts,
-        pay_half_life_updates=cfg.pay_half_life_updates,
+        pay_half_life_updates=pay_h_u,
         lookback_half_lives=cfg.lookback_half_lives,
         burn_uid=cfg.burn_uid,
     )
@@ -232,7 +236,8 @@ def build_stream_dashboard(
             "last_reset_block": db.get_last_reset_block(),
             "base_checkpoint": db.get_base_checkpoint(r2_public_url=cfg.r2_public_url),
             "half_life_hours": float(cfg.half_life_hours),
-            "pay_half_life_updates": float(cfg.pay_half_life_updates),
+            "pay_half_life_updates": float(pay_h_u),
+            "pay_half_life_source": pay_h_src,
             "pay_decay": "updates",
             "norm_cap_ratio": float(cfg.norm_cap_ratio),
             "chunk_size": int(cfg.chunk_size),
@@ -256,12 +261,14 @@ class StreamDashboardPublisher:
         publisher: Optional[SiteDashboardPublisher],
         cfg: StreamConfig,
         db: StreamStateDB,
+        chain_client: Optional[Any] = None,
     ) -> None:
         if publisher is not None and publisher.key != SITE_DASHBOARD_KEY:
             raise ValueError(f"Publisher must write {SITE_DASHBOARD_KEY!r}")
         self.publisher = publisher
         self.cfg = cfg
         self.db = db
+        self.chain_client = chain_client
 
     def publish_once(
         self,
@@ -278,6 +285,7 @@ class StreamDashboardPublisher:
             current_block=current_block,
             commit_burn_tao=commit_burn_tao,
             next_weights_due_utc=next_weights_due_utc,
+            chain_client=self.chain_client,
         )
         if self.publisher is not None:
             self.publisher.publish(payload)

@@ -10,6 +10,8 @@ import pytest
 
 from teutonic_m1.stream.weights import (
     applied_update_ordinal,
+    pay_half_life_from_burn,
+    resolve_pay_half_life_updates,
     SingleSignerError,
     SingleSignerGuard,
     compute_decayed_scores,
@@ -62,16 +64,16 @@ def test_pay_decay_ignores_wall_clock_and_default_is_50() -> None:
         {"seq": 51, "hotkey": "hkB", "delta_loss": 1.0, "commit_timestamp_utc": _iso(1_800_000_000.0)},
     ]
     hk = {"hkA": 1, "hkB": 2}
-    # Default half-life is 50 applied updates: A is 50 updates old -> weight 0.5.
-    d1 = compute_decayed_scores(rows, head_seq=51, now_ts=1_800_000_000.0)
+    # With a 50-update half-life, A is 50 updates old -> weight 0.5.
+    d1 = compute_decayed_scores(rows, head_seq=51, now_ts=1_800_000_000.0, pay_half_life_updates=50.0)
     assert math.isclose(d1["hkA"], 0.5, rel_tol=1e-12)
     # Wall-clock time does not matter: same result years later.
-    d2 = compute_decayed_scores(rows, head_seq=51, now_ts=1_900_000_000.0)
+    d2 = compute_decayed_scores(rows, head_seq=51, now_ts=1_900_000_000.0, pay_half_life_updates=50.0)
     assert d1 == d2
     # An unscored newer head still ages older updates.
-    d3 = compute_decayed_scores(rows, head_seq=101)
+    d3 = compute_decayed_scores(rows, head_seq=101, pay_half_life_updates=50.0)
     assert math.isclose(d3["hkA"], 0.25, rel_tol=1e-12)
-    _, norm, _, _ = compute_stream_weights(rows, hk, head_seq=51)
+    _, norm, _, _ = compute_stream_weights(rows, hk, head_seq=51, pay_half_life_updates=50.0)
     assert math.isclose(norm[1], 1 / 3, rel_tol=1e-12)
 
 
@@ -208,3 +210,53 @@ def test_single_signer_guards(tmp_path: Path) -> None:
             g2.acquire()
     finally:
         g1.release()
+
+
+class _Burn:
+    def __init__(self, half_life: int, increase_mult: float) -> None:
+        self.half_life = half_life
+        self.increase_mult = increase_mult
+
+
+class _Chain:
+    def __init__(self, burn=None, fail: bool = False) -> None:
+        self.burn = burn
+        self.fail = fail
+        self.calls = 0
+
+    def fetch_commit_burn_config(self):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("rpc down")
+        return self.burn
+
+
+def test_pay_half_life_from_burn_target_rate() -> None:
+    # half_life=50 blocks, increase_mult=1.2 -> 300 / (50 * log2(1.2)) = 22.84 -> 23
+    assert pay_half_life_from_burn(50, 1.2) == 23
+    # Retuning the burn retunes pay: slower burn decay -> fewer target commits per hour.
+    assert pay_half_life_from_burn(100, 1.2) == 11
+    assert pay_half_life_from_burn(25, 1.2) == 46
+    with pytest.raises(ValueError):
+        pay_half_life_from_burn(50, 1.0)
+    with pytest.raises(ValueError):
+        pay_half_life_from_burn(0, 1.2)
+
+
+def test_resolve_pay_half_life_live_then_last_known(tmp_path: Path) -> None:
+    from teutonic_m1.stream.state_db import StreamStateDB
+
+    with StreamStateDB(tmp_path / "s.db") as db:
+        # Nothing known yet -> fallback default 23.
+        assert resolve_pay_half_life_updates(db, None) == (23.0, "default")
+        # Live read.
+        chain = _Chain(_Burn(50, 1.2))
+        assert resolve_pay_half_life_updates(db, chain) == (23.0, "chain")
+        assert chain.calls == 1
+        # Chain fails -> last known live value.
+        assert resolve_pay_half_life_updates(db, _Chain(fail=True)) == (23.0, "last_known")
+        # Burn retuned on chain -> new half-life, stored.
+        assert resolve_pay_half_life_updates(db, _Chain(_Burn(100, 1.2))) == (11.0, "chain")
+        assert resolve_pay_half_life_updates(db, None) == (11.0, "last_known")
+        # Explicit override wins.
+        assert resolve_pay_half_life_updates(db, _Chain(_Burn(50, 1.2)), override=40) == (40.0, "override")

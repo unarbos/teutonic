@@ -54,6 +54,71 @@ def _utc_now_iso() -> str:
     )
 
 
+BLOCKS_PER_HOUR = 300.0  # 12 s blocks
+PAY_BURN_HALF_LIFE_META = "pay_burn_half_life_blocks"
+PAY_BURN_INCREASE_MULT_META = "pay_burn_increase_mult"
+
+
+def pay_half_life_from_burn(half_life_blocks: float, increase_mult: float) -> int:
+    """H_u = round(300 / (half_life_blocks * log2(increase_mult))), at least 1.
+
+    This is the target commits per hour implied by the channel-1 commit-burn config:
+    each commit multiplies the burn by increase_mult and the burn halves every
+    half_life_blocks, so at the target rate the burn is stationary.
+    """
+    hl = float(half_life_blocks)
+    mult = float(increase_mult)
+    if hl <= 0.0 or not math.isfinite(mult) or mult <= 1.0:
+        raise ValueError(
+            f"invalid burn config for pay half-life: half_life={half_life_blocks}, increase_mult={increase_mult}"
+        )
+    return max(1, int(round(BLOCKS_PER_HOUR / (hl * math.log2(mult)))))
+
+
+def resolve_pay_half_life_updates(
+    db: Any,
+    chain_client: Optional[Any] = None,
+    *,
+    override: Optional[float] = None,
+    burn_config: Optional[Any] = None,
+) -> tuple[float, str]:
+    """Return (H_u, source).
+
+    Order: explicit override (CLI) -> live Commitments.CommitBurnConfig (stored as
+    last known) -> last known stored value -> DEFAULT_PAY_HALF_LIFE_UPDATES.
+    """
+    if override is not None and float(override) > 0.0:
+        return float(override), "override"
+    burn = burn_config
+    if burn is None and chain_client is not None:
+        try:
+            burn = chain_client.fetch_commit_burn_config()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Pay half-life: live CommitBurnConfig read failed (%s); using last known", exc)
+            burn = None
+    if burn is not None:
+        try:
+            h_u = pay_half_life_from_burn(burn.half_life, burn.increase_mult)
+            if db is not None:
+                try:
+                    db.set_meta(PAY_BURN_HALF_LIFE_META, str(int(burn.half_life)))
+                    db.set_meta(PAY_BURN_INCREASE_MULT_META, repr(float(burn.increase_mult)))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Pay half-life: could not store last known burn config: %s", exc)
+            return float(h_u), "chain"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Pay half-life: unusable burn config (%s); using last known", exc)
+    if db is not None:
+        try:
+            hl_raw = db.get_meta(PAY_BURN_HALF_LIFE_META)
+            mult_raw = db.get_meta(PAY_BURN_INCREASE_MULT_META)
+            if hl_raw is not None and mult_raw is not None:
+                return float(pay_half_life_from_burn(float(hl_raw), float(mult_raw))), "last_known"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Pay half-life: could not read last known burn config: %s", exc)
+    return float(DEFAULT_PAY_HALF_LIFE_UPDATES), "default"
+
+
 def applied_update_ordinal(seq: int, reset_seqs: Sequence[int] = ()) -> int:
     """Number of applied updates with log seq <= seq.
 
@@ -335,12 +400,16 @@ class StreamWeightSetter:
         rows = self.db.list_scores_with_timestamps()
         head_seq = int(self.db.get_head_seq())
         reset_seqs = self.db.list_reset_seqs()
+        h_u, h_src = resolve_pay_half_life_updates(
+            self.db, self.chain_client, override=self.cfg.pay_half_life_updates
+        )
+        logger.info("Pay half-life H_u=%g applied updates (source=%s)", h_u, h_src)
         return compute_stream_weights(
             rows,
             hotkey_to_uid,
             head_seq=head_seq,
             reset_seqs=reset_seqs,
-            pay_half_life_updates=self.cfg.pay_half_life_updates,
+            pay_half_life_updates=h_u,
             lookback_half_lives=self.cfg.lookback_half_lives,
             burn_uid=self.cfg.burn_uid,
             now_ts=now_ts,
