@@ -727,6 +727,7 @@ class StreamStateDB:
         checkpoint_sha256: Optional[str] = None,
         checkpoint_local_dir: Optional[str] = None,
         applied_at_utc: Optional[str] = None,
+        defer_checkpoint_meta: bool = False,
     ) -> dict[str, Any]:
         now = applied_at_utc or _utc_now()
         scales_json = json.dumps(tensor_scales_hex, sort_keys=True, separators=(",", ":"))
@@ -779,7 +780,10 @@ class StreamStateDB:
                     ("head_seq", str(int(seq))),
                     ("head_hash", head_hash),
                 ]
-                if checkpoint_snap:
+                # defer_checkpoint_meta: the checkpoint files are still being written in the
+                # background, so recovery must keep using the previous complete checkpoint
+                # until update_checkpoint_info() records the finished one.
+                if checkpoint_snap and not defer_checkpoint_meta:
                     meta_updates.append(("last_checkpoint_seq", str(int(seq))))
                     meta_updates.append(("last_checkpoint_at_utc", now))
                     if checkpoint_sha256:

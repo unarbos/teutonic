@@ -15,6 +15,7 @@ import concurrent.futures
 import datetime as _dt
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -419,6 +420,8 @@ class StreamApplyEngine:
         parsed_ts = _parse_utc_timestamp(last_ckpt_iso)
         self._last_checkpoint_wall_ts = parsed_ts if parsed_ts is not None else time.time()
         self._last_checkpoint_seq = db.get_meta_int("last_checkpoint_seq", 0)
+        # Latest checkpoint whose files are fully written locally (published in head metadata).
+        self._completed_checkpoint_seq = self._last_checkpoint_seq
         self._bg_futures: list[concurrent.futures.Future] = []
 
     def shutdown(self, wait: bool = True) -> None:
@@ -675,6 +678,52 @@ class StreamApplyEngine:
             return True
         return False
 
+    def _write_checkpoint_bg(
+        self,
+        snapshot: dict[str, Any],
+        ckpt_dir: Path,
+        seq: int,
+        head_hash: str,
+        prefix: str,
+    ) -> None:
+        """Write a checkpoint from a host-memory snapshot, then upload it. Runs off the apply path."""
+        tmp_dir = ckpt_dir.with_name(ckpt_dir.name + ".tmp")
+        try:
+            t0 = time.monotonic()
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            manifest = self.master.export_bf16_checkpoint(
+                tmp_dir,
+                seq=seq,
+                prefix=prefix,
+                max_shard_size=self.cfg.max_shard_size,
+                state_snapshot=snapshot,
+                head_hash=head_hash,
+            )
+            if ckpt_dir.exists():
+                shutil.rmtree(ckpt_dir)
+            os.replace(tmp_dir, ckpt_dir)
+            self.db.update_checkpoint_info(
+                seq,
+                checkpoint_prefix=prefix,
+                checkpoint_sha256=str(manifest["checkpoint_sha256"]),
+                local_dir=str(ckpt_dir.resolve()),
+            )
+            self._completed_checkpoint_seq = max(int(self._completed_checkpoint_seq), int(seq))
+            logger.info(
+                "Background checkpoint seq=%d written in %.1fs sha=%s",
+                seq,
+                time.monotonic() - t0,
+                str(manifest["checkpoint_sha256"])[:12],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Background checkpoint write failed for seq=%d: %s", seq, exc)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return
+        finally:
+            snapshot.clear()
+        self._upload_checkpoint_bg(ckpt_dir, seq, head_hash)
+
     def _upload_checkpoint_bg(self, ckpt_dir: Path, seq: int, head_hash: str) -> None:
         try:
             if self.r2_publisher is not None:
@@ -809,23 +858,18 @@ class StreamApplyEngine:
             ckpt_sha: Optional[str] = None
             ckpt_local_dir: Optional[str] = None
 
+            snap_job: Optional[tuple[dict[str, Any], Path, str]] = None
             if do_snap:
+                # Copy the snapped master to host memory now; the bf16 shard write (~70 GB)
+                # and hashing happen in the background so the next update can be applied.
                 ckpt_prefix = stream_checkpoint_prefix(next_seq)
                 ckpt_dir = self.cfg.checkpoints_dir / f"seq_{next_seq:08d}"
-                manifest = self.master.export_bf16_checkpoint(
-                    ckpt_dir,
-                    seq=next_seq,
-                    prefix=ckpt_prefix,
-                    max_shard_size=self.cfg.max_shard_size,
-                )
-                ckpt_sha = str(manifest["checkpoint_sha256"])
-                ckpt_local_dir = str(ckpt_dir.resolve())
+                snapshot = self.master.snapshot_state_for_checkpoint()
+                ckpt_sha = None
+                ckpt_local_dir = None
                 self._last_checkpoint_wall_ts = time.time()
                 self._last_checkpoint_seq = next_seq
-                fut = self._ckpt_upload_pool.submit(
-                    self._upload_checkpoint_bg, ckpt_dir, next_seq, new_head_hash
-                )
-                self._bg_futures.append(fut)
+                snap_job = (snapshot, ckpt_dir, ckpt_prefix)
 
             entry = self.db.record_applied_update(
                 seq=next_seq,
@@ -846,7 +890,15 @@ class StreamApplyEngine:
                 checkpoint_prefix=ckpt_prefix,
                 checkpoint_sha256=ckpt_sha,
                 checkpoint_local_dir=ckpt_local_dir,
+                defer_checkpoint_meta=snap_job is not None,
             )
+
+            if snap_job is not None:
+                snapshot, ckpt_dir, ckpt_prefix = snap_job
+                fut = self._ckpt_upload_pool.submit(
+                    self._write_checkpoint_bg, snapshot, ckpt_dir, next_seq, new_head_hash, ckpt_prefix
+                )
+                self._bg_futures.append(fut)
 
             with open(self.cfg.log_path, "a", encoding="utf-8") as lf:
                 lf.write(json.dumps(entry, separators=(",", ":")) + "\n")
@@ -865,7 +917,7 @@ class StreamApplyEngine:
                     log_snapshot,
                     next_seq,
                     new_head_hash,
-                    self._last_checkpoint_seq,
+                    self._completed_checkpoint_seq,
                     reset_fields["last_reset_seq"],
                     reset_fields["last_reset_block"],
                     reset_fields["base_checkpoint"],

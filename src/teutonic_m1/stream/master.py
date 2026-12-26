@@ -379,6 +379,30 @@ class FP32MasterState:
         self.head_hash = new_head_hash
         return tensor_scales_hex, new_head_hash
 
+    def snapshot_state_for_checkpoint(self) -> dict[str, torch.Tensor]:
+        """Copy the current master tensors into host memory for a background checkpoint write.
+
+        Uses pinned host memory when CUDA is available so the copy is fast and the
+        background writer can read it without touching the live master, which keeps
+        applying later updates. Falls back to ordinary host memory if pinning fails.
+        """
+        pin = bool(torch.cuda.is_available())
+        snap: dict[str, torch.Tensor] = {}
+        for layout in self.schema.tensors:
+            src = self.state[layout.name].detach()
+            dst: Optional[torch.Tensor] = None
+            if pin:
+                try:
+                    dst = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                except Exception:  # noqa: BLE001 - pinned allocation can fail; use pageable memory
+                    pin = False
+                    dst = None
+            if dst is None:
+                dst = torch.empty(src.shape, dtype=src.dtype, device="cpu")
+            dst.copy_(src.to(device="cpu"))
+            snap[layout.name] = dst
+        return snap
+
     def export_bf16_checkpoint(
         self,
         out_dir: Union[str, Path],
@@ -387,6 +411,8 @@ class FP32MasterState:
         prefix: Optional[str] = None,
         max_shard_size: str = "5GB",
         tokenizer_dir: Optional[Union[str, Path]] = None,
+        state_snapshot: Optional[Mapping[str, torch.Tensor]] = None,
+        head_hash: Optional[str] = None,
     ) -> dict[str, Any]:
         """Stream current weights as bf16 safetensors shards + config + tokenizer + checkpoint_manifest.json.
 
@@ -430,7 +456,10 @@ class FP32MasterState:
                 else f"model-{shard_idx:05d}-of-{num_shards:05d}.safetensors"
             )
             shard_tensors = {
-                name: self.state[name].detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+                name: (self.state[name] if state_snapshot is None else state_snapshot[name])
+                .detach()
+                .to(device="cpu", dtype=torch.bfloat16)
+                .contiguous()
                 for name in names
             }
             for name in names:
@@ -479,7 +508,7 @@ class FP32MasterState:
         manifest = {
             "schema_version": 1,
             "seq": ckpt_seq,
-            "head_hash": self.head_hash,
+            "head_hash": self.head_hash if head_hash is None else str(head_hash),
             "prefix": ckpt_prefix,
             "checkpoint_sha256": ckpt_sha,
             "total_bytes": manifest_total_bytes,

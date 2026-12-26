@@ -8,6 +8,7 @@ disjoint per-miner train slices and fresh per-epoch eval slices.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -214,7 +215,21 @@ class TeutonicR2Client:
         self._shard_pairs: Optional[list[ShardPair]] = None
         self._index_cache: dict[str, np.ndarray] = {}
         self._index_lock = threading.Lock()
+        # Per-shard .npy layout (data offset, itemsize, dtype, row count) learned from a
+        # small header Range GET, so one index row can be fetched without the whole file.
+        self._index_layout: dict[str, tuple[int, int, np.dtype, int]] = {}
+        self._index_layout_locks: dict[str, threading.Lock] = {}
+        self.partial_index_reads = os.environ.get(
+            "TEUTONIC_DATASET_PARTIAL_INDEX", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         self._session_lock = threading.Lock()
+        # Optional egress proxy used ONLY for eval-data HTTP fetches (not R2 API/chain).
+        # Lets scorers leave a source IP that pub-*.r2.dev is rate-limiting (HTTP 429).
+        self.https_proxy = (
+            os.environ.get("TEUTONIC_DATASET_HTTPS_PROXY", "").strip() or None
+        )
+        # On-disk cache of individual .documents.npy index rows from partial reads.
+        self._row_cache_dir = self.cache_dir / "index_rows"
 
     def _get_session(self) -> Any:
         if self._session is None:
@@ -228,6 +243,8 @@ class TeutonicR2Client:
                     s.mount("https://", adapter)
                     s.mount("http://", adapter)
                     s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+                    if self.https_proxy:
+                        s.proxies.update({"http": self.https_proxy, "https": self.https_proxy})
                     self._session = s
         return self._session
 
@@ -271,6 +288,16 @@ class TeutonicR2Client:
                     kwargs["stream"] = True
                 resp = sess.get(url, **kwargs)
             except transient_exc as exc:
+                if self.https_proxy and type(exc).__name__ == "ProxyError":
+                    # Relay/proxy is down: fall back to direct fetches instead of stalling.
+                    print(
+                        f"[teutonic_dataset] dataset proxy {self.https_proxy} failed ({exc}); "
+                        "falling back to direct fetch",
+                        file=sys.stderr,
+                    )
+                    self.https_proxy = None
+                    sess.proxies.clear()
+                    continue
                 if attempt >= self.max_retries:
                     raise
                 delay = self._retry_delay(attempt)
@@ -391,17 +418,126 @@ class TeutonicR2Client:
             self._index_cache[shard.index_path] = arr
         return arr
 
+    def _range_bytes(self, url: str, start: int, end: int) -> tuple[int, bytes]:
+        """Range GET bytes=start-end (inclusive). Returns (status, body)."""
+        resp = self._get_with_retry(url, headers={"Range": f"bytes={start}-{end}"})
+        return int(resp.status_code), bytes(resp.content)
+
+    def _index_row_partial(self, shard: ShardPair, doc_idx: int) -> np.ndarray:
+        """Return index row doc_idx using byte-range reads of the .documents.npy.
+
+        The row bytes are exactly the bytes np.load would expose for that row, so the
+        decoded offsets, lengths and hashes (and therefore the sampled tokens) are
+        identical to loading the full index. Raises on any unexpected layout so the
+        caller can fall back to the full-file path.
+        """
+        url = urljoin(self.base_url, shard.index_path)
+        key = shard.index_path
+        with self._index_lock:
+            layout = self._index_layout.get(key)
+            lock = self._index_layout_locks.setdefault(key, threading.Lock())
+        if layout is None:
+            with lock:
+                with self._index_lock:
+                    layout = self._index_layout.get(key)
+                if layout is None:
+                    status, head = self._range_bytes(url, 0, 1023)
+                    if status == 200:
+                        full = head  # server ignored Range: this is the whole file
+                    elif status == 206:
+                        full = b""
+                    else:
+                        raise ValueError(f"Unexpected HTTP status {status} for index header {key}")
+                    bio = io.BytesIO(head)
+                    version = np.lib.format.read_magic(bio)
+                    if version == (1, 0):
+                        shape, fortran, dtype = np.lib.format.read_array_header_1_0(bio)
+                    elif version == (2, 0):
+                        shape, fortran, dtype = np.lib.format.read_array_header_2_0(bio)
+                    else:
+                        raise ValueError(f"Unsupported .npy version {version} for {key}")
+                    data_offset = bio.tell()
+                    if fortran or len(shape) != 1 or dtype.hasobject:
+                        raise ValueError(f"Unsupported index layout for {key}")
+                    if status == 200:
+                        arr = np.load(io.BytesIO(full), allow_pickle=False)
+                        with self._index_lock:
+                            self._index_cache[key] = arr
+                        return arr[doc_idx]
+                    if data_offset > len(head):
+                        raise ValueError(f"Index header longer than prefix for {key}")
+                    layout = (int(data_offset), int(dtype.itemsize), dtype, int(shape[0]))
+                    with self._index_lock:
+                        self._index_layout[key] = layout
+        data_offset, itemsize, dtype, nrows = layout
+        if not (0 <= doc_idx < nrows):
+            raise IndexError(f"doc_idx {doc_idx} out of range for {key} ({nrows} rows)")
+        start = data_offset + doc_idx * itemsize
+        status, body = self._range_bytes(url, start, start + itemsize - 1)
+        if status == 200:
+            row_bytes = body[start : start + itemsize]
+        elif status == 206:
+            row_bytes = body
+        else:
+            raise ValueError(f"Unexpected HTTP status {status} for index row {key}[{doc_idx}]")
+        if len(row_bytes) != itemsize:
+            raise ValueError(
+                f"Index row length mismatch for {key}[{doc_idx}]: expected {itemsize}, got {len(row_bytes)}"
+            )
+        return np.frombuffer(row_bytes, dtype=dtype, count=1)[0]
+
+    def _row_cache_path(self, shard: ShardPair, doc_idx: int) -> Path:
+        return self._row_cache_dir / (shard.index_path + f".row{int(doc_idx)}.bin")
+
+    def _index_row(self, shard: ShardPair, doc_idx: int) -> np.ndarray:
+        """Index row for one document, preferring cached full indexes, else range reads."""
+        with self._index_lock:
+            cached = self._index_cache.get(shard.index_path)
+        if cached is not None:
+            return cached[doc_idx]
+        local_path = self.cache_dir / "indexes" / shard.index_path
+        if self.partial_index_reads and not local_path.exists():
+            row_path = self._row_cache_path(shard, doc_idx)
+            dtype_path = self._row_cache_dir / (shard.index_path + ".dtype")
+            try:
+                if row_path.is_file() and dtype_path.is_file():
+                    dt = np.dtype(ast.literal_eval(dtype_path.read_text()))
+                    raw = row_path.read_bytes()
+                    if len(raw) == dt.itemsize:
+                        return np.frombuffer(raw, dtype=dt, count=1)[0]
+            except Exception:
+                pass
+            try:
+                row = self._index_row_partial(shard, doc_idx)
+                try:
+                    _atomic_write_bytes(row_path, row.tobytes())
+                    if not dtype_path.exists():
+                        _atomic_write_bytes(
+                            dtype_path, repr(row.dtype.descr).encode("utf-8")
+                        )
+                except Exception:
+                    pass
+                return row
+            except IndexError:
+                raise
+            except (ValueError, KeyError, EOFError, TypeError) as exc:
+                print(
+                    f"[teutonic_dataset] partial index read failed for {shard.index_path}: {exc}; "
+                    "falling back to full index download",
+                    file=sys.stderr,
+                )
+        return self.load_index(shard)[doc_idx]
+
     def fetch_document(self, shard: ShardPair, doc_idx: int) -> tuple[str, str]:
         """Fetch one document via HTTP Range GET, verify SHA256, and strict UTF-8 decode.
 
         Returns ``(doc_id_hex, decoded_text)``.
         """
-        index_arr = self.load_index(shard)
-        row = index_arr[doc_idx]
+        row = self._index_row(shard, doc_idx)
         byte_offset = int(row["byte_offset"])
         byte_length = int(row["byte_length"])
 
-        names = index_arr.dtype.names or ()
+        names = row.dtype.names or ()
         if "doc_id" in names:
             doc_id_val = row["doc_id"]
             doc_id_hex = (

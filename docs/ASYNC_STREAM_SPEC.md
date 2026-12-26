@@ -222,7 +222,7 @@ Module: `src/teutonic_m1/stream/r2_stream.py` (extends `teutonic_m1.storage.r2`)
 
 ### 5.1 Buckets
 - **Private submissions bucket:** `teutonic-mech1-submissions` (miners write via Ed25519-sealed presigned PUT URLs; validator reads with S3 creds).
-- **Public model & stream bucket:** `teutonic-mech1` (`https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev`).
+- **Public model & stream bucket:** `teutonic-mech1` (`https://data.teutonic.ai`).
 - **Site / dashboard bucket:** `teutonic-site` (ONLY `mech1-dashboard.json` is written; `PROTECTED_SITE_KEYS` guard preserved).
 
 ### 5.2 Key Layout

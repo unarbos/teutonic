@@ -17,7 +17,10 @@ import requests
 
 DEFAULT_R2_BUCKET = "teutonic-mech1"
 DEFAULT_R2_SUBMISSIONS_BUCKET = "teutonic-mech1-submissions"
-DEFAULT_R2_PUBLIC_URL = "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev"
+# Preferred public URL: custom domain on the teutonic-mech1 bucket (not r2.dev rate-limited).
+# Fallback: https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
+DEFAULT_R2_PUBLIC_URL = "https://data.teutonic.ai"
+R2_DEV_PUBLIC_URL = "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev"
 DEFAULT_MAX_SUBMISSION_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB (fits r=256 bf16 full-layer adapters, ~3.2 GB; under R2 5 GiB single-PUT limit)
 USER_AGENT = "teutonic-m1/0.1"
 

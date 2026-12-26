@@ -190,7 +190,7 @@ def test_r2_mock_sampling_disjoint_deterministic_and_cached(tmp_path: Path):
     # Verify Range GET headers were actually used for .utf8 shards
     range_reqs = [r for r in session.requests_log if "Range" in r[1]]
     assert len(range_reqs) > 0
-    assert all(url.endswith(".utf8") for url, _ in range_reqs)
+    assert all(url.endswith(".utf8") or url.endswith(".documents.npy") for url, _ in range_reqs)
 
     # Disjointness across eval and all miners within epoch 0
     seen_ids: set[str] = set()
@@ -337,3 +337,73 @@ def test_r2_client_raises_after_exhausting_429_retries(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="HTTP 429"):
         client.fetch_document(shards[0], 0)
     assert len(sleeps) == 2
+
+
+def test_partial_index_reads_match_full_index_and_skip_full_download(tmp_path: Path, monkeypatch):
+    """Range-reading one .documents.npy row yields byte-identical documents to the full index."""
+    manifest_url, session = _build_mock_r2_fixture(n_shards=4, docs_per_shard=20)
+    monkeypatch.setenv("TEUTONIC_DATASET_PARTIAL_INDEX", "1")
+    partial = TeutonicR2Client(cache_dir=tmp_path / "partial", manifest_url=manifest_url, session=session)
+    monkeypatch.setenv("TEUTONIC_DATASET_PARTIAL_INDEX", "0")
+    full = TeutonicR2Client(cache_dir=tmp_path / "full", manifest_url=manifest_url, session=session)
+    monkeypatch.delenv("TEUTONIC_DATASET_PARTIAL_INDEX")
+
+    p_pairs = partial.load_shard_pairs()
+    f_pairs = full.load_shard_pairs()
+    before = len(session.requests_log)
+    got_partial = [
+        [partial.fetch_document(shard_p, d) for d in range(shard_p.document_count)] for shard_p in p_pairs
+    ]
+    after_partial = len(session.requests_log)
+    got_full = [
+        [full.fetch_document(shard_f, d) for d in range(shard_f.document_count)] for shard_f in f_pairs
+    ]
+    assert got_partial == got_full
+    partial_reqs = session.requests_log[before:after_partial]
+    assert partial_reqs
+    # Every index access is a small Range GET; the full ~1-2 MB index is never downloaded.
+    assert all("Range" in hdrs for url, hdrs in partial_reqs if url.endswith(".documents.npy"))
+    before_full = after_partial
+    assert any(
+        url.endswith(".documents.npy") and "Range" not in hdrs
+        for url, hdrs in session.requests_log[before_full:]
+    )
+    # Partial reads never write a fake full index into the cache.
+    assert not list((tmp_path / "partial" / "indexes").rglob("*.npy"))
+
+
+def test_partial_index_eval_rounds_are_deterministic(tmp_path: Path, monkeypatch):
+    manifest_url, session = _build_mock_r2_fixture(n_shards=4, docs_per_shard=20)
+    tok = SimpleByteTokenizer(vocab_size=260, eos_token_id=256)
+    outs = []
+    for flag, name in (("0", "full"), ("1", "partial")):
+        monkeypatch.setenv("TEUTONIC_DATASET_PARTIAL_INDEX", flag)
+        sampler = EpochSampler(
+            seed=99,
+            cache_dir=tmp_path / name,
+            manifest_url=manifest_url,
+            tokenizer=tok,
+            session=session,
+            cache_epochs=False,
+        )
+        rounds = [
+            sampler.sample_eval_round(epoch=3, round_index=b, eval_tokens=256, seq_len=32)[0]
+            for b in range(4)
+        ]
+        outs.append(rounds)
+    assert outs[0] == outs[1]
+
+
+def test_partial_index_falls_back_to_full_download_on_bad_layout(tmp_path: Path, monkeypatch):
+    manifest_url, session = _build_mock_r2_fixture(n_shards=1, docs_per_shard=4)
+    monkeypatch.setenv("TEUTONIC_DATASET_PARTIAL_INDEX", "1")
+    client = TeutonicR2Client(cache_dir=tmp_path / "c", manifest_url=manifest_url, session=session)
+    pairs = client.load_shard_pairs()
+
+    def boom(shard, doc_idx):
+        raise ValueError("unexpected layout")
+
+    monkeypatch.setattr(client, "_index_row_partial", boom)
+    doc_id, text = client.fetch_document(pairs[0], 1)
+    assert doc_id and text
+    assert any(url.endswith(".documents.npy") and "Range" not in hdrs for url, hdrs in session.requests_log)
