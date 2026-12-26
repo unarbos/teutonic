@@ -1,64 +1,10 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-*.egg
-
-# Virtual environments
 .venv/
-.venv-fix/
-venv/
-env/
-.venv-horizon/
-.venv-vllm/
-
-# Environment / secrets
-.env
-.env.*
-.gpu.env
-
-# PyTorch artifacts
-*.pt
-*.pth
-*.ckpt
-
-# IDE / editor / agent
-.cursor/
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS / logs / runtimes
-.DS_Store
-Thumbs.db
-wandb/
-logs/
-*.log
-node_modules/
-
-# Local working state (operator-only, never push)
-.backups/
-memory/
-recent-chat.json
-teutonic_test/
-hf_cache/
-.cache/
-
-# Pre-cutover R2 state backups (contain validator state with hotkeys etc).
-backup-r2-state-*/
-*.toml.bak
-
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+checkpoints/
+cache/
 runs/
-models/
-/completed_safetensors_sha256.txt
-.local/
-.teutonic-miner/
-artifacts/
-dev-website/
-
-# Local deployment notes
-/deployment/**/*.md
+*.safetensors
+.teutonic_cache/

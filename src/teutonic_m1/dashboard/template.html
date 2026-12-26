@@ -1,0 +1,1048 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Teutonic Mechanism 1 Dashboard</title>
+  <link rel="icon" type="image/jpeg" href="favicon.png">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
+:root{--paper:#fff;--ink:#070707;--muted:#7e7e7e;--faint:rgba(0,0,0,.13);--wash:#f5f5f2;--detail-bg:#fcfcfc;--good:#16814b;--warn:#b76f00;--bad:#bd3030;--border:1px dashed var(--ink);--font:Inter,system-ui,sans-serif;--mono:"Space Mono",monospace}
+[data-theme="dark"]{--paper:#101010;--ink:#e8e8e3;--muted:#8b8b86;--faint:rgba(255,255,255,.14);--wash:#181818;--detail-bg:#181818;--good:#50ba7b;--warn:#e8a13b;--bad:#e46868}
+*{box-sizing:border-box;margin:0;padding:0}html{background:var(--paper);color:var(--ink)}body{background:var(--paper);color:var(--ink);min-width:320px;min-height:100vh;font:13px/1.5 var(--font);display:flex;justify-content:center;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}button{font:inherit}.page{width:100%;max-width:1400px;margin:0 auto;padding:32px 48px;display:flex;flex-direction:column;gap:24px}
+.utility-bar{position:relative;display:flex;justify-content:space-between;align-items:center;border-bottom:var(--border);padding:6px 0;font-size:12px;text-transform:uppercase}.utility-bar b{font-weight:700}.utility-bar #tao-change{font-size:10px}#llms-link{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:none;border:var(--border);color:var(--ink);font:600 11px/1 var(--font);text-transform:uppercase;text-decoration:none;padding:3px 8px;cursor:pointer;letter-spacing:.05em}#llms-link:hover{background:var(--ink);color:var(--paper)}#theme-toggle{background:none;border:var(--border);color:var(--ink);font:600 11px/1 var(--font);text-transform:uppercase;padding:3px 8px;cursor:pointer;letter-spacing:.05em}#theme-toggle:hover{background:var(--ink);color:var(--paper)}
+.hero{text-align:center;margin-bottom:8px}.logo{width:80px;height:80px;object-fit:contain;margin-bottom:8px}[data-theme="dark"] .logo{filter:invert(1)}h1{font:700 20px/1.15 var(--font);letter-spacing:.1em;text-transform:uppercase}.hero-links{margin-top:4px;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;text-transform:uppercase}.hero-links>span{max-width:100%;overflow-wrap:anywhere}.hero-links a{color:var(--ink);text-decoration:none;border-bottom:var(--border)}.model-revision{opacity:.6}
+.section-heading{font-weight:700;font-size:11px;padding-bottom:4px;margin-bottom:8px;border-bottom:var(--border);display:flex;align-items:flex-end;justify-content:space-between;gap:16px;text-transform:uppercase}.section-heading h2{font-size:11px}.section-heading>span{color:var(--muted);font-size:11px;text-align:right}
+.mono{font-family:var(--mono)}.muted{color:var(--muted)}dt{color:var(--muted);font:9px var(--mono);letter-spacing:.05em;text-transform:uppercase}dd{margin:3px 0 0;overflow-wrap:anywhere}
+.table-wrap{max-height:380px;overflow:auto;scrollbar-width:thin}.reigns-wrap{max-height:240px}.history-wrap{max-height:60vh}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th{position:sticky;top:0;z-index:1;background:var(--paper);font-weight:600;font-size:11px;letter-spacing:.04em;text-align:left;text-transform:uppercase;padding:4px 0;border-bottom:var(--border);white-space:nowrap}td{padding:3px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}tr{border-bottom:1px dotted var(--faint)}td a{color:var(--ink);text-decoration:none;border-bottom:var(--border)}tbody tr:hover td{color:var(--paper);background:var(--ink);cursor:crosshair}tbody tr:where(:not(.history-shards-row)):hover td a{color:var(--paper)}th:last-child,td:last-child{text-align:right}.empty-cell{padding:16px;color:var(--muted);text-align:center;font-size:11px}.verdict{font-weight:700;text-transform:uppercase}.verdict.accepted{color:var(--good)}.verdict.error{color:var(--bad)}
+.weight-grid{display:grid;grid-template-columns:repeat(4,1fr);border:var(--border)}.weight-grid div{min-height:78px;padding:14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;justify-content:space-between}.weight-grid div:last-child{border-right:0}.weight-grid dd{font:700 16px var(--mono)}.error-banner{padding:9px 12px;color:var(--bad);border:1px solid currentColor;font:10px var(--mono);text-transform:uppercase}footer{padding-top:10px;border-top:var(--border);display:flex;justify-content:space-between;color:var(--muted);font:9px var(--mono);text-transform:uppercase}
+.history-heading-bar{align-items:center;flex-wrap:wrap;gap:8px 16px}
+.history-heading-main{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.history-filters{display:flex;flex-wrap:wrap;gap:6px}
+.history-filters button{border:var(--border);background:var(--paper);color:var(--ink);padding:3px 8px;font:600 10px/1 var(--font);letter-spacing:.05em;cursor:pointer}
+.history-filters button:hover,.history-filters button[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
+.history-filters button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.bench-history-table th button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+.bench-history-table th button:hover { color: var(--ink); }
+.bench-history-table th button:focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+.bench-history-table th button::after { content: "↕" / ""; color: var(--muted); }
+.bench-history-table th[aria-sort="ascending"] button::after { content: "↑" / ""; color: var(--ink); }
+.bench-history-table th[aria-sort="descending"] button::after { content: "↓" / ""; color: var(--ink); }
+#mini-loss {
+  --mini1:#285bd7; --mini2:#ae5800; --mini3:#008370; --mini4:#9746ba;
+  --axis:color-mix(in srgb,var(--ink) 66%,var(--paper));
+  scroll-margin-top:16px;
+}
+[data-theme="dark"] #mini-loss {
+  --mini1:#78a6ff; --mini2:#ffad55; --mini3:#52d6b3; --mini4:#dc96ff;
+}
+#mini-loss-legend {display:flex;flex-wrap:wrap;margin:12px 0 6px;gap:6px clamp(16px,3vw,54px)}
+#mini-loss-legend button {
+  position:relative;display:flex;align-items:center;gap:9px;
+  background:none;color:var(--ink);border:0;border-bottom:2px solid transparent;
+  cursor:pointer;padding:4px 0 5px;text-align:left;
+}
+#mini-loss-legend button:hover, #mini-loss-legend button[aria-pressed=true] {border-color:var(--series)}
+#mini-loss-legend strong {display:flex;align-items:center;gap:8px;font:700 12px var(--font);color:var(--series)}
+#mini-loss-legend strong::before {content:"";background:currentColor;width:22px;height:2px}
+#mini-loss-legend strong::after {content:"";position:absolute;left:8px;border-radius:50%;width:7px;height:7px;background:currentColor}
+#mini-loss-legend span {font:600 11px var(--mono)}
+#mini-loss-legend small {font:10px var(--mono);color:var(--axis)}
+#mini-loss-frame {position:relative}
+#mini-loss-chart {display:block;width:100%;height:345px;overflow:visible;font:10px var(--mono);color:var(--axis);touch-action:pan-y}
+#mini-loss-chart text {fill:currentColor}
+#mini-loss-chart .grid {stroke:var(--faint)}
+#mini-loss-chart .vertical {stroke-dasharray:2 5}
+#mini-loss-chart .day {font-weight:700;color:var(--ink)}
+#mini-loss-chart .latest {font:700 11px var(--font)}
+#mini-loss-chart .latest-value {font:700 13px var(--mono);letter-spacing:-.02em}
+#mini-loss-chart .track {fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+#mini-loss-tip {
+  position:absolute;z-index:2;pointer-events:none;background:var(--paper);border:1px solid var(--ink);
+  padding:10px 12px;font:11px/1.65 var(--mono);white-space:pre-line;max-width:100%;
+  box-shadow:3px 3px 0 var(--faint);
+}
+.weight-grid{grid-template-columns:repeat(6,1fr)}
+table{table-layout:auto;min-width:700px}
+th:not(:first-child),td:not(:first-child){padding-left:8px}
+th:not(:last-child),td:not(:last-child){padding-right:8px}
+td{font-family:var(--mono)}
+td.empty-cell{text-align:center;font-family:var(--font)}
+.history-wrap table{min-width:1100px}
+.history-filters select{border:var(--border);background:var(--paper);color:var(--ink);font:600 10px var(--font);border-radius:0}
+.verdict{font:700 11px var(--font)}
+.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+td small{text-transform:none;display:block;white-space:normal;overflow-wrap:anywhere;max-width:315px;color:var(--muted);font:10px var(--mono)}
+tr:hover small{color:inherit}
+.reject-tag{display:inline;margin-left:.35em;font:400 10px var(--mono);color:var(--muted);text-transform:none;letter-spacing:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:baseline}td.verdict{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}tr:hover .reject-tag{color:inherit}
+#epochs{max-height:154px}
+#progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
+#progress div,#eval-progress div{height:100%;background:var(--ink);width:0;transition:width .6s ease}
+#eval-progress{height:12px;border:var(--border);padding:2px;margin-bottom:6px}
+#eval-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;font:10px var(--mono);text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+#eval-meta b{color:var(--ink);text-transform:none}
+#cutoff{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;font:10px var(--mono);text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+#cutoff b{color:var(--ink);text-transform:none}
+#mini-loss-chart{cursor:crosshair}
+#mini-loss-legend button[aria-pressed=false]{opacity:.45}
+#mini-loss-legend button[aria-pressed=true]:not(:hover){border-color:transparent}
+@media(max-width:900px){
+  .weight-grid{grid-template-columns:repeat(3,1fr)}
+  .weight-grid div:nth-child(-n+3){border-bottom:1px dotted var(--faint)}
+}
+@media(max-width:640px){
+  .page{padding:16px 12px;gap:16px}
+  .utility-bar{flex-wrap:wrap;gap:4px 0;font-size:11px}
+  .utility-bar>span,.utility-bar>button{width:50%}
+  .utility-bar>span:nth-child(even),.utility-bar>button{text-align:right}
+  #llms-link{position:static;transform:none;order:9;width:auto;margin:4px auto 0}
+  .logo{width:56px;height:56px}.hero h1{font-size:16px}
+  .weight-grid{grid-template-columns:1fr 1fr}
+  .weight-grid div:nth-child(-n+4){border-bottom:1px dotted var(--faint)}
+  .weight-grid div{min-height:60px;padding:9px}
+  #mini-loss-chart{height:310px;font-size:9px}
+  #mini-loss-legend strong{font-size:11px}
+  td.empty-cell{text-align:left;padding-left:12px}
+  footer{flex-direction:column;gap:4px}
+}
+#tao-change.is-up{color:var(--good)}#tao-change.is-down{color:var(--bad)}
+
+#holdout-benchmarks{display:flex;flex-direction:column;gap:8px}
+.bench-grid{display:grid;grid-template-columns:repeat(5,1fr);border:var(--border)}
+.bench-domains{display:grid;grid-template-columns:repeat(3,1fr);gap:1px 8px;font:9px var(--mono);color:var(--muted)}
+.bench-domains span b{color:var(--ink);font-weight:700}
+.bench-domains span i{font-style:normal;opacity:.8}
+.bench-card{padding:12px 14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;gap:6px;min-width:0}
+.bench-card:last-child{border-right:0}
+.bench-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.bench-name{color:var(--muted);font:700 9px var(--mono);letter-spacing:.05em;text-transform:uppercase}
+.bench-metric{color:var(--muted);font:9px var(--mono);opacity:.75}
+.bench-val-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.bench-val{font:700 18px/1.1 var(--mono)}
+.bench-delta{font:700 11px/1 var(--mono)}
+.bench-delta.is-good{color:var(--good)}
+.bench-delta.is-bad{color:var(--bad)}
+.bench-delta.is-flat{color:var(--muted)}
+.bench-sub{display:flex;justify-content:space-between;align-items:center;font:9px var(--mono);color:var(--muted)}
+.bench-spark-wrap{position:relative;height:46px;width:100%;margin-top:2px}
+.bench-spark{width:100%;height:46px;display:block;overflow:visible}
+.bench-spark-tip{position:absolute;top:0;right:0;font:9px var(--mono);background:var(--paper);border:1px dotted var(--faint);padding:1px 4px;pointer-events:none;white-space:nowrap}
+@media (max-width:1200px) and (min-width:961px){
+  .bench-grid{grid-template-columns:repeat(3,1fr)}
+  .bench-card{border-bottom:1px dotted var(--faint)}
+  .bench-card:nth-child(3){border-right:0}
+}
+@media (max-width:960px){
+  .bench-grid{grid-template-columns:repeat(2,1fr)}
+  .bench-card:nth-child(2){border-right:0}
+  .bench-card:nth-child(-n+2){border-bottom:1px dotted var(--faint)}
+}
+@media (max-width:600px){
+  .bench-grid{grid-template-columns:1fr}
+  .bench-card{border-right:0;border-bottom:1px dotted var(--faint)}
+  .bench-card:last-child{border-bottom:0}
+}
+</style>
+</head>
+<body>
+  <main class="page">
+    <header id="top-bar" class="utility-bar" aria-label="Network summary">
+      <span>TAO <b id="tao-price">--</b> <span id="tao-change"></span></span>
+      <span>SN3 ALPHA <b id="sn3-alpha">--</b></span>
+      <span>SN3 REG <b id="sn3-reg">--</b></span>
+      <button id="theme-toggle" type="button">DARK</button>
+      <a id="llms-link" href="https://teutonic.ai/llms.txt" title="Agent-readable guide: zero to mining on SN3">LLMS.TXT</a>
+    </header>
+
+    <section class="hero">
+      <img src="favicon.png" alt="Teuton" class="logo">
+      <h1>Teutonic</h1>
+      <div class="hero-links">
+        <span id="scoring-badge">MECHANISM {{MECH_ID}} / DIRECT OPTIMAL-WEIGHT MERGE</span>
+        <span>BASE CHECKPOINT <span class="model-revision">@ <a id="base" href="{{DATA_URL}}">--</a></span></span>
+        <span id="current">EPOCH -- / K --</span>
+      </div>
+    </section>
+    <div id="error" class="error-banner" role="alert" hidden>Dashboard refresh failed</div>
+    <section id="async-stream-panel" aria-label="Async Streaming Status" hidden>
+      <dl class="weight-grid" style="margin-bottom:20px">
+        <div><dt>HEAD SEQ</dt><dd id="as-head-seq">--</dd></div>
+        <div><dt>UPDATES SCORED</dt><dd id="as-scored">--</dd></div>
+        <div><dt>QUEUE DEPTH</dt><dd id="as-queue">--</dd></div>
+        <div><dt>MAX SCORER LAG</dt><dd id="as-lag">--</dd></div>
+        <div><dt>LAST CHECKPOINT</dt><dd id="as-ckpt">--</dd></div>
+        <div><dt>COMMIT BURN</dt><dd id="as-burn">--</dd></div>
+      </dl>
+      <div class="section-heading"><h2>MINER LEADERBOARD (DECAYING SUM · H=<span id="as-hl">6</span>H)</h2><span id="as-weights-meta" class="mono"></span></div>
+      <div class="table-wrap" style="margin-bottom:20px">
+        <table><thead><tr><th>UID</th><th>Hotkey</th><th>Decayed Score</th><th>Weight</th><th>Applied</th><th>Scored</th><th>Last Δ</th><th>Last Submit</th></tr></thead>
+        <tbody id="as-miners"></tbody></table>
+      </div>
+      <div class="section-heading"><h2>RECENT STREAM UPDATES</h2><span id="as-stream-meta" class="mono"></span></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>Seq</th><th>UID</th><th>Block:Idx</th><th>Status</th><th>Δ Loss</th><th>SE</th><th>Loss Before</th><th>Loss After</th><th>Capped</th><th>Snap</th></tr></thead>
+        <tbody id="as-updates"></tbody></table>
+      </div>
+    </section>
+    <section id="holdout-benchmarks" aria-label="Holdout Benchmarks">
+      <div class="section-heading">
+        <h2>HOLDOUT BENCHMARKS <span class="muted">(MONITORING ONLY · VS EPOCH 0 BASELINE)</span></h2>
+        <span id="bench-meta" class="mono">LOADING…</span>
+      </div>
+      <div class="bench-grid" id="bench-grid">
+        <div class="bench-card" data-bench="private_ppl">
+          <div class="bench-head"><span class="bench-name">PRIVATE HOLDOUT BPB</span><span class="bench-metric">BITS/BYTE ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-private_ppl">--</span><span class="bench-delta is-flat" id="bdel-private_ppl">--</span></div>
+          <div class="bench-sub"><span id="bbase-private_ppl">E0: --</span><span id="bnote-private_ppl">PPL -- · 262K TOK · PRIVATE</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-private_ppl" role="img" aria-label="Private Holdout PPL across epochs"></svg><div class="bench-spark-tip" id="btip-private_ppl" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="hellaswag">
+          <div class="bench-head"><span class="bench-name">HELLASWAG</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-hellaswag">--</span><span class="bench-delta is-flat" id="bdel-hellaswag">--</span></div>
+          <div class="bench-sub"><span id="bbase-hellaswag">E0: --</span><span id="bnote-hellaswag">N=1,000 VAL</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-hellaswag" role="img" aria-label="HellaSwag accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-hellaswag" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="arc_challenge">
+          <div class="bench-head"><span class="bench-name">ARC-CHALLENGE</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-arc_challenge">--</span><span class="bench-delta is-flat" id="bdel-arc_challenge">--</span></div>
+          <div class="bench-sub"><span id="bbase-arc_challenge">E0: --</span><span id="bnote-arc_challenge">N=1,172 TEST</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-arc_challenge" role="img" aria-label="ARC-Challenge accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-arc_challenge" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="mmlu_5shot">
+          <div class="bench-head"><span class="bench-name">MMLU (5-SHOT)</span><span class="bench-metric">ACC ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-mmlu_5shot">--</span><span class="bench-delta is-flat" id="bdel-mmlu_5shot">--</span></div>
+          <div class="bench-sub"><span id="bbase-mmlu_5shot">E0: --</span><span id="bnote-mmlu_5shot">N=1,140 · 57 SUBJ</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-mmlu_5shot" role="img" aria-label="MMLU 5-shot accuracy across epochs"></svg><div class="bench-spark-tip" id="btip-mmlu_5shot" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="uncheatable_bpb">
+          <div class="bench-head"><span class="bench-name">UNCHEATABLEEVAL</span><span class="bench-metric">BITS/BYTE ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-uncheatable_bpb">--</span><span class="bench-delta is-flat" id="bdel-uncheatable_bpb">--</span></div>
+          <div class="bench-sub"><span id="bbase-uncheatable_bpb">E0: --</span><span id="bnote-uncheatable_bpb">2026-10 · 7,500 DOCS</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-uncheatable_bpb" role="img" aria-label="UncheatableEval bits per byte across epochs"></svg><div class="bench-spark-tip" id="btip-uncheatable_bpb" hidden></div></div>
+          <div class="bench-domains" id="bdom-uncheatable_bpb" title="Bits per byte by domain (current vs Epoch 0)"></div>
+        </div>
+      </div>
+    </section>
+    <dl class="weight-grid">
+      <div><dt>EPOCH</dt><dd id="epoch">--</dd></div>
+      <div><dt id="quorum-label">WINDOW COMMITS</dt><dd id="quorum">--</dd></div>
+      <div><dt>MERGED LOSS</dt><dd id="loss">--</dd></div>
+      <div><dt>TOTAL Δ LOSS</dt><dd id="delta">--</dd></div>
+      <div><dt>MERGED LORAS</dt><dd id="merged">--</dd></div>
+      <div><dt>REJECTED</dt><dd id="poison">--</dd></div>
+    </dl>
+    <section id="mini-loss">
+      <div class="section-heading"><h2>EPOCH-BY-EPOCH LOSS CURVE</h2><span id="mode"></span></div>
+      <div id="mini-loss-legend"></div>
+      <div id="mini-loss-frame">
+        <svg id="mini-loss-chart" role="img" aria-label="Evaluation loss by epoch"></svg>
+        <div id="mini-loss-tip" hidden></div>
+      </div>
+      <div class="table-wrap" id="epochs">
+        <table><thead><tr><th>Epoch</th><th>Status</th><th title="Mean NLL in nats per scored token · bits per byte on the same eval slice">Merged / Coalition loss (nats/tok · BPB)</th><th>Δ vs prev</th><th>Committed</th><th>Merged</th><th>Rejected</th><th>Closed by</th><th>Close block</th></tr></thead>
+        <tbody id="series"></tbody></table>
+      </div>
+    </section>
+    <section>
+      <div class="section-heading"><h2>PENDING COMMITMENTS</h2><span id="progress-label"></span></div>
+      <div id="progress"><div></div></div>
+      <div id="cutoff"></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>UID</th><th>Commitment</th><th>Block</th><th>Hotkey</th><th>Status</th></tr></thead>
+        <tbody id="pending"></tbody></table>
+      </div>
+    </section>
+    <section id="eval-section">
+      <div class="section-heading"><h2 id="eval-heading">OPTIMAL-WEIGHT MERGE EVALUATIONS</h2><span id="eval-label"></span></div>
+      <div id="eval-progress" role="progressbar" aria-label="Evaluation progress"><div></div></div>
+      <div id="eval-meta"></div>
+      <div class="table-wrap" id="live-eval-wrap" hidden>
+        <table><thead><tr><th>UID</th><th title="Optimal non-negative merge weight α* from min_{α≥0} L(W + Σ α_i Δ_i)">Merge Weight (α*)</th><th title="Loss when leaving this miner out at α*: L(α_{-i})">LOO Loss (α<sub>−i</sub>)</th><th title="Marginal loss improvement: max(0, L(α_{-i}) − L(α*))">Marginal Gain (Δ)</th><th>Provisional Share</th><th>Projected Merge</th></tr></thead>
+        <tbody id="live-eval-body"></tbody></table>
+      </div>
+    </section>
+    <section>
+      <div class="section-heading history-heading-bar">
+        <div class="history-heading-main">
+          <h2>COMMITMENT HISTORY</h2>
+          <div class="history-filters" id="filters">
+            <button aria-pressed="true" value="">ALL</button>
+            <button aria-pressed="false" value="merged">MERGED</button>
+            <button aria-pressed="false" value="evaluating">EVALUATING</button>
+            <button aria-pressed="false" value="screened_out">SCREENED OUT</button>
+            <button aria-pressed="false" value="poison">POISON</button>
+            <button aria-pressed="false" value="zero_reward">ZERO REWARD</button>
+            <button aria-pressed="false" value="rejected_late">REJECTED LATE</button>
+            <select id="filter-epoch" aria-label="Filter epoch"><option value="">ALL EPOCHS</option></select>
+          </div>
+        </div>
+        <span id="count" aria-live="polite"></span>
+      </div>
+      <div class="table-wrap history-wrap">
+        <table class="bench-history-table">
+          <thead><tr id="columns">
+            <th data-key="epoch"><button>EPOCH</button></th>
+            <th data-key="uid"><button>UID</button></th>
+            <th data-key="commitment"><button>COMMITMENT</button></th>
+            <th data-key="status"><button>STATUS</button></th>
+            <th data-key="loo_loss"><button title="Loss when leaving this miner out: L(α_{-i}) for optimal merge, or L(S\{i}) for historical LOO epochs">LOO LOSS</button></th>
+            <th data-key="delta_vs_base"><button title="Marginal loss improvement L(α_{-i}) − L(α*) (or historical LOO gain); positive = lowers loss">MARGINAL GAIN (Δ)</button></th>
+            <th data-key="marginal_lcb"><button title="Optimal merge weight α* (direct optimal-weight merge) or Marginal LCB (historical LOO epochs)">WEIGHT (α*) / LCB</button></th>
+            <th data-key="reward_pct"><button>REWARD SHARE</button></th>
+          </tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </section>
+    <footer><span>TEUTONIC / MECHANISM {{MECH_ID}} DASHBOARD</span><span id="refresh">LAST REFRESH --</span></footer>
+  </main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const show = value => value ?? "--";
+const fixed = value => value == null ? "--" : value.toFixed(6);
+const signed = value => (value > 0 ? "+" : "") + fixed(value);
+const tone = value => value < 0 ? "good" : value > 0 ? "bad" : "";
+// LOO gain = loo_loss − coalition_loss: positive means the miner improves (lowers) loss.
+const gainTone = value => value > 0 ? "good" : value < 0 ? "bad" : "";
+const label = value => String(show(value)).replaceAll("_"," ").toUpperCase();
+function theme(value) {
+  document.documentElement.dataset.theme = value;
+  el("theme-toggle").textContent = value === "dark" ? "LIGHT" : "DARK";
+}
+theme(localStorage.getItem("dashboard-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+el("theme-toggle").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  theme(next);
+  localStorage.setItem("dashboard-theme", next);
+};
+
+function hash(node, value) {
+  node.textContent = value ? value.slice(0,12) + (value.length > 12 ? "…" : "") : "--";
+  node.title = show(value);
+}
+function cell(row, value, cls="") {
+  const td = row.insertCell();
+  td.textContent = show(value);
+  td.className = cls;
+  return td;
+}
+function table(id, rows, draw, empty="NO RESULTS") {
+  const body = el(id);
+  body.replaceChildren();
+  if (!rows.length) cell(body.insertRow(), empty, "empty-cell").colSpan = body.parentNode.tHead.rows[0].cells.length;
+  for (const row of rows) draw(body.insertRow(), row);
+}
+
+let data, filter = "", key = "epoch", direction = -1;
+const epochFilter = el("filter-epoch");
+function updateFilterPills() {
+  const present = new Set(data.history.map(r => r.status));
+  for (const b of el("filters").querySelectorAll("button")) {
+    if (!b.value) continue;
+    const legacy = ["screened_out","poison","rejected_late"].includes(b.value);
+    b.hidden = legacy && !present.has(b.value) && filter !== b.value;
+  }
+}
+function shortRejectReason(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  const low = text.toLowerCase();
+  if (low.includes("commitment_mismatch") || low.includes("commitment mismatch")) return "commitment mismatch";
+  if (low.includes("lora_layer_norm_exceeded") || low.includes("lora_total_norm_exceeded")) return "norm cap exceeded";
+  const pair = low.match(/cancelling update with uid=(\d+)/);
+  if (pair) return "cancelling pair (uid " + pair[1] + ")";
+  if (low.includes("cancelling group")) return "cancelling group";
+  if (low.includes("opposing") || low.includes("cosine")) return "opposing pair";
+  if (low.includes("missing") || low.includes("download") || low.includes("404")) return "download failed";
+  let short = text.replace(/^invalid_adapter:\s*/i, "");
+  short = short.replace(/\b[0-9a-f]{32,}\b/gi, "").replace(/\s+/g, " ").trim();
+  short = short.split(/[;\n]/)[0].trim();
+  if (short.length > 36) short = short.slice(0, 35).trimEnd() + "…";
+  return short || "rejected";
+}
+function historyTable() {
+  if (!data) return;
+  updateFilterPills();
+  const rows = data.history.filter(r => (!filter || r.status === filter) &&
+    (!epochFilter.value || String(r.epoch) === epochFilter.value));
+  rows.sort((a,b) => {
+    if (a[key] == null || b[key] == null) return (a[key] == null) - (b[key] == null);
+    return direction * (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0);
+  });
+  for (const th of el("columns").cells) {
+    th.setAttribute("aria-sort", th.dataset.key !== key ? "none" : direction > 0 ? "ascending" : "descending");
+  }
+  el("count").textContent = rows.length + " RESULTS";
+  table("history", rows, (tr,r) => {
+    cell(tr,r.epoch);
+    cell(tr,r.uid);
+    hash(cell(tr),r.commitment);
+    const color = {merged:"good",poison:"bad",screened_out:"bad",zero_reward:"warn",rejected_late:"muted",evaluating:"muted",closed:"muted",failed:"bad"};
+    const pendingEval = r.provisional === true || ["evaluating","closed","failed"].includes(r.status);
+    let statusText = label(r.status);
+    if (pendingEval && r.projected_merge != null) statusText += r.projected_merge ? " · MERGE" : " · DROP";
+    const status = cell(tr,statusText, "verdict " + (color[r.status] || ""));
+    if (r.reject_reason) {
+      const reason = document.createElement("span");
+      reason.className = "reject-tag";
+      reason.textContent = "· " + shortRejectReason(r.reject_reason);
+      reason.title = String(r.reject_reason);
+      status.title = String(r.reject_reason);
+      status.append(reason);
+    }
+    cell(tr,fixed(r.loo_loss ?? r.individual_loss));
+    const gainVal = r.marginal_gain ?? r.delta_vs_base;
+    cell(tr,signed(gainVal),gainTone(gainVal));
+    if (r.scoring_mode === "direct_optimal_merge" && r.optimal_merge_weight != null) {
+      cell(tr, "α=" + r.optimal_merge_weight.toFixed(4));
+    } else {
+      cell(tr,fixed(r.marginal_lcb ?? r.shapley));
+    }
+    cell(tr,r.reward_pct == null ? (pendingEval ? "pending" : "--") : r.reward_pct.toFixed(2) + "%" + (r.provisional ? " prov." : ""));
+  });
+}
+epochFilter.onchange = historyTable;
+for (const button of el("filters").querySelectorAll("button")) {
+  button.onclick = () => {
+    filter = button.value;
+    for (const b of el("filters").querySelectorAll("button")) b.setAttribute("aria-pressed",b === button);
+    historyTable();
+  };
+}
+for (const th of el("columns").cells) {
+  th.firstElementChild.onclick = () => {
+    direction = key === th.dataset.key ? -direction : 1;
+    key = th.dataset.key;
+    historyTable();
+  };
+}
+
+function renderPending(p) {
+  const n = p.commitments_count ?? p.n_pending ?? 0;
+  const fixedWin = p.window_mode === "fixed-window";
+  const targetN = p.target_commitments ?? p.k;
+  const quorum = fixedWin ? (n + " / ~" + show(targetN)) : (n + " / " + show(p.k));
+  el("quorum").textContent = quorum;
+  el("progress-label").textContent = "Epoch " + p.epoch + (p.bucket_only ? " · Uploads " : (fixedWin ? " · 30m Window (target ~" + show(targetN) + ") " : " · Quorum ")) + quorum
+    + (p.status && p.status !== "collecting" ? " · " + label(p.status) : "");
+  el("progress").firstElementChild.style.width = (p.k ? Math.min(100,100*n/p.k) : 0) + "%";
+  el("cutoff").replaceChildren();
+  const cutoffBlock = p.cutoff_block ?? (p.start_block != null && p.max_wait_blocks != null ? p.start_block + p.max_wait_blocks : null);
+  const items = [["Cutoff",label(p.closed_by)],["Start block",p.start_block]];
+  if ("current_block" in p) items.push(["Current block",p.current_block]);
+  items.push(["Close block",p.close_block]);
+  if (cutoffBlock != null && "current_block" in p) items.push(["Cutoff block",cutoffBlock]);
+  items.push(["Max wait (blocks)",p.max_wait_blocks],["Base @",p.base_checkpoint_sha256 ?? p.base_sha256]);
+  for (const [name,value] of items) {
+    const item = document.createElement("span"), b = document.createElement("b");
+    if (name === "Base @") hash(b,value);
+    else b.textContent = show(value);
+    item.append(name+" ",b);
+    el("cutoff").append(item);
+  }
+  table("pending",p.commitments || [],(tr,r) => {
+    cell(tr,r.uid);
+    hash(cell(tr),r.commitment);
+    cell(tr,r.block);
+    hash(cell(tr),r.hotkey);
+    cell(tr,label(r.status === "pending" && p.status && p.status !== "collecting" ? "committed" : r.status),"verdict");
+  },"NO PENDING COMMITMENTS");
+}
+
+function fmtElapsed(sec) {
+  if (sec == null) return "--";
+  sec = Math.max(0, Math.round(sec));
+  const m = Math.floor(sec/60), r = sec % 60;
+  return m ? m + "m " + String(r).padStart(2,"0") + "s" : r + "s";
+}
+function renderEval(e, p, liveEval, rollingWeights) {
+  e = e || {};
+  const status = e.status || "idle";
+  const done = e.completed || 0, total = e.total || 0;
+  const epoch = e.epoch ?? (p ? p.epoch : null);
+  let head;
+  if (status === "idle") head = "Epoch " + show(epoch) + " · Idle";
+  else if (status === "preparing") head = "Epoch " + show(epoch) + " · Preparing";
+  else head = "Epoch " + show(epoch) + " · " + label(status) + " · Pass " + done + " / " + total;
+  if (liveEval && liveEval.rounds_completed) {
+    head += " · Round " + liveEval.rounds_completed + " (" + liveEval.n_docs + " docs)";
+  }
+  el("eval-label").textContent = head;
+  el("eval-progress").firstElementChild.style.width = (total ? Math.min(100,100*done/total) : 0) + "%";
+  el("eval-progress").setAttribute("aria-valuenow", done);
+  el("eval-progress").setAttribute("aria-valuemax", total);
+  el("eval-meta").replaceChildren();
+  const workers = e.total_workers ? e.total_workers + "× B300" : "--";
+  const evalSet = e.eval_seqs && e.eval_seq_len ? e.eval_seqs + "×" + e.eval_seq_len : "--";
+  const running = (e.running_labels || []).join(", ");
+  const items = [["Workers",workers],["Eval set",evalSet],["Status",label(status)],
+    ["Active passes", status === "evaluating" ? (e.active_workers ?? 0) : 0],["Elapsed",fmtElapsed(liveEval ? liveEval.elapsed_s : e.elapsed_s)]];
+  if (liveEval && liveEval.budget_s) items.push(["Budget", fmtElapsed(liveEval.budget_s)]);
+  const isOptMerge = !liveEval || liveEval.scoring_mode === "direct_optimal_merge" || (data && data.network && data.network.scoring_mode === "direct_optimal_merge");
+  const evalHead = el("eval-heading");
+  if (evalHead) evalHead.textContent = isOptMerge ? "OPTIMAL-WEIGHT MERGE EVALUATIONS" : "LOO EVALUATIONS";
+  items.push(["Scoring", isOptMerge ? "Direct Optimal-Weight Merge (min_{α≥0} L)" : "LOO-LCB"]);
+  if (liveEval && liveEval.base_loss != null) items.push(["Base loss", withBpb(liveEval.base_loss, liveEval.epoch ?? (p && p.epoch))]);
+  if (liveEval && (liveEval.optimal_merge_loss != null || liveEval.coalition_loss != null)) {
+    const optLoss = liveEval.optimal_merge_loss ?? liveEval.coalition_loss;
+    items.push([isOptMerge ? "Optimal merge loss" : "Live coalition loss", withBpb(optLoss, liveEval.epoch ?? (p && p.epoch))]);
+  }
+  if (liveEval && liveEval.optimal_merge_gain != null) {
+    items.push(["Merge gain (base − opt)", signed(liveEval.optimal_merge_gain)]);
+  }
+  if (liveEval && liveEval.optimizer) {
+    const o = liveEval.optimizer;
+    items.push(["Optimizer", (o.sweeps_completed ?? 0) + " sweep(s) · " + (o.eval_passes ?? 0) + " passes" + (o.converged ? " · converged" : "")]);
+  }
+  if (rollingWeights && rollingWeights.window_size) {
+    const nw = rollingWeights.normalized_weights || {};
+    const parts = Object.entries(nw).filter(([,w]) => w > 0).sort((a,b) => b[1]-a[1])
+      .map(([uid,w]) => "UID " + uid + " " + (w*100).toFixed(2) + "%");
+    items.push(["Rolling weights (" + rollingWeights.window_size + "-ep avg)", parts.length ? parts.join(" · ") : "--"]);
+    if (rollingWeights.next_weights_at_utc) items.push(["Next set_weights", rollingWeights.next_weights_at_utc.slice(11,16) + " UTC"]);
+  }
+  if (running) items.push(["Running", running]);
+  for (const [name,value] of items) {
+    const item = document.createElement("span"), b = document.createElement("b");
+    b.textContent = show(value);
+    item.append(name+" ",b);
+    el("eval-meta").append(item);
+  }
+  const wrap = el("live-eval-wrap");
+  if (liveEval && Array.isArray(liveEval.miners) && liveEval.miners.length) {
+    wrap.hidden = false;
+    table("live-eval-body", liveEval.miners, (tr, m) => {
+      cell(tr, m.uid);
+      const alphaW = m.optimal_merge_weight ?? m.provisional_merge_weight;
+      cell(tr, alphaW != null ? alphaW.toFixed(4) : "--");
+      cell(tr, fixed(m.loo_loss));
+      const mg = m.marginal_gain ?? m.raw_delta;
+      cell(tr, signed(mg), mg > 0 ? "good" : (mg < 0 ? "bad" : ""));
+      cell(tr, m.provisional_weight != null ? (m.provisional_weight * 100).toFixed(2) + "%" : "--");
+      cell(tr, m.projected_merge ? "MERGE" : "DROP", "verdict");
+    }, "NO LIVE SCORES");
+  } else {
+    wrap.hidden = true;
+  }
+}
+
+const chart = el("mini-loss-chart"), tip = el("mini-loss-tip");
+const tracks = [
+  ["eval_loss_before","PRE-MERGE","Fresh slice","var(--mini1)"],
+  ["eval_loss_after_same_slice","COALITION","Same slice","var(--mini2)"],
+  ["next_eval_loss","NEXT EPOCH","Fresh slice","var(--mini3)"]
+];
+const hidden = new Set();
+function svg(tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [name,value] of Object.entries(attributes)) node.setAttribute(name,value);
+  if (text != null) node.textContent = text;
+  chart.append(node);
+  return node;
+}
+function drawChart() {
+  if (!data) return;
+  const rows = data.epochs, width = chart.clientWidth, height = chart.clientHeight;
+  const left = 68, right = width - (width > 740 ? 198 : 18), bottom = height-32;
+  chart.replaceChildren();
+  chart.onpointermove = null;
+  tip.hidden = true;
+  el("mini-loss-legend").replaceChildren();
+  const active = [];
+  let min = Infinity, max = -Infinity;
+  for (const track of tracks) {
+    const [field,name,info,color] = track;
+    const values = rows.map(r => r[field]).filter(Number.isFinite);
+    if (!values.length) continue;
+    const button = document.createElement("button");
+    button.style.setProperty("--series",color);
+    button.setAttribute("aria-pressed",!hidden.has(field));
+    for (const [tag,text] of [["strong",name],["span",fixed(values.at(-1))],["small",info]]) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      button.append(node);
+    }
+    button.onclick = () => {
+      if (hidden.has(field)) hidden.delete(field);
+      else if (active.length > 1) hidden.add(field);
+      drawChart();
+    };
+    el("mini-loss-legend").append(button);
+    if (hidden.has(field)) continue;
+    active.push(track);
+    for (const value of values) {
+      min = Math.min(min,value);
+      max = Math.max(max,value);
+    }
+  }
+  if (!active.length) {
+    if (hidden.size) { hidden.clear(); return drawChart(); }
+    svg("text",{x:width/2,y:height/2,"text-anchor":"middle"},"NO EVALUATIONS YET");
+    return;
+  }
+  const pad = Math.max((max-min)*0.08,0.000005);
+  min -= pad;
+  max += pad;
+  const step = (right-left)/Math.max(1,rows.length-1);
+  const x = i => rows.length === 1 ? (right+left)/2 : left+i*step;
+  const y = v => bottom-(v-min)/(max-min)*(bottom-14);
+  for (let i=0;i<=6;i++) {
+    const v = min+(max-min)*i/6;
+    svg("line",{x1:left,x2:right,y1:y(v),y2:y(v),class:"grid"});
+    svg("text",{x:left-9,y:y(v)+3,"text-anchor":"end"},v.toFixed(max-min<0.01?6:4));
+  }
+  const stride = Math.max(1,Math.ceil(85/step));
+  rows.forEach((r,i) => {
+    if (i%stride) return;
+    svg("line",{x1:x(i),x2:x(i),y1:14,y2:bottom,class:"grid vertical"});
+    svg("text",{x:x(i),y:bottom+19,"text-anchor":"middle"},"E"+r.epoch);
+  });
+  const ends = [];
+  for (const [field,name,,color] of active) {
+    let path = "", move = true;
+    rows.forEach((r,i) => {
+      const v = r[field];
+      if (v == null) { move = true; return; }
+      path += (move ? "M" : "L")+x(i)+" "+y(v);
+      move = false;
+    });
+    svg("path",{d:path,stroke:color,class:"track"});
+    rows.forEach((r,i) => {
+      const v = r[field];
+      if (v == null) return;
+      svg("circle",{cx:x(i),cy:y(v),r:rows.length>150?2:4,fill:color,stroke:"var(--paper)"});
+      if (i === rows.length-1) ends.push({name,color,v});
+    });
+  }
+  if (width > 740) {
+    let previous = 0;
+    ends.sort((a,b) => b.v-a.v).forEach(({name,color,v},i) => {
+      const pos = Math.min(bottom-22*(ends.length-i-1),Math.max(previous+22,y(v)));
+      previous = pos;
+      svg("path",{d:"M"+(right+5)+" "+y(v)+" L"+(right+23)+" "+pos,stroke:color});
+      svg("text",{x:right+28,y:pos+4,color,class:"latest"},name);
+      svg("text",{x:width-1,y:pos+4,color,class:"latest-value","text-anchor":"end"},fixed(v));
+    });
+  }
+  const cursor = svg("line",{y1:14,y2:bottom,stroke:"var(--muted)","stroke-dasharray":"3 4",opacity:0});
+  chart.onpointermove = event => {
+    const px = event.clientX-chart.getBoundingClientRect().left;
+    const i = Math.max(0,Math.min(rows.length-1,Math.round((px-left)/step)));
+    const r = rows[i];
+    cursor.setAttribute("x1",x(i));
+    cursor.setAttribute("x2",x(i));
+    cursor.setAttribute("opacity",1);
+    const lines = ["EPOCH "+r.epoch+(epochUnfinished(r) ? " ("+label(r.status || "evaluating")+")" : ""),
+      "COALITION  "+withBpb(r.coalition_loss ?? r.eval_loss_after_same_slice, r.epoch)];
+    const dp = epochDelta(r);
+    if (dp != null) lines.push("Δ VS PREV  "+signed(dp));
+    lines.push(mergedText(r), "COMMITTED "+show(r.n_committed));
+    if (epochNote(r)) lines.push(epochNote(r));
+    tip.textContent = lines.join("\n");
+    tip.hidden = false;
+    tip.style.left = Math.max(0,px+tip.offsetWidth+15>width ? px-tip.offsetWidth-12 : px+12)+"px";
+    tip.style.top = "20px";
+  };
+  chart.onpointerleave = () => { tip.hidden = true; cursor.setAttribute("opacity",0); };
+}
+new ResizeObserver(drawChart).observe(chart);
+
+// Known incident: epoch 1 was evaluated on the stale epoch_0000 base (eval servers had not
+// reloaded the merged checkpoint), so its coalition loss is not comparable. Data left as recorded.
+const EPOCH_NOTES = {1: "Scored on a stale base checkpoint (eval servers had not reloaded the merged model); not comparable."};
+function epochNote(r) { return EPOCH_NOTES[r.epoch] || null; }
+// Display-only BPB conversion of epoch eval losses (nats/token -> bits/byte), from
+// mech1-eval-bpb.json computed from each epoch's published round-0 eval slice.
+let evalBpb = null;
+function epochBpbFactor(epoch) {
+  if (!evalBpb || epoch == null) return null;
+  const e = (evalBpb.epochs || {})[String(epoch)];
+  const st = e && finiteNum(e.round0_scored_tokens), sb = e && finiteNum(e.round0_scored_bytes);
+  return st && sb ? st / (Math.LN2 * sb) : null;
+}
+function withBpb(loss, epoch) {
+  const v = finiteNum(loss);
+  if (v == null) return fixed(loss);
+  const f = epochBpbFactor(epoch);
+  if (f != null) return fixed(v) + " · " + (v * f).toFixed(4) + " BPB";
+  const e = evalBpb && (evalBpb.epochs || {})[String(epoch)];
+  return e ? fixed(v) + " · n/a BPB" : fixed(v);
+}
+function latestEpochBpb() {
+  const rows = ((data && data.epochs) || []).filter(r => !epochUnfinished(r) && epochCoalition(r) != null);
+  if (!rows.length) return null;
+  const r = rows[rows.length - 1];
+  const f = epochBpbFactor(r.epoch);
+  return f == null ? null : epochCoalition(r) * f;
+}
+async function refreshEvalBpb() {
+  try {
+    const res = await fetch("./mech1-eval-bpb.json?t=" + Date.now(), {cache: "no-store"});
+    if (res.ok) {
+      evalBpb = await res.json();
+      if (data) render();
+    }
+  } catch (error) {
+    /* display-only; ignore */
+  } finally {
+    setTimeout(refreshEvalBpb, 300000);
+  }
+}
+refreshEvalBpb();
+function epochCoalition(r) { return r.coalition_loss ?? r.eval_loss_after_same_slice; }
+function epochDelta(r) {
+  if (r.delta != null) return r.delta;
+  const rows = (data && data.epochs) || [];
+  const i = rows.findIndex(x => x.epoch === r.epoch);
+  if (i <= 0) return null;
+  const prev = epochCoalition(rows[i-1]), cur = epochCoalition(r);
+  return prev == null || cur == null ? null : cur - prev;
+}
+function epochUnfinished(r) {
+  return r.finalized === false || (r.status != null && r.status !== "published");
+}
+function mergedCell(r) {
+  if (!epochUnfinished(r)) return r.n_merged;
+  return r.n_projected_merge != null ? label(r.status || "evaluating") + " (" + r.n_projected_merge + " proj.)" : label(r.status || "evaluating");
+}
+function mergedText(r) {
+  return "MERGED " + (epochUnfinished(r) ? mergedCell(r) : r.n_merged);
+}
+function renderAsyncStream() {
+  const s = data.stream || {};
+  const n = data.network || {};
+  const w = data.weights || {};
+  const panel = el("async-stream-panel");
+  if (panel) panel.hidden = false;
+  for (const id of ["mini-loss", "eval-section"]) {
+    const node = el(id);
+    if (node) node.hidden = true;
+  }
+  const badge = el("scoring-badge");
+  if (badge) badge.textContent = "MECHANISM 1 / ASYNC STREAMING (DECAYING-SUM)";
+  hash(el("base"), s.head_hash);
+  el("current").textContent = "HEAD SEQ " + show(s.head_seq) + " / BLOCK " + show(n.current_block) + " / K " + show(s.k) + "/" + show(s.chunk_size);
+  el("as-head-seq").textContent = show(s.head_seq);
+  el("as-scored").textContent = show(s.updates_scored) + " / " + show(s.updates_applied);
+  el("as-queue").textContent = show(s.queue_depth);
+  el("as-lag").textContent = show(s.scorer_lag_max);
+  el("as-ckpt").textContent = "SEQ " + show(s.last_checkpoint_seq);
+  el("as-burn").textContent = n.commit_burn_tao != null ? Number(n.commit_burn_tao).toFixed(4) + " τ" : "--";
+  el("as-hl").textContent = show(s.half_life_hours);
+  el("as-stream-meta").textContent = "REJECTED " + show(s.updates_rejected) + " · NORM CAP " + show(s.norm_cap_ratio) + " · " + show(s.update_bytes) + " B";
+  el("as-weights-meta").textContent = w.last_submitted_at_utc ? ("LAST WEIGHTS " + w.last_submitted_at_utc) : "WEIGHTS PENDING";
+  table("as-miners", data.miners || [], (tr, m) => {
+    cell(tr, m.uid);
+    cell(tr, (m.hotkey || "").slice(0, 14) + "…");
+    cell(tr, m.decayed_score != null ? Number(m.decayed_score).toFixed(6) : "--", m.decayed_score > 0 ? "good" : (m.decayed_score < 0 ? "bad" : ""));
+    cell(tr, m.weight != null ? (Number(m.weight) * 100).toFixed(2) + "%" : "--");
+    cell(tr, m.submissions_applied);
+    cell(tr, m.submissions_scored);
+    cell(tr, m.last_delta != null ? signed(m.last_delta) : "--", m.last_delta > 0 ? "good" : (m.last_delta < 0 ? "bad" : ""));
+    cell(tr, m.last_submit_at_utc || "--");
+  });
+  table("as-updates", data.recent_updates || [], (tr, u) => {
+    cell(tr, u.seq);
+    cell(tr, u.uid);
+    cell(tr, show(u.block) + ":" + show(u.extrinsic_index));
+    cell(tr, label(u.status || "applied"), "verdict");
+    cell(tr, u.delta_loss != null ? signed(u.delta_loss) : "--", u.delta_loss > 0 ? "good" : (u.delta_loss < 0 ? "bad" : ""));
+    cell(tr, u.se != null ? Number(u.se).toFixed(5) : "--");
+    cell(tr, u.loss_before != null ? Number(u.loss_before).toFixed(4) : "--");
+    cell(tr, u.loss_after != null ? Number(u.loss_after).toFixed(4) : "--");
+    cell(tr, u.norm_capped_count);
+    cell(tr, u.checkpoint_snap ? "YES" : "");
+  });
+}
+function render() {
+  if (data && data.mode === "async_stream") {
+    renderAsyncStream();
+    return;
+  }
+  const panel = el("async-stream-panel");
+  if (panel) panel.hidden = true;
+  const n = data.network;
+  hash(el("base"),n.base_sha256);
+  el("current").textContent = "EPOCH "+show(n.current_epoch)+" / K "+show(n.k);
+  el("epoch").textContent = show(n.current_epoch);
+  el("loss").textContent = fixed(n.latest_loss);
+  {
+    const lb = latestEpochBpb();
+    if (lb != null) el("loss").textContent = fixed(n.latest_loss) + " · " + lb.toFixed(4) + " BPB";
+  }
+  let totalDelta = n.total_delta;
+  if (totalDelta == null && n.initial_loss != null && n.latest_loss != null) totalDelta = n.latest_loss - n.initial_loss;
+  el("delta").textContent = signed(totalDelta);
+  el("delta").className = tone(totalDelta);
+  el("merged").textContent = show(n.merged_loras);
+  el("poison").textContent = show(n.poison_rejected);
+  el("mode").textContent = show(n.mode)+" · "+n.epochs_completed+" EPOCHS";
+  drawChart();
+  table("series",data.epochs,(tr,r) => {
+    const ep = cell(tr,r.epoch);
+    if (epochNote(r)) { ep.title = epochNote(r); ep.textContent = r.epoch + " *"; }
+    cell(tr,label(r.status || "published"),"verdict");
+    cell(tr,withBpb(r.coalition_loss ?? r.eval_loss_after_same_slice, r.epoch));
+    const dp = epochDelta(r);
+    cell(tr,signed(dp),tone(dp));
+    cell(tr,r.n_committed);
+    cell(tr,mergedCell(r));
+    cell(tr,r.n_rejected);
+    cell(tr,label(r.closed_by));
+    cell(tr,r.close_block);
+  });
+  renderPending(data.pending);
+  renderEval(data.eval_progress, data.pending, data.live_eval, data.rolling_weights);
+  const selected = epochFilter.value;
+  epochFilter.replaceChildren(new Option("ALL EPOCHS",""));
+  for (const r of data.epochs) epochFilter.add(new Option("EPOCH "+r.epoch,r.epoch));
+  epochFilter.value = selected;
+  if (epochFilter.selectedIndex < 0) epochFilter.selectedIndex = 0;
+  historyTable();
+}
+async function refresh() {
+  try {
+    const response = await fetch("{{DATA_URL}}?t=" + Date.now(),{cache:"no-store"});
+    if (!response.ok) throw Error(response.status);
+    const snapshot = await response.json();
+    const snapKey = snapshot.updated_at_utc || snapshot.generated_at;
+    const prevKey = data ? (data.updated_at_utc || data.generated_at) : null;
+    if (!data || snapKey !== prevKey) {
+      data = snapshot;
+      render();
+    }
+    el("refresh").textContent = "LAST REFRESH "+new Date().toISOString().slice(0,19).replace("T"," ")+" UTC";
+    el("error").hidden = true;
+  } catch (error) {
+    console.error(error);
+    el("error").hidden = false;
+  } finally {
+    setTimeout(refresh,{{POLL_MS}});
+  }
+}
+refresh();
+
+// Top-bar market feed (TAO / SN3 ALPHA / SN3 REG), same source and formatting as teutonic.ai.
+const MARKET_URL = "{{MARKET_URL}}";
+function finiteNum(v) { if (v == null || v === "") return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
+async function refreshMarket() {
+  if (!MARKET_URL) return;
+  try {
+    const res = await fetch(MARKET_URL, {cache: "no-store", credentials: "omit"});
+    if (!res.ok) throw Error(res.status);
+    const m = (await res.json()).market || {};
+    const tao = finiteNum(m.tao_price_usd), ch = finiteNum(m.tao_change_24h);
+    const alpha = finiteNum(m.sn3_alpha_price_tao), reg = finiteNum(m.sn3_reg_burn_tao);
+    el("tao-price").textContent = tao == null ? "--" : "$" + tao.toFixed(2);
+    const c = el("tao-change");
+    c.textContent = ch == null ? "" : (ch > 0 ? "+" : "") + ch.toFixed(1) + "%";
+    c.className = ch == null ? "" : (ch >= 0 ? "is-up" : "is-down");
+    el("sn3-alpha").textContent = alpha == null ? "--" : alpha.toFixed(4) + " \u03c4";
+    el("sn3-reg").textContent = reg == null ? "--" : reg.toFixed(6) + " \u03c4";
+  } catch (error) {
+    console.error(error);
+  } finally {
+    setTimeout(refreshMarket, Math.max(15000, 15000));
+  }
+}
+refreshMarket();
+
+// Holdout benchmarks strip (top of page, monitoring-only, 2x/day).
+const BENCHMARKS_URL = "{{BENCHMARKS_URL}}";
+const BENCH_KEYS = [
+  {key: "private_ppl", metric: "bpb", unit: "bpb", higherIsBetter: false},
+  {key: "hellaswag", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "arc_challenge", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "mmlu_5shot", metric: "acc", unit: "pct", higherIsBetter: true},
+  {key: "uncheatable_bpb", metric: "bpb", unit: "bpb", higherIsBetter: false},
+];
+let benchData = null;
+
+function fmtCompactPpl(v) {
+  const a = Math.abs(v);
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  if (a >= 1e3) return (v / 1e3).toFixed(2) + "k";
+  return v.toFixed(2);
+}
+function fmtBenchVal(val, unit) {
+  if (val == null || !Number.isFinite(val)) return "--";
+  if (unit === "pct") return (val * 100).toFixed(1) + "%";
+  if (unit === "bpb") return val.toFixed(4);
+  return fmtCompactPpl(val);
+}
+function fmtBenchDelta(delta, unit) {
+  if (delta == null || !Number.isFinite(delta)) return "--";
+  if (unit === "pct") {
+    const pp = delta * 100;
+    return (pp > 0 ? "+" : "") + pp.toFixed(2) + " pp";
+  }
+  if (unit === "bpb") return (delta > 0 ? "+" : delta < 0 ? "−" : "") + Math.abs(delta).toFixed(4);
+  return (delta > 0 ? "+" : "") + fmtCompactPpl(delta);
+}
+function drawBenchSpark(spec, history, baseVal) {
+  const svgEl = el("bchart-" + spec.key);
+  const tipEl = el("btip-" + spec.key);
+  if (!svgEl) return;
+  svgEl.replaceChildren();
+  const pts = [];
+  for (const row of (history || [])) {
+    const sc = row && row.scores && row.scores[spec.key];
+    const v = sc ? finiteNum(sc[spec.metric]) : null;
+    if (v != null) pts.push({epoch: row.epoch, val: v, isBase: !!row.is_baseline});
+  }
+  if (!pts.length) return;
+  const W = 260, H = 46, padX = 6, padY = 6;
+  svgEl.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const useLog = spec.unit === "ppl";
+  const tx = v => (useLog ? Math.log10(Math.max(1e-6, v)) : v);
+  const vals = pts.map(p => tx(p.val));
+  if (baseVal != null) vals.push(tx(baseVal));
+  let minV = Math.min(...vals), maxV = Math.max(...vals);
+  if (Math.abs(maxV - minV) < 1e-6) { minV -= 0.01; maxV += 0.01; }
+  const spanV = maxV - minV;
+  const minE = pts[0].epoch, maxE = pts[pts.length - 1].epoch;
+  const spanE = Math.max(1, maxE - minE);
+  const xOf = e => pts.length === 1 ? W / 2 : padX + ((e - minE) / spanE) * (W - 2 * padX);
+  const yOf = v => padY + (1 - (tx(v) - minV) / spanV) * (H - 2 * padY);
+  const NS = "http://www.w3.org/2000/svg";
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svgEl.appendChild(node);
+    return node;
+  };
+  if (baseVal != null) {
+    const by = yOf(baseVal);
+    add("line", {x1: padX, y1: by, x2: W - padX, y2: by, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "3,3", opacity: 0.65});
+  }
+  if (pts.length > 1) {
+    const d = pts.map((p, i) => (i === 0 ? "M" : "L") + xOf(p.epoch).toFixed(1) + "," + yOf(p.val).toFixed(1)).join(" ");
+    add("path", {d, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6});
+  }
+  for (const p of pts) {
+    const cx = xOf(p.epoch), cy = yOf(p.val);
+    const dot = add("circle", {
+      cx: cx.toFixed(1), cy: cy.toFixed(1), r: p.isBase ? 2.6 : 3.1,
+      fill: p.isBase ? "var(--muted)" : "var(--ink)", stroke: "var(--paper)", "stroke-width": 1,
+      style: "cursor:pointer",
+    });
+    const showTip = () => {
+      if (!tipEl) return;
+      const d = baseVal != null ? p.val - baseVal : null;
+      tipEl.textContent = "E" + p.epoch + ": " + fmtBenchVal(p.val, spec.unit) + (d != null && !p.isBase ? " (" + fmtBenchDelta(d, spec.unit) + ")" : "");
+      tipEl.hidden = false;
+    };
+    const hideTip = () => { if (tipEl) tipEl.hidden = true; };
+    dot.addEventListener("mouseenter", showTip);
+    dot.addEventListener("mouseleave", hideTip);
+  }
+}
+function renderBenchmarks(b) {
+  if (!b) return;
+  const metaEl = el("bench-meta");
+  const latest = b.latest || b.baseline;
+  const base = b.baseline;
+  if (metaEl) {
+    const parts = [];
+    if (latest && latest.epoch != null) parts.push("LATEST: E" + latest.epoch);
+    if (base && base.epoch != null) parts.push("BASE: E" + base.epoch);
+    if (latest && latest.scored_at) parts.push(String(latest.scored_at).slice(0, 16).replace("T", " ") + " UTC");
+    parts.push("2×/DAY");
+    metaEl.textContent = parts.join(" · ");
+  }
+  for (const spec of BENCH_KEYS) {
+    const curObj = latest && latest.scores && latest.scores[spec.key];
+    const baseObj = base && base.scores && base.scores[spec.key];
+    const curVal = curObj ? finiteNum(curObj[spec.metric]) : null;
+    const baseVal = baseObj ? finiteNum(baseObj[spec.metric]) : null;
+    const delta = (curVal != null && baseVal != null) ? (curVal - baseVal) : null;
+    const valEl = el("bval-" + spec.key);
+    const delEl = el("bdel-" + spec.key);
+    const baseEl = el("bbase-" + spec.key);
+    if (valEl) valEl.textContent = fmtBenchVal(curVal, spec.unit);
+    if (baseEl) baseEl.textContent = "E" + (base ? base.epoch : 0) + ": " + fmtBenchVal(baseVal, spec.unit);
+    if (delEl) {
+      if (delta == null || (latest && latest.is_baseline)) {
+        delEl.textContent = latest && latest.is_baseline ? "BASELINE" : "--";
+        delEl.className = "bench-delta is-flat";
+      } else {
+        delEl.textContent = fmtBenchDelta(delta, spec.unit) + " vs E0";
+        const improved = spec.higherIsBetter ? delta > 1e-6 : delta < -1e-6;
+        const regressed = spec.higherIsBetter ? delta < -1e-6 : delta > 1e-6;
+        delEl.className = "bench-delta " + (improved ? "is-good" : (regressed ? "is-bad" : "is-flat"));
+      }
+    }
+    if (spec.key === "private_ppl") {
+      const noteEl = el("bnote-private_ppl");
+      const pv = curObj ? finiteNum(curObj.ppl) : null;
+      if (noteEl) noteEl.textContent = "PPL " + (pv != null ? fmtCompactPpl(pv) : "--") + " · 262K TOK · PRIVATE";
+    }
+    if (spec.key === "uncheatable_bpb") renderUncheatableDomains(curObj, baseObj);
+    drawBenchSpark(spec, b.history || [], baseVal);
+  }
+}
+const UE_DOMAINS = ["code", "papers", "fiction", "wikipedia", "news", "markdown"];
+function renderUncheatableDomains(curObj, baseObj) {
+  const box = el("bdom-uncheatable_bpb");
+  if (!box) return;
+  box.replaceChildren();
+  const cd = (curObj && curObj.domains) || {};
+  const bd = (baseObj && baseObj.domains) || {};
+  for (const d of UE_DOMAINS) {
+    const c = cd[d] ? finiteNum(cd[d].bpb) : null;
+    const b0 = bd[d] ? finiteNum(bd[d].bpb) : null;
+    if (c == null && b0 == null) continue;
+    const span = document.createElement("span");
+    const name = document.createTextNode(d.toUpperCase() + " ");
+    const val = document.createElement("b");
+    val.textContent = c != null ? c.toFixed(3) : (b0 != null ? b0.toFixed(3) : "--");
+    span.append(name, val);
+    if (c != null && b0 != null && curObj !== baseObj) {
+      const dd = document.createElement("i");
+      const diff = c - b0;
+      dd.textContent = " " + (diff > 0 ? "+" : diff < 0 ? "−" : "") + Math.abs(diff).toFixed(3);
+      span.append(dd);
+    } else if (b0 != null) {
+      const dd = document.createElement("i");
+      dd.textContent = " E0";
+      span.append(dd);
+    }
+    span.title = d + ": " + (c != null ? c.toFixed(4) : "--") + " BPB, Epoch 0 " + (b0 != null ? b0.toFixed(4) : "--");
+    box.append(span);
+  }
+}
+async function refreshBenchmarks() {
+  if (!BENCHMARKS_URL) return;
+  try {
+    const res = await fetch(BENCHMARKS_URL + "?t=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw Error(res.status);
+    const snap = await res.json();
+    if (!benchData || snap.generated_at !== benchData.generated_at) {
+      benchData = snap;
+      renderBenchmarks(benchData);
+    }
+  } catch (error) {
+    const metaEl = el("bench-meta");
+    if (metaEl && !benchData) metaEl.textContent = "AWAITING FIRST RUN · 2×/DAY";
+  } finally {
+    setTimeout(refreshBenchmarks, 60000);
+  }
+}
+refreshBenchmarks();
+
+</script>
+</body>
+</html>

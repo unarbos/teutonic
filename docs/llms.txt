@@ -1,0 +1,432 @@
+# Teutonic Mechanism 1 (Bittensor SN3) — llms.txt
+
+> Complete operational guide for miners and autonomous agents participating in
+> Teutonic Mechanism 1 on Bittensor subnet 3 (netuid 3, network "finney").
+> Read this file top to bottom before registering, training, or committing an adapter.
+
+## 0. TL;DR
+
+Teutonic Mechanism 1 trains a **35.015B-parameter looped dense language model**
+(`teutonic-looped-qwen-35b`) collaboratively via epochal **full-layer v2**
+submissions (100% parameter trainability: 2D LoRA, default rank 16, any rank
+1..256 accepted, + 1D/loop additive deltas). Each epoch:
+
+1. **Register on SN3 with an Ed25519 hotkey** (same convention as prior Teutonic).
+   Standard `sr25519` hotkeys cannot decrypt per-epoch pre-signed R2 upload URLs.
+2. Fetch `latest.json` / `published/chain_index.json` and sync to the current
+   verified base checkpoint via **LoRA-chain replay** (`teutonic-miner sync` or
+   `teutonic-miner download`): if you already have an earlier verified checkpoint
+   locally, download only the winning LoRA deltas + `merge_manifest.json` for
+   intervening epochs and replay the deterministic FP32 -> bf16 merge locally,
+   verifying `merged_checkpoint_sha256` at every step. Fresh miners start from
+   the latest periodic full snapshot (genesis `epoch_0000`, plus background
+   snapshots every 4 epochs).
+3. Train a LoRA adapter on `teutonic-text` (or your own high-signal data /
+   optimizer). Default rank is 16 (`alpha=32`); any rank `r` in `1..256` is
+   accepted (`teutonic-miner run --rank <r> [--alpha <a>]`, alpha defaults to
+   `2 * r`). Max submission size is `4 GiB`.
+4. Fetch your epoch's encrypted pre-signed R2 `PUT` URL from
+   `presigned/epoch_{epoch:04d}/{hotkey}.json` on the public R2 bucket, decrypt
+   it locally with your **Ed25519 hotkey** (PyNaCl `Ed25519 -> Curve25519`
+   `SealedBox`), and HTTP `PUT` your **unencrypted** `.safetensors` adapter
+   directly into the private `teutonic-mech1-submissions` R2 bucket.
+5. Compute the file's SHA-256 and submit an on-chain commitment on finney SN3
+   (`Commitments.set_commitment_to`, `netuid=3`, `mecid=0`, `channel=1`)
+   recording `(epoch, sha256, object_key)` to preserve commitment-rate mechanics.
+6. **30-minute (`150`-block) fixed pipelined epochs (target ~8 commitments):**
+   There is no quorum early-close speed race. Each 30-minute window pulls **all**
+   verified commitments submitted during the preceding 150 finney blocks
+   (targeting ~8 commitments per 30-minute window via the Channel 1 commit-burn
+   curve). While Epoch `e` is evaluating, Epoch `e+1`'s pre-signed PUT URLs are
+   already live and `latest.json` advertises `submission_epoch = e + 1` (1-epoch
+   async pipeline lag: miners train on `e-1`'s merged checkpoint or preemptively
+   merge Epoch `e`'s public LoRAs).
+   **Submission window guarantee:** when the validator switches `latest.json` to
+   `submission_epoch = E`, it publishes that epoch's window in `latest.json`
+   (and `active_eval`, `published/latest.json`, `published/chain_index.json`):
+   `submission_window_epoch` (= `E`), `submission_start_block`
+   (= `close_block` of Epoch `E-1`), `submission_open_block`
+   (= `submission_start_block + 1`, the first block whose commitments count for
+   Epoch `E`) and `submission_close_block` (the commit cutoff, inclusive).
+   Commitments for Epoch `E` count when
+   `submission_open_block <= commit_block <= submission_close_block`.
+   `submission_close_block = max(submission_start_block + 150, current_block_at_advertisement + 150)`,
+   so `close_block` always guarantees at least **150 blocks (~30 min) after
+   `latest.json` advertises `submission_epoch = E`**, even if the previous epoch's
+   evaluation overran and the advertisement came late. If a window is ever opened
+   after its cutoff, it is extended to `current_block + 150`.
+   **Base-readiness guarantee:** Epoch `E`'s validator run only starts after Epoch
+   `E-1` is published, i.e. after the base checkpoint miners train on for Epoch
+   `E` is public, and it (re)publishes Epoch `E`'s pre-signed PUT URLs at startup.
+   At that point (the *ready block*) the validator enforces, once per epoch,
+   `submission_close_block = max(submission_close_block, ready_block + 150)`, so
+   miners always get at least **150 blocks (~30 min) after both the new base
+   checkpoint is published and pre-signed upload URLs are available**. The
+   extension is logged (`submission window extended for readiness`) and written
+   back to `latest.json`; a validator restart never extends it again. The window
+   advertised when `latest.json` switches to `submission_epoch = E` can therefore
+   be extended later: always read the current `submission_close_block` from
+   `latest.json` rather than assuming `prev_close_block + 150`.
+   **Timely close:** the validator detects the cutoff with a prefix scan of the
+   SN3 channel commitments (seconds per poll, 12 s poll interval), so the window
+   is closed and Epoch `E+1` advertised within about one poll (~1 min) of
+   `submission_close_block`. Commitments count by their on-chain `commit_block`,
+   so a late detection never admits commitments after the cutoff.
+7. **4-epoch submission privacy embargo + 2-step thin-QR SVD blended epoch LoRAs:**
+   As soon as Epoch `e`'s window closes, individual miner LoRA submissions stay
+   **private** in `teutonic-mech1-submissions` for **4 epochs** (only metadata +
+   SHA-256 hashes are written to `published/epoch_{e:04d}/submissions_manifest.json`
+   with `submissions_public: false`, `submissions_public_after_epoch: e + 4`,
+   and `public_url: null`). After 4 epochs (at Epoch `e + 4`), the validator
+   automatically releases those archived submissions to public R2 for delayed audit.
+   Meanwhile, the validator publishes two blended thin-QR SVD epoch LoRAs (rank <= 256,
+   `scale = alpha / r = 1.0`):
+   - `published/epoch_{e:04d}/provisional_lora.safetensors` (`Delta_prov`): published
+     ~2 minutes after window close (right after Stage 1 standalone gate + Stage 2
+     warm-start wave) and advertised on `latest.json` (`provisional_*` fields) so
+     miners can start training immediately (`teutonic-miner sync --include-provisional`).
+   - `published/epoch_{e:04d}/correction_lora.safetensors` (`Delta_corr = SVD(Delta_opt - Delta_prov)`):
+     published at epoch finalization once Stage 2 coordinate descent finds `alpha*`.
+     `W_{e+1} = W_e + Delta_prov + Delta_corr` is applied bit-for-bit before the
+     held-out post-merge gate, and `teutonic-miner sync` replays `blended_loras`
+     automatically (while remaining 100% backward-compatible with historical epochs 1..58). It then runs continuous
+   multi-round coalition + Pure Leave-One-Out (LOO) evaluations across the 30-minute
+   window (~17.5m / 1050s eval budget + merge/reload headroom so `merge_manifest.json` lands before the next 30-minute window closes), sampling fresh non-overlapping
+   eval slices each round and publishing real-time cumulative scores after every round to
+   `published/epoch_{e:04d}/live_scores.json` and `https://teutonic.ai/mech1-dashboard.json`.
+8. **Merge & hourly 10-epoch rolling weights:**
+   Every LoRA with a positive lower confidence bound (`marginal_lcb > 0`) is merged
+   deterministically in FP32 into `epoch_{e+1}`; poisoned, harmful, or non-improving
+   LoRAs (`<= 0`) are dropped automatically. Each epoch publishes winning LoRA deltas
+   (`published/epoch_{e:04d}/uid_{uid:04d}.safetensors`), `merge_manifest.json`, and
+   updated `published/chain_index.json` + `latest.json`, with full 66 GB snapshots
+   every 4 epochs in the background. On-chain `SubtensorModule.set_weights` runs
+   **every hour** (~2 epochs) using the **rolling 10-epoch average** of per-epoch
+   normalized weights (missing an epoch counts as `0`), normalized across positive UIDs.
+
+## 1. Live Sources of Truth
+
+- **Dashboard UI:** https://teutonic.ai
+- **Mechanism 1 Dashboard JSON:** https://teutonic.ai/mech1-dashboard.json
+- **Holdout Benchmarks JSON (monitoring only, 2×/day):** https://teutonic.ai/mech1-benchmarks.json — tracks model progress vs. Epoch 0 genesis baseline on Private Holdout PPL (disjoint post-2025 text, never published), HellaSwag (`acc_norm`, N=1,000), ARC-Challenge (`acc_norm`, full N=1,172), and MMLU 5-shot (`acc`, N=1,140 across 57 subjects), plus UncheatableEval bits per byte (`uncheatable_bpb`: Jellyfish042/UncheatableEval-2026-10, all 7,500 October-2026 documents across 15 categories, scored with the official UncheatableEval conventions — 4,000-token chunks, `add_default_eos` prefix, BPB = total NLL nats / ln 2 / UTF-8 bytes — reported overall and for the Code, Papers, Fiction, Wikipedia, News and Markdown domain groups). The private holdout is shown primarily as bits per byte (`private_ppl.bpb`, perplexity kept as a secondary field). Epoch eval losses on the dashboard are also shown in BPB via https://teutonic.ai/mech1-eval-bpb.json (display only). Monitoring only; never used for miner rewards.
+- **Live Market Feed JSON:** https://teutonic.ai/dashboard.json
+- **Public R2 Model & Mailbox Bucket Base URL:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev
+- **Latest Epoch Pointer:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/latest.json
+- **LoRA-Chain Index:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/chain_index.json
+- **Per-Epoch Submitted LoRAs Manifest (published immediately at eval start):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/submissions_manifest.json
+- **Per-Epoch Real-Time Eval Scores (updated every round):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/live_scores.json
+- **Per-Epoch Merge Manifest & Winning Deltas:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/merge_manifest.json
+- **Per-Epoch Final Eval Results (full reproducible record, written at epoch finalization):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_results.json
+- **Per-Epoch Eval Audit (eval seed, seed block + block hash, per-round eval doc lists):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_audit.json
+- **Per-Epoch Eval Document IDs:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl
+- **Per-Epoch Per-Document Losses (coalition + every LOO, per round and cumulative):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/per_doc_losses.json
+- **Per-Epoch Rolling Weights Snapshot (+ Finney tx hash when set_weights ran):** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/epoch_{e:04d}/weights.json
+- **Mirror of `latest.json`:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/published/latest.json
+- **Per-Epoch Pre-Signed URL Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/manifest.json
+- **Per-Miner Encrypted Pre-Signed URL Mailbox:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/presigned/epoch_{e:04d}/{hotkey}.json
+- **Private Submissions Bucket (no public access):** `teutonic-mech1-submissions` (validator-read-only; miners write solely via their per-epoch pre-signed `PUT` URL)
+- **Genesis `epoch_0000` Manifest:** https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
+- **Dataset Manifest (`teutonic-text`):** https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json
+- **Source Repository:** https://github.com/unarbos/teutonic
+
+## Public Audit Artifacts (every epoch, public R2)
+
+All Mechanism 1 artifacts are public on https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev.
+`latest.json` (mirrored at `published/latest.json`) and `published/chain_index.json`
+carry an `epoch_artifacts` map, and every epoch entry in `chain_index.json` links its
+own artifacts directly.
+
+| When | Artifact | Contents |
+|---|---|---|
+| Eval start + 4 epochs | `published/epoch_{e:04d}/submissions/uid_{uid:04d}.safetensors` | Individual miner LoRAs, held private for 4 epochs then auto-released for delayed audit |
+| Eval start | `published/epoch_{e:04d}/submissions_manifest.json` | Metadata + SHA-256 per submission (`submissions_public: false` until `e + 4`), close_block, base_checkpoint_sha256 |
+| ~2 min after close | `published/epoch_{e:04d}/provisional_lora.safetensors` | Thin-QR SVD blended warm-start LoRA (`Delta_prov`), advertised on `latest.json` for fast training start |
+| Finalization | `published/epoch_{e:04d}/correction_lora.safetensors` | Thin-QR SVD residual error-correction LoRA (`Delta_corr = SVD(Delta_opt - Delta_prov)`) |
+| Eval start | `published/epoch_{e:04d}/eval_audit.json` | start_block, close_block, eval_seed, eval_seed_block, eval_seed_block_hash, seed formula, eval size |
+| After every eval round | `published/epoch_{e:04d}/live_scores.json` | round, docs/tokens evaluated, cumulative coalition loss, per-miner loo_loss, raw_delta, se, t_stat, marginal_lcb, provisional_weight, provisional_merge_weight, projected_merge, solo_loss, solo_delta, solo_passed; plus standalone_gate.base_loss |
+| Finalization | `published/epoch_{e:04d}/eval_results.json` | window, base + next checkpoint sha256, eval seed provenance, rounds completed, docs/tokens, cumulative coalition loss, per-round coalition + LOO metrics, every miner (commit_block, lora_sha256, size_bytes, lora_url, loo_loss, raw_delta, se, t_stat, marginal_lcb, normalized_weight, merged, merge_weight), merged UIDs, merge manifest URL, rolling weights snapshot and Finney weights_tx_hash when set_weights ran in that epoch |
+| Finalization | `published/epoch_{e:04d}/eval_audit.json (final)` | adds eval_docs links per round, per_doc_losses_url, eval_results_url, standalone_gate, and optimal_merge_trace (warm-start candidates + per-sweep (uid, alpha, loss) coordinate-search trace) |
+| Finalization | `published/epoch_{e:04d}/eval_docs/round_{r:02d}.jsonl` | the exact eval documents (doc_id) sampled for each round, in order |
+| Finalization | `published/epoch_{e:04d}/per_doc_losses.json` | per-sequence NLL for the coalition and each leave-one-out pass, per round and cumulative, so LCB/SE/t-stats can be recomputed |
+| Finalization | `published/epoch_{e:04d}/weights.json` | rolling 10-epoch weights computed at that epoch, whether set_weights ran, Finney tx hash + block, full weight-submission history |
+| Finalization | `published/epoch_{e:04d}/merge_manifest.json + published/epoch_{e:04d}/uid_{uid:04d}.safetensors` | merged winners and their merge weights |
+
+Epochs 0-4 were backfilled to this layout (Epochs 0-1 ran before immediate
+submission release and live scores existed).
+
+### Speculative Training & Rebasing During Active Eval
+
+Every submission for Epoch `e+1` is evaluated strictly on the single finalized
+checkpoint `W_{e+1} = W_e + sum_{i in winners(e)} w_i * Delta_i` defined by
+`published/epoch_{e:04d}/merge_manifest.json`. The validator never merges
+dropped (`marginal_lcb <= 0`) LoRAs and never applies validator-side error
+correction.
+
+Because Epoch `e+1`'s 30-minute submission window is already open while Epoch
+`e` evaluates, miners can overlap training with evaluation instead of sitting
+idle:
+
+1. **Discover the active eval** from `latest.json` -> `active_eval`
+   (`epoch`, `submissions_manifest_url`, `live_scores_url`).
+2. **Fetch submitted LoRAs immediately** from
+   `published/epoch_{e:04d}/submissions_manifest.json` (each entry has `uid`,
+   `public_url`, `sha256`, `size_bytes`).
+3. **Merge only projected winners (not all submissions):** Poll
+   `published/epoch_{e:04d}/live_scores.json` after round 0 (~5.5 min) and
+   subsequent rounds. Filter to entries with `projected_merge: true` and merge
+   only those LoRAs onto `W_e` using their `provisional_merge_weight` values
+   (`min(provisional_weight, 1/N)`, where `N` is the screened coalition size) to
+   build a speculative base `W~_{e+1}`, ignoring negative-LOO / poisoned LoRAs.
+4. **Finalize or rebase before window close:** When
+   `published/epoch_{e:04d}/merge_manifest.json` lands (typically ~5 min before
+   Epoch `e+1`'s window closes), compare the finalized `winning_deltas` against
+   what you speculated on:
+   - If the winners and weights match closely, submit your LoRA as-is.
+   - If a speculative LoRA was dropped or weights shifted, swap your local base
+     to the finalized `W_{e+1}` (`teutonic-miner sync`) and run a short local
+     rebase/fine-tune before committing.
+
+## SN3 Emission Split
+
+SN3 subnet emission weights (`SubtensorModule.SubnetEmissionWeights`, order
+burn / recycle / owner / validator / miner) currently allocate **25% to miners**,
+~5.39% to validators, and the remainder (~69.61%) to burn. Check the live value
+on finney before relying on it.
+
+## 2. Genesis Checkpoint & Model Contract
+
+- **Model family:** `teutonic-looped-qwen-35b` (35.015B dense looped transformer)
+- **Genesis epoch:** `epoch_0000` (18 files, 65.23 GiB, 14 safetensors shards;
+  HTTP `Range` resumable)
+- **Genesis canonical `checkpoint_sha256`:**
+  `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`
+- **Tokenizer:** `dendriteholdings/teutonic-II-110B-genesis` pinned at
+  revision `8f971f030f5d801f812540007b396058f69cc08a`
+  (`vocab_size = 152576`, `eos_token_id = 151645`, also bundled inside every
+  epoch checkpoint directory).
+- **LoRA-chain per-epoch publishing (fast sync):** After every epoch closes,
+  the validator publishes ONLY the lightweight winning deltas and exact model
+  weight hash to R2:
+  - Winning deltas: `published/epoch_{e:04d}/uid_{uid:04d}.safetensors`
+  - Merge manifest: `published/epoch_{e:04d}/merge_manifest.json` containing
+    `epoch`, `parent_epoch`, `next_epoch`, `parent_checkpoint_sha256`,
+    `merged_checkpoint_sha256`, ordered `winning_deltas`
+    (`{uid, hotkey, object_key, sha256, weight}`), and `full_snapshot_available`.
+  - Chain index: `published/chain_index.json` listing `current_epoch`,
+    `current_checkpoint_sha256`, `latest_full_snapshot_epoch`, `full_snapshots`,
+    and the ordered chain of epoch `merge_manifest.json` pointers.
+- **Periodic background full-checkpoint snapshots:** Every 4 epochs by default
+  (`--snapshot-every-epochs 4`), the validator spawns a detached background
+  upload of the full 66 GB `checkpoints/mech1/epoch_{e:04d}/` snapshot +
+  `checkpoint_manifest.json` and then marks `full_snapshot_available: true`
+  in `published/chain_index.json` so late-joining miners only replay at most
+  15 epochs of LoRAs.
+
+## 3. Full-Layer Adapter & Ed25519 Pre-Signed Private R2 Submission Contract (Format v2)
+
+- **Adapter type:** `teutonic_full_layer_v2` (`format_version = 2`, single
+  unencrypted `.safetensors` file, ~202 MB for 35B at `r = 16` in bf16
+  (scales ~linearly with rank: ~402 MB at `r = 32`, ~3.2 GB at `r = 256`) —
+  **100.0% parameter coverage**, 381/381 tensors, with `r`, `lora_alpha`, and
+  `format_version` embedded in safetensors header metadata):
+  1. **2D LoRA pairs** (`base_model.model.<mod>.lora_A.weight` `[r, in]` +
+     `lora_B.weight` `[out, r]`, `dW = (alpha / r) * (B @ A)`) on every 2D
+     matrix: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
+     `up_proj`, `down_proj`, `embed_tokens`, `lm_head` (and
+     `reinjection_proj` if present).
+  2. **Direct additive deltas** (`delta.<param_name> = w_trained - w_base`,
+     ~2.25 MB total in bf16) on every non-LoRA parameter: all `RMSNorm`
+     weights (`input_layernorm`, `post_attention_layernorm`,
+     `post_self_attn_layernorm`, `post_mlp_layernorm`, `model.norm`,
+     `model.loop_adaln_norm`), `model.prelude_reinjection_gate`,
+     `model.loop_adaln_scale`, and `model.loop_adaln_shift`.
+- **Rank / Alpha & Effective Norm Caps:** default `r = 16`, `lora_alpha = 32`;
+  any rank `1 <= r <= 256` is accepted (mixed ranks across miners are fine).
+  Max submission size is `4 GiB` (`4294967296` bytes) for the pre-signed PUT
+  upload, the validator download, and adapter validation
+  (validator enforces `1 <= r <= 256`, finite tensors, exact shapes, per-tensor
+  `delta.*` L2 norm `<= 1e4`, per-layer effective LoRA Frobenius norm
+  `||(alpha / r) * (B @ A)||_F <= 1500.0` (`--max-lora-layer-norm`), and total
+  effective adapter Frobenius norm `sqrt(sum ||dW_l||_F^2) <= 2000.0` across
+  all LoRA layers and `delta.*` tensors (`--max-lora-total-norm`), computed
+  exactly via `tr((B^T B)(A A^T))` in float64 without materializing dense
+  matrices).
+- **Pre-eval cancelling-update screen:** Before coalition evaluation starts,
+  the validator computes exact effective parameter-delta inner products across
+  all verified submissions in the epoch, covering **both** 2D LoRA updates
+  (`dW = (alpha / r) * (B @ A)`) and direct additive `delta.*` tensors, and
+  rejects cancelling pairs and minimal 3+-member cancelling groups whose
+  residual energy fraction `||sum(X_i)||² / sum(||X_i||²) <= 0.01` (see
+  Section 4 for full details).
+- **Linear coalition & vLLM dense evaluation:** Coalitions combine linearly
+  (`W_coalition = W_base + sum_i c_i * dW_i`) and are scored directly inside
+  vLLM dense (`enable_lora=False`) via an in-VRAM `collective_rpc`
+  weight-swap worker extension (`--worker-extension-cls
+  teutonic_m1.eval_server.vllm_weight_swap.TeutonicWeightSwapExtension`,
+  `VLLM_SERVER_DEV_MODE=1`), guaranteeing bit-exact parity with GPU FP32
+  checkpoint merging.
+- **Hotkey requirement:** Miners MUST register on SN3 (`netuid=3`) using an
+  **Ed25519** hotkey (canonical SS58 network prefix `42`). The validator
+  converts each registered Ed25519 public key to Curve25519
+  (`VerifyKey.to_curve25519_public_key()`) and seals that miner's per-epoch
+  pre-signed R2 `PUT` URL payload with `nacl.public.SealedBox`.
+- **No LoRA encryption:** Adapters are uploaded **unencrypted** as raw
+  `.safetensors` files. Privacy before epoch cutoff is enforced by the
+  private R2 bucket `teutonic-mech1-submissions` (public `r2.dev` disabled,
+  no custom public domains; only the validator's master R2 S3 credentials can
+  read `submissions/`).
+- **Pre-signed mailbox layout (public R2):**
+  - `presigned/epoch_{epoch:04d}/manifest.json` — lists `epoch`, `cutoff_utc`,
+    `expires_at_utc`, `max_bytes`, and `available_hotkeys`.
+  - `presigned/epoch_{epoch:04d}/{hotkey}.json` — contains `ciphertext_b64`
+    sealing JSON `{put_url, object_key, epoch, uid, hotkey, expires_at, max_bytes, content_type}`.
+  - The validator continuously refreshes pre-signed URLs as new UIDs register
+    or as active URLs approach expiry.
+- **Private submission object key:**
+  `submissions/epoch_{epoch:04d}/uid_{uid:04d}_{hotkey}.safetensors`
+- **On-chain SHA-256 commitment (finney spec 600):**
+  - Pallet / call: `Commitments.set_commitment_to`
+  - Target: `netuid = 3`, `mecid = 0`, `channel = 1` (channel 1 commit-burn curve:
+    `min_burn = 0.001 TAO`, `max_burn = 10 TAO`, `increase_mult = 1.09`
+    (+9% per commitment), `half_life = 150` blocks (the price halves after one
+    30-minute epoch with no commitments). The curve is tuned so the commitment
+    rate converges to ~8 commitments per 30-minute (150-block) epoch: 8 commits
+    per epoch hold the price flat, fewer let it decay, more push it up;
+    channels 2–4 have `min_burn = 0.20 TAO`, `half_life = 32`;
+    channel 0 has `min_burn = 0.95 TAO`)
+  - Compact payload format: `m1:<epoch>:<sha256_hex_64>:<object_key>`
+    (automatically split across up to 3 `Raw128` fields)
+  - Storage read by validator: `Commitments.ChannelCommitmentOf(3, hotkey, channel)`
+  - Validator enforces cutoff ordering (`(block, uid)`), verifies
+    `object_key == submissions/epoch_{epoch:04d}/uid_{uid:04d}_{hotkey}.safetensors`,
+    downloads directly from private `teutonic-mech1-submissions`, and rejects
+    any SHA-256 mismatch.
+
+## 4. Scoring Rule
+
+Mechanism 1 scores screened adapters using **Pure Leave-One-Out (VCG) marginal
+contribution + paired document-level Lower Confidence Bound (LCB) + surplus
+burn to UID 0**:
+
+1. **Full coalition vs. leave-one-out (fixed `1/N` weights):** Score the full
+   epoch coalition `S`, where every screened submission has weight `1/N`
+   (`N` = number of submissions in the LOO coalition, i.e. the
+   screened submissions that passed the standalone gate in item 5), and each leave-one-out model
+   `W_loo(i) = W_base + sum_{j != i} (1/N) * dW_j` on the exact same held-out
+   documents from `teutonic-text`. The remaining `N-1` adapters keep weight
+   `1/N`; they are **not** rescaled to `1/(N-1)`, so a miner's delta reflects
+   removing its own update rather than rescaling everyone else's. When
+   `N = 1`, the leave-one-out model is the bare base checkpoint.
+2. **Paired per-document deltas:**
+   `delta_{i,d} = loss_d(S \ {i}) - loss_d(S)`
+   (cancels document-difficulty variance).
+3. **Document-clustered standard error & LCB gate:**
+   `SE_i = std(delta_{i,:}, ddof=1) / sqrt(N_docs)`
+   `LCB_i = max(0, mean(delta_i) - z * SE_i)`
+4. **Surplus burn to UID 0:**
+   `raw_i = LCB_i / gain_scale`. If `sum(raw_i) < 1`, each miner receives
+   `raw_i` and the unallocated surplus `1 - sum(raw_i)` is burned to
+   **UID 0**. If `sum(raw_i) >= 1`, positive LCBs are normalized
+   proportionally.
+
+5. **Standalone per-file eval gate, applied BEFORE leave-one-out:** On the
+   round-0 eval documents, the validator first evaluates the bare base
+   (`loss(base)`) and each screened submission on its own at
+   `W_solo(i) = W_base + (1/N) * dW_i`, where `N` is the number of screened
+   submissions before this gate. Submission `i` passes only if both means are
+   finite and `solo_loss_i < base_loss`. Every submission that fails
+   (`solo_delta <= 0`) is **dropped from the coalition before** the coalition
+   and leave-one-out passes run, so it cannot inflate a partner's
+   leave-one-out delta (the Epoch 26 cancelling-pair pattern, where a
+   solo-failing `Y - X` stayed in the coalition and made leaving out `Y + X`
+   look valuable). The `M` passing submissions form the LOO coalition with
+   fixed weights `1/M` (coalition and every leave-one-out model); `M = 1`
+   compares against the bare base, and `M = 0` skips coalition/LOO and pays
+   nobody. Solo-failed submissions stay visible with pay weight `0` and
+   their `solo_loss`, `solo_delta` and `solo_passed: false`. A submission's
+   standalone result depends only on its own update and the base, so no other
+   file can knock it out through this gate. The `1 + N` standalone passes are
+   crash-resumable in `eval_jobs` (job types `base` and `solo`). Results are published as `base_loss` under
+   `standalone_gate` plus per-miner `solo_loss`,
+   `solo_delta = base_loss - solo_loss`, and `solo_passed` in
+   `live_scores.json`, `eval_results.json`, and `eval_audit.json`.
+6. **Merge weight bound (`1/N` coalition scale) & post-merge eval gate:**
+   - Incentive pay weights (`normalized_weight`) remain normalized for rolling
+     10-epoch on-chain weights, while each winner's **merge weight** is capped
+     at the coalition evaluation scale: `merge_weight_i = min(pay_weight_i, 1/N)`
+     where `N` is the number of submissions in the LOO coalition (the `M`
+     submissions that passed the standalone gate). This
+     prevents a single winning adapter evaluated at `1/N` from overshooting by
+     `N×` on merge. `merge_manifest.json` records the exact `weight` used for
+     deterministic LoRA-chain replay (alongside `pay_weight`).
+   - Before committing `epoch_{e+1}`, the validator evaluates `loss(base)` and
+     `loss(base + sum_i merge_weight_i * dW_i)` on the exact same round-0 eval
+     documents (reusing the round-0 `base_loss` from the standalone gate, so
+     only the merged candidate is evaluated again). The merge is committed **only if** both losses are finite and
+     `loss(merged) < loss(base)`. Otherwise the merge is skipped cleanly
+     (`merge_skipped: true`, `winning_deltas: []`, `next_checkpoint == base`).
+
+**Pre-eval cancelling-update screening:**
+Before forming the evaluation coalition, the validator screens each verified
+submission's effective update (scaled 2D LoRA products `(alpha / r) * (B @ A)`
+plus direct `delta.*` tensors) for cancelling pairs and minimal 3+-member
+cancelling groups. Excluded submissions are recorded in `validator_state.db`
+and `eval_results.json` and do not enter evaluation or merging (and any stale
+scores from an unscreened retry of the same epoch are zeroed).
+
+- **Cancelling pairs & k-way cancelling groups (residual <= 0.01):** For any
+  group with positive total energy, the residual fraction is
+  `||sum(X_i)||² / sum(||X_i||²)`. A fraction at or below `0.01` qualifies
+  (for example, three updates along the same direction with multipliers +50,
+  −30, and −15 leave a residual of 25/3625 = 0.69%, or a 4-way cancelling
+  simplex whose pairwise cosines are −1/3). The validator excludes matching
+  pairs first, then among the remaining submissions excludes members of
+  qualifying groups of three or more that contain no qualifying proper
+  subset—avoiding rejecting extra UIDs simply because they were added to an
+  already cancelling group. Each rejection records the matching UIDs and
+  residual. The group search reuses the pairwise inner products and stops
+  after 131,072 search nodes per epoch (covering the complete search tree
+  for up to 16 remaining updates; if the budget runs out, the validator logs
+  a warning and applies only confirmed matches).
+- **Scale-aware opposing pairs:** Among submissions kept by the residual
+  pair screen, a pair is also rejected when its effective updates are strongly
+  opposed, `cosine < -0.9`, **and** both updates are large,
+  `min(||X_a||, ||X_b||) >= 25.0`. This catches pairs tuned to sit just above
+  the 1% residual cutoff (Epoch 23 UIDs 685/713 and Epoch 26 UIDs 1171/1173,
+  both cosine -0.99, residual 0.010001). The norm floor keeps small opposing
+  adapters from knocking out a peer. Replayed over Epochs 0-28 it newly
+  rejects only those two attack pairs. Rejections are recorded as
+  `invalid_adapter: opposing large-norm pair with uid=..., cosine=..., residual=...`.
+- Note: the earlier magnitude-blind `-0.5` pairwise cosine screen was removed
+  to eliminate a DoS vector where an attacker submits an arbitrary negative
+  copy of an honest miner. Oversized adapters are rejected at validation by
+  the effective LoRA norm caps (`1500` layer / `2000` total), and any
+  regressing merge is blocked by the post-merge eval gate.
+
+**Game-theoretic properties:**
+- **Exact clones & Sybil copies score 0** (removing one copy leaves the other
+  in `S \ {i}`, so `delta_{i,d} = 0`).
+- **Opposing pairs & k-way cancelling groups are rejected pre-eval** (via the
+  residual-energy screen above, preventing leave-one-out cancellation exploits
+  while avoiding magnitude-blind negative-cosine DoS).
+- **Noisy or poisoned adapters score 0** (fail the `z * SE_i` LCB gate or have
+  negative marginal contribution), making spam strictly negative EV under the
+  commitment burn.
+- **Unique signal wins:** Miners are rewarded for distinct data, optimizers,
+  and hyperparameters that genuinely lower held-out coalition loss.
+
+## 5. Miner & Validator CLI Quickstart
+
+```bash
+# Install with live finney + R2 extras
+pip install -e ".[live]"
+
+# 1. Inspect current epoch, checkpoint SHA-256, and SN3 commit burn price
+teutonic-miner status
+
+# 2. Sync to the latest epoch via LoRA-chain replay (replays only winning LoRAs if you
+#    already have an earlier verified checkpoint locally; otherwise fetches latest full snapshot + replays)
+teutonic-miner sync --dest ./checkpoints/epoch_0001 --workers 4
+# (Or: teutonic-miner download --dest ./checkpoints/epoch_0001 --workers 4)
+
+# 3. Inspect / decrypt your epoch's pre-signed R2 PUT URL with your Ed25519 hotkey

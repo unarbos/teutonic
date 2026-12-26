@@ -1,0 +1,423 @@
+"""Decaying-sum scoring, weight normalization, and single-signer safety guards.
+
+Implements Sections 8 and 11.1 of docs/ASYNC_STREAM_SPEC.md.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import fcntl
+import logging
+import math
+import os
+import socket
+import uuid
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from teutonic_m1.chain.finney import BURN_UID, weights_to_u16
+from teutonic_m1.stream.config import (
+    DEFAULT_CUTOVER_GUARD_BLOCKS,
+    DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_LOOKBACK_HALF_LIVES,
+    DEFAULT_SIGNER_LEASE_TTL_SECONDS,
+    StreamConfig,
+)
+from teutonic_m1.stream.r2_stream import StreamR2Publisher
+from teutonic_m1.stream.state_db import StreamStateDB
+
+logger = logging.getLogger(__name__)
+
+
+class SingleSignerError(RuntimeError):
+    """Raised when a single-signer safety guard refuses live weight submission."""
+
+
+def _parse_utc_ts(ts: Any) -> float:
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    s = str(ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = _dt.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.timestamp()
+
+
+def _utc_now_iso() -> str:
+    return (
+        _dt.datetime.now(_dt.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def compute_decayed_scores(
+    score_rows: Sequence[Mapping[str, Any]],
+    *,
+    now_ts: Optional[float] = None,
+    half_life_hours: float = DEFAULT_HALF_LIFE_HOURS,
+    lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
+    registered_hotkeys: Optional[Mapping[str, int]] = None,
+) -> dict[str, float]:
+    """Compute decaying-sum score S_m(t) = sum(delta_i * 2^{-(t - t_i)/H}) per hotkey.
+
+    - Sum, not average (Sybil-invariant).
+    - Negative delta_i reduce S_m(t).
+    - Deregistered hotkeys are ignored when registered_hotkeys is provided.
+    """
+    if half_life_hours <= 0.0:
+        raise ValueError(f"half_life_hours must be > 0, got {half_life_hours}")
+    h_sec = float(half_life_hours) * 3600.0
+    t_now = float(now_ts) if now_ts is not None else _dt.datetime.now(_dt.timezone.utc).timestamp()
+    max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_sec
+
+    scores: dict[str, float] = {}
+    for row in score_rows:
+        hk = str(row["hotkey"])
+        if registered_hotkeys is not None and hk not in registered_hotkeys:
+            continue
+        delta = float(row["delta_loss"])
+        if not math.isfinite(delta):
+            continue
+        t_i = _parse_utc_ts(row["commit_timestamp_utc"])
+        age = max(0.0, t_now - t_i)
+        if max_age is not None and age > max_age:
+            continue
+        decay = math.pow(2.0, -age / h_sec)
+        scores[hk] = scores.get(hk, 0.0) + delta * decay
+
+    return scores
+
+
+def compute_stream_weights(
+    score_rows: Sequence[Mapping[str, Any]],
+    hotkey_to_uid: Mapping[str, int],
+    *,
+    now_ts: Optional[float] = None,
+    half_life_hours: float = DEFAULT_HALF_LIFE_HOURS,
+    lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
+    burn_uid: int = BURN_UID,
+) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
+    """Compute (decayed_scores_by_hotkey, normalized_weights_by_uid, dests, weights_u16).
+
+    - P_m = max(S_m(t), 0.0)
+    - If sum(P_k) > 0: w_m = P_m / sum(P_k)
+    - Else: normalized_weights={}, dests=[burn_uid], weights_u16=[65535] (100% burn).
+    """
+    decayed = compute_decayed_scores(
+        score_rows,
+        now_ts=now_ts,
+        half_life_hours=half_life_hours,
+        lookback_half_lives=lookback_half_lives,
+        registered_hotkeys=hotkey_to_uid,
+    )
+
+    positives_by_uid: dict[int, float] = {}
+    for hk, s_val in decayed.items():
+        if s_val > 0.0 and hk in hotkey_to_uid:
+            uid = int(hotkey_to_uid[hk])
+            if uid == int(burn_uid):
+                continue
+            positives_by_uid[uid] = positives_by_uid.get(uid, 0.0) + s_val
+
+    total_pos = sum(positives_by_uid.values())
+    if total_pos > 0.0:
+        normalized = {uid: val / total_pos for uid, val in positives_by_uid.items()}
+    else:
+        normalized = {}
+
+    dests, weights_u16 = weights_to_u16(normalized, burn_uid=burn_uid)
+    return decayed, normalized, dests, weights_u16
+
+
+def find_legacy_validator_processes(*, proc_root: Path = Path("/proc"), own_pid: Optional[int] = None) -> list[tuple[int, str]]:
+    """Scan /proc for any running teutonic-validator invoking `run-epoch` or `auto-run`."""
+    if not proc_root.is_dir():
+        return []
+    me = os.getpid() if own_pid is None else int(own_pid)
+    found: list[tuple[int, str]] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        cmdline_path = entry / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p for p in raw.decode("utf-8", errors="ignore").split("\x00") if p]
+        joined = " ".join(parts)
+        if "teutonic-validator" in joined and ("run-epoch" in parts or "auto-run" in parts):
+            found.append((pid, joined))
+    return found
+
+
+class SingleSignerGuard:
+    """Enforces all 5 Section 11.1 single-signer safety guards before live weight submission."""
+
+    def __init__(
+        self,
+        *,
+        lock_path: Path,
+        hotkey_ss58: str,
+        enable_live_weights: bool = False,
+        confirm_cutover: bool = False,
+        cutover_guard_blocks: int = DEFAULT_CUTOVER_GUARD_BLOCKS,
+        force_takeover: bool = False,
+        lease_ttl_seconds: float = DEFAULT_SIGNER_LEASE_TTL_SECONDS,
+        r2_publisher: Optional[StreamR2Publisher] = None,
+        chain_client: Optional[Any] = None,
+        proc_root: Path = Path("/proc"),
+        instance_id: Optional[str] = None,
+    ) -> None:
+        self.lock_path = Path(lock_path)
+        self.hotkey_ss58 = str(hotkey_ss58)
+        self.enable_live_weights = bool(enable_live_weights)
+        self.confirm_cutover = bool(confirm_cutover)
+        self.cutover_guard_blocks = int(cutover_guard_blocks)
+        self.force_takeover = bool(force_takeover)
+        self.lease_ttl_seconds = float(lease_ttl_seconds)
+        self.r2_publisher = r2_publisher
+        self.chain_client = chain_client
+        self.proc_root = proc_root
+        self.instance_id = instance_id or str(uuid.uuid4())
+        self.hostname = socket.gethostname()
+        self.started_at_utc = _utc_now_iso()
+        self._lock_fd: Optional[int] = None
+        self._acquired = False
+
+    def acquire(self) -> None:
+        """Run all 5 single-signer safety checks and acquire exclusive lock + R2 lease."""
+        if not self.enable_live_weights:
+            return
+
+        # 1. Exclusive local file lock (fcntl.flock LOCK_EX | LOCK_NB)
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise SingleSignerError(
+                f"Another validator instance holds the signer lock {self.lock_path}"
+            ) from exc
+        self._lock_fd = fd
+
+        try:
+            # 2. Legacy process check (/proc scan for run-epoch / auto-run)
+            legacy_procs = find_legacy_validator_processes(proc_root=self.proc_root)
+            if legacy_procs:
+                details = "; ".join(f"pid={pid}: {cmd}" for pid, cmd in legacy_procs)
+                raise SingleSignerError(
+                    f"Legacy epoch validator process(es) detected: {details}. "
+                    "Stop the old validator before enabling live weights."
+                )
+
+            # 3. On-chain LastUpdate recency check
+            if self.chain_client is not None and not self.confirm_cutover:
+                last_upd = self.chain_client.get_last_update_block(self.hotkey_ss58)
+                if last_upd is not None and last_upd > 0:
+                    cur_blk = int(self.chain_client.current_block())
+                    age_blocks = cur_blk - int(last_upd)
+                    if age_blocks < self.cutover_guard_blocks:
+                        raise SingleSignerError(
+                            f"Hotkey {self.hotkey_ss58} set weights {age_blocks} blocks ago "
+                            f"(last_update={last_upd}, current={cur_blk}, guard={self.cutover_guard_blocks}). "
+                            "Verify the old validator pod is stopped, then pass --confirm-cutover."
+                        )
+
+            # 4. R2 signer lease check
+            if self.r2_publisher is not None:
+                existing = self.r2_publisher.read_signer_lease()
+                if existing and existing.get("instance_id") != self.instance_id:
+                    hb_str = existing.get("heartbeat_at_utc") or existing.get("started_at_utc")
+                    if hb_str:
+                        age_s = _dt.datetime.now(_dt.timezone.utc).timestamp() - _parse_utc_ts(hb_str)
+                        if age_s < self.lease_ttl_seconds and not self.force_takeover:
+                            raise SingleSignerError(
+                                f"Active R2 signer lease held by host={existing.get('hostname')} "
+                                f"pid={existing.get('pid')} (age={age_s:.0f}s < {self.lease_ttl_seconds:.0f}s). "
+                                "Stop the other validator or pass --force-takeover."
+                            )
+                self.heartbeat()
+
+            self._acquired = True
+        except Exception:
+            self.release()
+            raise
+
+    def heartbeat(self) -> None:
+        """Update R2 signer lease heartbeat."""
+        if not self.enable_live_weights or self.r2_publisher is None:
+            return
+        lease = {
+            "instance_id": self.instance_id,
+            "hostname": self.hostname,
+            "pid": os.getpid(),
+            "hotkey": self.hotkey_ss58,
+            "started_at_utc": self.started_at_utc,
+            "heartbeat_at_utc": _utc_now_iso(),
+        }
+        self.r2_publisher.write_signer_lease(lease)
+
+    def release(self) -> None:
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+        self._acquired = False
+
+
+class StreamWeightSetter:
+    """Computes decaying-sum weights from SQLite scores and submits to finney SN3."""
+
+    def __init__(
+        self,
+        cfg: StreamConfig,
+        db: StreamStateDB,
+        *,
+        chain_client: Optional[Any] = None,
+        keypair: Optional[Any] = None,
+        signer_guard: Optional[SingleSignerGuard] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.db = db
+        self.chain_client = chain_client
+        self.keypair = keypair
+        self.signer_guard = signer_guard
+
+    def compute_current_weights(
+        self,
+        hotkey_to_uid: Mapping[str, int],
+        *,
+        now_ts: Optional[float] = None,
+    ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
+        t_now = float(now_ts) if now_ts is not None else _dt.datetime.now(_dt.timezone.utc).timestamp()
+        cutoff_ts = t_now - float(self.cfg.lookback_half_lives) * float(self.cfg.half_life_hours) * 3600.0
+        cutoff_iso = (
+            _dt.datetime.fromtimestamp(cutoff_ts, tz=_dt.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        rows = self.db.list_scores_with_timestamps(since_commit_utc=cutoff_iso)
+        return compute_stream_weights(
+            rows,
+            hotkey_to_uid,
+            now_ts=t_now,
+            half_life_hours=self.cfg.half_life_hours,
+            lookback_half_lives=self.cfg.lookback_half_lives,
+            burn_uid=self.cfg.burn_uid,
+        )
+
+    def submit_once(
+        self,
+        *,
+        hotkey_to_uid: Optional[Mapping[str, int]] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Compute and submit (or dry-run) weights once, persisting the attempt in SQLite."""
+        if hotkey_to_uid is None:
+            if self.chain_client is None:
+                raise RuntimeError("No hotkey_to_uid or chain_client provided")
+            mg = self.chain_client.fetch_metagraph(force=True)
+            hotkey_to_uid = mg.hotkey_to_uid
+
+        decayed, normalized, dests, weights_u16 = self.compute_current_weights(
+            hotkey_to_uid, now_ts=now_ts
+        )
+
+        dry_run = not self.cfg.enable_live_weights
+        if not dry_run and self.signer_guard is not None:
+            self.signer_guard.heartbeat()
+
+        cur_block: Optional[int] = None
+        if self.chain_client is not None:
+            try:
+                cur_block = int(self.chain_client.current_block())
+            except Exception:  # noqa: BLE001
+                cur_block = None
+
+        if dry_run or self.chain_client is None or self.keypair is None:
+            self.db.record_weight_submission(
+                block_number=cur_block,
+                tx_hash=None,
+                is_success=True,
+                dry_run=True,
+                dests=dests,
+                weights_u16=weights_u16,
+                scores=decayed,
+            )
+            return {
+                "dry_run": True,
+                "is_success": True,
+                "dests": dests,
+                "weights_u16": weights_u16,
+                "normalized_weights": normalized,
+                "decayed_scores": decayed,
+            }
+
+        # Check rate limit before submitting live
+        wait_blocks, earliest_block = self.chain_client.weights_rate_limit_wait_blocks(
+            self.keypair.ss58_address
+        )
+        if wait_blocks > 0:
+            logger.info(
+                "Skipping set_weights: rate-limited for %d more blocks (earliest=%d)",
+                wait_blocks,
+                earliest_block,
+            )
+            return {
+                "dry_run": False,
+                "skipped_rate_limit": True,
+                "wait_blocks": wait_blocks,
+                "earliest_block": earliest_block,
+                "dests": dests,
+                "weights_u16": weights_u16,
+            }
+
+        try:
+            res = self.chain_client.set_normalized_weights(
+                keypair=self.keypair,
+                normalized_weights=normalized,
+                burn_uid=self.cfg.burn_uid,
+                version_key=self.cfg.version_key,
+                use_mechanism_weights=self.cfg.use_mechanism_weights,
+                dry_run=False,
+            )
+            self.db.record_weight_submission(
+                block_number=cur_block,
+                tx_hash=res.get("extrinsic_hash"),
+                is_success=bool(res.get("is_success", False)),
+                dry_run=False,
+                dests=res.get("dests", dests),
+                weights_u16=res.get("weights", weights_u16),
+                scores=decayed,
+                error=res.get("error_message"),
+            )
+            return res
+        except Exception as exc:  # noqa: BLE001
+            self.db.record_weight_submission(
+                block_number=cur_block,
+                tx_hash=None,
+                is_success=False,
+                dry_run=False,
+                dests=dests,
+                weights_u16=weights_u16,
+                scores=decayed,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise

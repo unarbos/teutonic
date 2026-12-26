@@ -1,89 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "teutonic"
+name = "teutonic-m1"
 version = "0.1.0"
-description = "Bittensor SN3 Teutonic control plane and model evaluator."
-readme = "README.md"
-requires-python = ">=3.11"
-license = { text = "MIT" }
-dependencies = []
+description = "Teutonic Mechanism 1 (looped ~35B base, ed25519 pre-signed private R2 submissions, Pure LOO+LCB scoring, finney SN3)"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "torch",
+  "transformers",
+  "safetensors",
+  "peft",
+  "cryptography",
+  "PyNaCl",
+  "requests",
+]
 
 [project.optional-dependencies]
-miner = [
-    "bittensor>=10.3,<11",
-    "boto3",
-    "httpx",
-    "PyNaCl>=1.5,<2",
-]
-validator = [
-    "bittensor>=10.3,<11",
-    "boto3",
-    "httpx",
-    "huggingface-hub>=0.34,<2",
-    "numpy",
-    "psycopg[binary]>=3.2,<3.3",
-    "PyNaCl>=1.5,<2",
-    "jsonschema>=4.22,<5",
-]
-evaluator = [
-    "accelerate",
-    "boto3",
-    "gigatoken==0.11.0",
-    "tiktoken==0.14.0",
-    "huggingface-hub>=0.34,<2",
-    "tokenizers>=0.22,<0.23",
-    "fastapi",
-    "flash-attn-4==4.0.0b28",
-    "httpx",
-    "numpy",
-    "pydantic",
-    "safetensors",
-    "torch",
-    "transformers @ git+https://github.com/tony-dendrite/transformers.git@9e8a1817d44502602b5b50e09b2a5ab0271bdb39",
-    "uvicorn",
-]
-# Install separately from [evaluator]: the GPU worker uses the tested vLLM
-# dependency stack; the control/tokenization environment retains its own pins.
-vllm-worker = [
-    "vllm==0.33.0",
-    "torch==2.14.0",
-    "transformers==5.20.2",
-]
-# Independent Horizon pipeline environment; CUDA 13.2 Torch build required.
-horizon-worker = [
-    "torch==2.15.0",
-    "transformers==5.15.1",
-    "accelerate==1.15.0",
-    "numpy==2.5.4",
-    "safetensors",
-]
-dev = ["pytest", "ruff"]
-
-[project.entry-points."vllm.general_plugins"]
-teutonic_mimo = "teutonic.evaluator.mimo_vllm:register"
+live = ["boto3", "substrate-interface"]
+dev = ["pytest", "boto3", "substrate-interface"]
 
 [project.scripts]
-teutonic-miner = "miner.cli:main"
+teutonic-miner = "teutonic_m1.cli:miner_main"
+teutonic-validator = "teutonic_m1.cli:validator_main"
 
-[project.urls]
-Homepage = "https://teutonic.ai"
-Repository = "https://github.com/unarbos/teutonic"
+[tool.setuptools.packages.find]
+where = ["src"]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
-[tool.hatch.build.targets.wheel]
-packages = ["teutonic", "miner"]
-only-include = [
-    "chain_config.py",
-    "chain.toml",
-    "miner",
-    "teutonic",
-]
-
-[tool.ruff]
-line-length = 100
-target-version = "py311"
+[project.entry-points."vllm.general_plugins"]
+teutonic_looped_qwen = "teutonic_m1.model.vllm_plugin:register_vllm_plugin"

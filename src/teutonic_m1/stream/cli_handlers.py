@@ -1,0 +1,578 @@
+"""CLI subparser registration and handlers for `stream-*` commands."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import torch
+
+from teutonic_m1.dashboard.live import SiteDashboardPublisher
+from teutonic_m1.model.config import get_config
+from teutonic_m1.storage.r2 import (
+    DEFAULT_R2_PUBLIC_URL,
+    R2ArtifactStore,
+    R2Config,
+    R2SubmissionsStore,
+)
+from teutonic_m1.stream.apply_loop import (
+    StreamApplyEngine,
+    init_stream_genesis,
+    recover_master_state,
+)
+from teutonic_m1.stream.chain import StreamChainClient
+from teutonic_m1.stream.config import (
+    DEFAULT_CHECKPOINT_INTERVAL_SECONDS,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_CUTOVER_GUARD_BLOCKS,
+    DEFAULT_DASHBOARD_INTERVAL_SECONDS,
+    DEFAULT_EVAL_SEQ_LEN,
+    DEFAULT_EVAL_SEQS,
+    DEFAULT_FINALITY_LAG_BLOCKS,
+    DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_MINER_INTERVAL_SECONDS,
+    DEFAULT_NORM_CAP_FLOOR,
+    DEFAULT_NORM_CAP_RATIO,
+    DEFAULT_NUM_SCORERS,
+    DEFAULT_PRESIGNED_REFRESH_SECONDS,
+    DEFAULT_SEED_DELAY_BLOCKS,
+    DEFAULT_TOP_K,
+    DEFAULT_WEIGHTS_INTERVAL_SECONDS,
+    GENESIS_CHECKPOINT_PREFIX,
+    GENESIS_CHECKPOINT_SHA256,
+    StreamConfig,
+)
+from teutonic_m1.stream.dashboard import StreamDashboardPublisher
+from teutonic_m1.stream.master import load_safetensors_as_fp32
+from teutonic_m1.stream.miner import StreamMiner
+from teutonic_m1.stream.r2_stream import StreamR2Client, StreamR2Publisher
+from teutonic_m1.stream.scorer import StreamScorerWorker
+from teutonic_m1.stream.state_db import StreamStateDB
+from teutonic_m1.stream.weights import SingleSignerGuard, StreamWeightSetter
+from teutonic_m1.stream.wire import build_canonical_schema, encode_sparse_delta
+
+logger = logging.getLogger(__name__)
+
+
+def _build_r2_publisher(args: argparse.Namespace) -> Optional[StreamR2Publisher]:
+    pub_store: Optional[R2ArtifactStore] = None
+    sub_store: Optional[R2SubmissionsStore] = None
+    r2_env = getattr(args, "r2_env", None)
+    sub_env = getattr(args, "submissions_r2_env", None)
+
+    pub_cfg = R2Config.from_env(r2_env)
+    if pub_cfg.endpoint_url and pub_cfg.access_key_id and pub_cfg.secret_access_key:
+        pub_store = R2ArtifactStore(pub_cfg)
+
+    sub_cfg = R2Config.from_submissions_env(sub_env or r2_env)
+    if sub_cfg.endpoint_url and sub_cfg.access_key_id and sub_cfg.secret_access_key:
+        sub_store = R2SubmissionsStore(sub_cfg)
+
+    if pub_store is None and sub_store is None:
+        return None
+    return StreamR2Publisher(public_store=pub_store, submissions_store=sub_store)
+
+
+# ---------------------------------------------------------------------------
+# Miner `stream-*` subcommands
+# ---------------------------------------------------------------------------
+
+def register_miner_stream_subparsers(sub: Any) -> None:
+    p_sync = sub.add_parser(
+        "stream-sync",
+        help="Sync local checkpoint + replay stream/log.jsonl to current head",
+    )
+    p_sync.add_argument("--work-dir", type=Path, default=Path("./stream_miner_work"))
+    p_sync.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_sync.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_sync.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+
+    p_run = sub.add_parser(
+        "stream-run",
+        help="Run the continuous async streaming reference miner loop",
+    )
+    p_run.add_argument("--work-dir", type=Path, default=Path("./stream_miner_work"))
+    p_run.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_run.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_run.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_run.add_argument("--uid", type=int, default=None)
+    p_run.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
+    p_run.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
+    p_run.add_argument("--commit-key-uri", default=None, help="Optional coldkey/funding URI for set_commitment_to")
+    p_run.add_argument("--commit-keyfile", default=None, help="Optional coldkey/funding keyfile for set_commitment_to")
+    p_run.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p_run.add_argument("--lr", type=float, default=1e-4)
+    p_run.add_argument("--weight-decay", type=float, default=0.01)
+    p_run.add_argument("--local-steps", type=int, default=8)
+    p_run.add_argument("--seq-len", type=int, default=DEFAULT_EVAL_SEQ_LEN)
+    p_run.add_argument("--batch-size", type=int, default=1)
+    p_run.add_argument("--gradient-checkpointing", action="store_true")
+    p_run.add_argument("--max-burn-tao", type=float, default=0.25)
+    p_run.add_argument("--min-interval-seconds", type=float, default=DEFAULT_MINER_INTERVAL_SECONDS)
+    p_run.add_argument("--max-rounds", type=int, default=None)
+    p_run.add_argument("--offline", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true")
+
+    p_enc = sub.add_parser(
+        "stream-encode",
+        help="Encode a delta checkpoint directory (or trained - base) into a .teu sparse delta file",
+    )
+    p_enc.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_enc.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_enc.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_enc.add_argument("--delta-dir", type=Path, default=None, help="Safetensors dir containing delta tensors directly")
+    p_enc.add_argument("--base-dir", type=Path, default=None, help="Base checkpoint dir (for trained - base)")
+    p_enc.add_argument("--trained-dir", type=Path, default=None, help="Trained checkpoint dir (for trained - base)")
+    p_enc.add_argument("--base-head-seq", type=int, default=0)
+    p_enc.add_argument("--out", type=Path, required=True, help="Output .teu file path")
+
+
+def handle_miner_stream_cmd(
+    args: argparse.Namespace,
+    *,
+    load_keypair_fn: Callable[..., Any],
+    load_ed25519_fn: Callable[..., Any],
+) -> Optional[int]:
+    if args.cmd == "stream-sync":
+        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
+        miner = StreamMiner(
+            work_dir=args.work_dir,
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            r2_client=r2_client,
+        )
+        master = miner.sync_from_r2()
+        print(
+            json.dumps(
+                {
+                    "head_seq": master.head_seq,
+                    "head_hash": master.head_hash,
+                    "work_dir": str(args.work_dir.resolve()),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.cmd == "stream-encode":
+        model_cfg = get_config(args.scale)
+        if args.delta_dir is not None:
+            delta_state = load_safetensors_as_fp32(args.delta_dir, model_cfg)
+        elif args.base_dir is not None and args.trained_dir is not None:
+            base_state = load_safetensors_as_fp32(args.base_dir, model_cfg)
+            trained_state = load_safetensors_as_fp32(args.trained_dir, model_cfg)
+            delta_state = {name: trained_state[name] - base_state[name] for name in base_state}
+            del base_state, trained_state
+        else:
+            raise SystemExit("Provide either --delta-dir OR both --base-dir and --trained-dir")
+
+        sha_hex, _ = encode_sparse_delta(
+            delta_state,
+            model_cfg,
+            args.out,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            base_head_seq=args.base_head_seq,
+            return_reconstructed=False,
+        )
+        schema = build_canonical_schema(model_cfg, chunk_size=args.chunk_size, k=args.k)
+        print(
+            json.dumps(
+                {
+                    "out": str(args.out.resolve()),
+                    "sha256": sha_hex,
+                    "bytes": args.out.stat().st_size,
+                    "expected_bytes": schema.expected_file_size,
+                    "base_head_seq": args.base_head_seq,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.cmd == "stream-run":
+        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
+        chain_client = StreamChainClient(
+            ws_url=args.ws_url,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+        )
+        kp = load_keypair_fn(args.key_uri, args.keyfile, ed25519=True) if (args.key_uri or args.keyfile) else None
+        commit_kp = (
+            load_keypair_fn(args.commit_key_uri, args.commit_keyfile, ed25519=False)
+            if (args.commit_key_uri or args.commit_keyfile)
+            else None
+        )
+        ed_key = load_ed25519_fn(args.key_uri, args.keyfile) if (args.key_uri or args.keyfile) else None
+        miner = StreamMiner(
+            work_dir=args.work_dir,
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            r2_client=r2_client,
+            chain_client=chain_client,
+            keypair=kp,
+            commit_keypair=commit_kp,
+            ed25519_key=ed_key,
+            uid=args.uid,
+            device=args.device,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            local_steps=args.local_steps,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            gradient_checkpointing=args.gradient_checkpointing,
+            max_burn_tao=args.max_burn_tao,
+            min_interval_seconds=args.min_interval_seconds,
+            offline=args.offline,
+        )
+        try:
+            miner.run_loop(max_rounds=args.max_rounds, dry_run=args.dry_run)
+        finally:
+            chain_client.close()
+        return 0
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Validator `stream-*` subcommands
+# ---------------------------------------------------------------------------
+
+def register_validator_stream_subparsers(sub: Any) -> None:
+    p_gen = sub.add_parser(
+        "stream-init-genesis",
+        help="Bootstrap seq=0 genesis checkpoint, SQLite state DB, and stream/log.jsonl",
+    )
+    p_gen.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_gen.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_gen.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_gen.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_gen.add_argument("--genesis-dir", type=Path, default=None, help="Local Epoch 0 checkpoint directory")
+    p_gen.add_argument("--genesis-prefix", default=GENESIS_CHECKPOINT_PREFIX)
+    p_gen.add_argument("--expected-sha256", default=None, help="Optional expected checkpoint_sha256 to verify")
+    p_gen.add_argument("--start-block", type=int, default=None, help="Initial last_scanned_block")
+    p_gen.add_argument("--offline", action="store_true")
+    p_gen.add_argument("--seed", type=int, default=0)
+
+    p_run = sub.add_parser(
+        "stream-run",
+        help="Run the async streaming validator (watcher, prefetcher, applier, checkpoints, weights, dashboard)",
+    )
+    p_run.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_run.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_run.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_run.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_run.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
+    p_run.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
+    p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
+    p_run.add_argument("--checkpoint-max-updates", type=int, default=None)
+    p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
+    p_run.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
+    p_run.add_argument("--finality-lag-blocks", type=int, default=DEFAULT_FINALITY_LAG_BLOCKS)
+    p_run.add_argument("--presigned-refresh-seconds", type=float, default=DEFAULT_PRESIGNED_REFRESH_SECONDS)
+    p_run.add_argument("--dashboard-interval-seconds", type=float, default=DEFAULT_DASHBOARD_INTERVAL_SECONDS)
+    p_run.add_argument("--weights-interval-seconds", type=float, default=DEFAULT_WEIGHTS_INTERVAL_SECONDS)
+    p_run.add_argument("--mechanism-weights", action="store_true")
+    p_run.add_argument("--version-key", type=int, default=1)
+    p_run.add_argument("--key-uri", default=None, help="Validator hotkey seed/mnemonic/URI")
+    p_run.add_argument("--keyfile", default=None, help="Validator hotkey JSON keyfile")
+    p_run.add_argument("--enable-live-weights", action="store_true", help="Explicitly opt-in to live set_weights")
+    p_run.add_argument("--confirm-cutover", action="store_true", help="Confirm old validator is stopped")
+    p_run.add_argument("--cutover-guard-blocks", type=int, default=DEFAULT_CUTOVER_GUARD_BLOCKS)
+    p_run.add_argument("--force-takeover", action="store_true", help="Force takeover of active R2 signer lease")
+    p_run.add_argument("--spawn-scorers", action="store_true", help="Spawn detached stream-scorer subprocesses")
+    p_run.add_argument("--fp32-on-cpu", action=argparse.BooleanOptionalAction, default=True)
+    p_run.add_argument("--poll-seconds", type=float, default=3.0)
+
+    p_sc = sub.add_parser(
+        "stream-scorer",
+        help="Run one detached GPU scorer worker for partition gpu_id of num_scorers",
+    )
+    p_sc.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_sc.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_sc.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_sc.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_sc.add_argument("--gpu-id", type=int, required=True)
+    p_sc.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
+    p_sc.add_argument("--seed-delay-blocks", type=int, default=DEFAULT_SEED_DELAY_BLOCKS)
+    p_sc.add_argument("--eval-seqs", type=int, default=DEFAULT_EVAL_SEQS)
+    p_sc.add_argument("--eval-seq-len", type=int, default=DEFAULT_EVAL_SEQ_LEN)
+    p_sc.add_argument("--eval-batch-size", type=int, default=1)
+    p_sc.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p_sc.add_argument("--fp32-on-cpu", action=argparse.BooleanOptionalAction, default=False)
+    p_sc.add_argument("--offline", action="store_true")
+    p_sc.add_argument("--poll-seconds", type=float, default=2.0)
+
+
+def handle_validator_stream_cmd(
+    args: argparse.Namespace,
+    *,
+    load_keypair_fn: Callable[..., Any],
+) -> Optional[int]:
+    if args.cmd == "stream-init-genesis":
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            genesis_checkpoint_prefix=args.genesis_prefix,
+            genesis_checkpoint_sha256=args.expected_sha256 or GENESIS_CHECKPOINT_SHA256,
+        )
+        r2_pub = _build_r2_publisher(args)
+        genesis = init_stream_genesis(
+            cfg,
+            genesis_checkpoint_dir=args.genesis_dir,
+            expected_checkpoint_sha256=args.expected_sha256,
+            start_block=args.start_block,
+            r2_publisher=r2_pub,
+            offline=args.offline,
+            seed=args.seed,
+        )
+        print(json.dumps(genesis, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "stream-scorer":
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            num_scorers=args.num_scorers,
+            seed_delay_blocks=args.seed_delay_blocks,
+            eval_seqs=args.eval_seqs,
+            eval_seq_len=args.eval_seq_len,
+            fp32_on_cpu=args.fp32_on_cpu,
+        )
+        r2_pub = _build_r2_publisher(args)
+        chain_client = None if args.offline else StreamChainClient(
+            ws_url=args.ws_url,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+        )
+        with StreamStateDB(cfg.state_db_path) as db:
+            worker = StreamScorerWorker(
+                cfg,
+                db,
+                gpu_id=args.gpu_id,
+                num_scorers=args.num_scorers,
+                chain_client=chain_client,
+                r2_publisher=r2_pub,
+                offline=args.offline,
+                device=args.device,
+                eval_batch_size=args.eval_batch_size,
+            )
+            try:
+                worker.run_forever(poll_interval_seconds=args.poll_seconds)
+            finally:
+                if chain_client is not None:
+                    chain_client.close()
+        return 0
+
+    if args.cmd == "stream-run":
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            norm_cap_ratio=args.norm_cap_ratio,
+            norm_cap_floor=args.norm_cap_floor,
+            checkpoint_interval_seconds=args.checkpoint_interval_seconds,
+            checkpoint_max_updates=args.checkpoint_max_updates,
+            half_life_hours=args.half_life_hours,
+            num_scorers=args.num_scorers,
+            finality_lag_blocks=args.finality_lag_blocks,
+            presigned_refresh_seconds=args.presigned_refresh_seconds,
+            dashboard_interval_seconds=args.dashboard_interval_seconds,
+            weights_interval_seconds=args.weights_interval_seconds,
+            use_mechanism_weights=args.mechanism_weights,
+            version_key=args.version_key,
+            enable_live_weights=args.enable_live_weights,
+            confirm_cutover=args.confirm_cutover,
+            cutover_guard_blocks=args.cutover_guard_blocks,
+            force_takeover=args.force_takeover,
+            fp32_on_cpu=args.fp32_on_cpu,
+        )
+        cfg.ensure_dirs()
+        r2_pub = _build_r2_publisher(args)
+        chain_client = StreamChainClient(
+            ws_url=args.ws_url,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+        )
+        kp = load_keypair_fn(args.key_uri, args.keyfile, ed25519=False) if (args.key_uri or args.keyfile) else None
+        hotkey_ss58 = kp.ss58_address if kp is not None else ""
+
+        guard = SingleSignerGuard(
+            lock_path=cfg.signer_lock_path,
+            hotkey_ss58=hotkey_ss58,
+            enable_live_weights=cfg.enable_live_weights,
+            confirm_cutover=cfg.confirm_cutover,
+            cutover_guard_blocks=cfg.cutover_guard_blocks,
+            force_takeover=cfg.force_takeover,
+            lease_ttl_seconds=cfg.signer_lease_ttl_seconds,
+            r2_publisher=r2_pub,
+            chain_client=chain_client,
+        )
+        guard.acquire()
+
+        site_pub = SiteDashboardPublisher.from_env(
+            getattr(args, "site_r2_env", None),
+            local_copy=cfg.work_dir / "mech1-dashboard.json",
+        )
+        scorer_procs: list[subprocess.Popen] = []
+
+        try:
+            with StreamStateDB(cfg.state_db_path) as db:
+                master = recover_master_state(cfg, db, device="cpu")
+                engine = StreamApplyEngine(
+                    cfg, db, master, r2_publisher=r2_pub, chain_client=chain_client
+                )
+                weight_setter = StreamWeightSetter(
+                    cfg, db, chain_client=chain_client, keypair=kp, signer_guard=guard
+                )
+                dash_pub = StreamDashboardPublisher(site_pub, cfg, db)
+                schema = build_canonical_schema(
+                    get_config(cfg.model_scale), chunk_size=cfg.chunk_size, k=cfg.k
+                )
+
+                if args.spawn_scorers:
+                    for g in range(cfg.num_scorers):
+                        env = dict(os.environ)
+                        env["CUDA_VISIBLE_DEVICES"] = str(g)
+                        cmd = [
+                            sys.executable,
+                            "-c",
+                            "import sys; from teutonic_m1.cli import validator_main; sys.exit(validator_main())",
+                            "--ws-url",
+                            str(args.ws_url),
+                            "--netuid",
+                            str(args.netuid),
+                            "--mecid",
+                            str(args.mecid),
+                            "--channel",
+                            str(args.channel),
+                        ]
+                        if getattr(args, "r2_env", None):
+                            cmd.extend(["--r2-env", str(args.r2_env)])
+                        if getattr(args, "submissions_r2_env", None):
+                            cmd.extend(["--submissions-r2-env", str(args.submissions_r2_env)])
+                        cmd.extend([
+                            "stream-scorer",
+                            "--work-dir",
+                            str(cfg.work_dir),
+                            "--scale",
+                            cfg.model_scale,
+                            "--chunk-size",
+                            str(cfg.chunk_size),
+                            "--k",
+                            str(cfg.k),
+                            "--gpu-id",
+                            str(g),
+                            "--num-scorers",
+                            str(cfg.num_scorers),
+                            "--device",
+                            "cuda" if torch.cuda.is_available() else "cpu",
+                            "--no-fp32-on-cpu",
+                        ])
+                        scorer_procs.append(subprocess.Popen(cmd, env=env))
+
+                last_presigned_t = 0.0
+                last_dash_t = 0.0
+                last_weights_t = 0.0
+                stop_event = threading.Event()
+
+                try:
+                    while not stop_event.is_set():
+                        now_m = time.monotonic()
+
+                        # 1. Refresh rolling presigned URLs every 15m
+                        if r2_pub is not None and (now_m - last_presigned_t) >= cfg.presigned_refresh_seconds:
+                            try:
+                                mg = chain_client.fetch_metagraph(force=True)
+                                r2_pub.publish_presigned_manifest(
+                                    mg.hotkeys,
+                                    slots_per_uid=cfg.presigned_slots_per_uid,
+                                    ttl_seconds=cfg.presigned_ttl_seconds,
+                                    max_bytes=schema.expected_file_size,
+                                )
+                                last_presigned_t = now_m
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("Presigned manifest refresh failed: %s", exc)
+
+                        # 2. Chain scan + parallel prefetch + serial apply
+                        try:
+                            engine.step_once(wait_prefetch=False)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Apply loop step error: %s", exc)
+
+                        # 3. Periodic weight setting
+                        if (now_m - last_weights_t) >= cfg.weights_interval_seconds:
+                            try:
+                                weight_setter.submit_once()
+                                last_weights_t = now_m
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("Weight submission error: %s", exc)
+
+                        # 4. Periodic schema-v3 dashboard publish (every 15s)
+                        if (now_m - last_dash_t) >= cfg.dashboard_interval_seconds:
+                            try:
+                                mg = chain_client.fetch_metagraph()
+                                burn = chain_client.fetch_commit_burn_config()
+                                next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
+                                    seconds=max(0.0, cfg.weights_interval_seconds - (now_m - last_weights_t))
+                                )
+                                dash_pub.publish_once(
+                                    hotkey_to_uid=mg.hotkey_to_uid,
+                                    current_block=mg.block,
+                                    commit_burn_tao=burn.burn_tao,
+                                    next_weights_due_utc=next_due_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                                )
+                                guard.heartbeat()
+                                last_dash_t = now_m
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("Dashboard publish error: %s", exc)
+
+                        time.sleep(args.poll_seconds)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    engine.shutdown(wait=True)
+        finally:
+            for p in scorer_procs:
+                try:
+                    p.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+            guard.release()
+            chain_client.close()
+        return 0
+
+    return None
