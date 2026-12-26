@@ -42,7 +42,7 @@ TEU2_MAX_WINDOW_BYTES = 128 * 1024 * 1024  # 128 MiB (windowLog <= 27)
 DEFAULT_MAX_UPDATE_BYTES = 3840 * 1024 * 1024  # 3840 MiB = 4,026,531,840 bytes (10x the original 384 MiB)
 DEFAULT_MAX_DECOMPRESSED_BYTES_CAP = 20 * 1024 * 1024 * 1024  # 20 GiB (10x the original 2 GiB)
 DEFAULT_MAX_TOTAL_ENTRIES = 8_053_063_680  # 2 * 3840 MiB (supports dense int4 5B-param fragments)
-DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
+DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB: dense single-fragment patches (up to ~4.8B params x 12 B) must fit so backward king seeks use cached undo instead of reloading the checkpoint
 DEFAULT_TEU2_DTYPE = "auto"
 DEFAULT_ZSTD_LEVEL = 3
 DEFAULT_TEU2_SCALE_BLOCK = 4096
