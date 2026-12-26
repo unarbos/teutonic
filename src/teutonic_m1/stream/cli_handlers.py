@@ -869,17 +869,12 @@ def handle_validator_stream_cmd(
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("Presigned manifest refresh failed: %s", exc)
 
-                        # 2. Chain scan + parallel prefetch + serial apply
-                        applied_batch: list[dict[str, Any]] = []
-                        try:
-                            applied_batch = engine.step_once(wait_prefetch=False)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.exception("Apply loop step error: %s", exc)
-
-                        # 3. Tempo-integrated weight accumulation & close-aligned submission
+                        # 2. Tempo-integrated weight accumulation & close-aligned submission
+                        # Run BEFORE applying backlog updates so missed/closing tempo windows
+                        # and dashboard updates are never starved by queued dense updates.
                         cur_watermark = db.get_scores_watermark()
                         should_tick_weights = (
-                            bool(applied_batch)
+                            last_tempo_status is None
                             or cur_watermark != last_scores_watermark
                             or (now_m - last_accum_t) >= cfg.weights_accum_interval_seconds
                             or (
@@ -904,6 +899,14 @@ def handle_validator_stream_cmd(
                             except Exception as exc:  # noqa: BLE001
                                 last_weights_retry_t = now_m
                                 logger.warning("Tempo weight step error: %s", exc)
+
+                        # 3. Chain scan + parallel prefetch + serial apply (at most 1 update per tick
+                        # so weights, chain scan, and dashboard publish run between every update)
+                        applied_batch: list[dict[str, Any]] = []
+                        try:
+                            applied_batch = engine.step_once(wait_prefetch=False, max_apply=1)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Apply loop step error: %s", exc)
 
                         # 4. Periodic schema-v3 dashboard publish (non-blocking, every 15s)
                         if (now_m - last_dash_t) >= cfg.dashboard_interval_seconds and (
@@ -1305,3 +1308,4 @@ def handle_validator_stream_cmd(
         return 0
 
     return None
+

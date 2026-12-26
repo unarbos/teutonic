@@ -1051,12 +1051,16 @@ class StreamApplyEngine:
             )
             return entry
 
-    def step_once(self, *, wait_prefetch: bool = False) -> list[dict[str, Any]]:
-        """Run one scan -> prefetch -> drain-ready-updates cycle."""
+    def step_once(
+        self, *, wait_prefetch: bool = False, max_apply: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        """Run one scan -> prefetch -> apply cycle (optionally bounded to max_apply updates)."""
         self.scan_chain_once()
         self.dispatch_prefetch(wait=wait_prefetch)
         applied: list[dict[str, Any]] = []
         while True:
+            if max_apply is not None and len(applied) >= int(max_apply):
+                break
             entry = self.apply_next_ready()
             if entry is None:
                 break
