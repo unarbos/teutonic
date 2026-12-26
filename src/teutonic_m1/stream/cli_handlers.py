@@ -53,7 +53,10 @@ from teutonic_m1.stream.config import (
     DEFAULT_SEED_DELAY_BLOCKS,
     DEFAULT_TEU2_DTYPE,
     DEFAULT_TOP_K,
+    DEFAULT_WEIGHTS_ACCUM_INTERVAL_SECONDS,
+    DEFAULT_WEIGHTS_CLOSE_MARGIN_BLOCKS,
     DEFAULT_WEIGHTS_INTERVAL_SECONDS,
+    DEFAULT_WEIGHTS_RETRY_SECONDS,
     DEFAULT_ZSTD_LEVEL,
     GENESIS_CHECKPOINT_PREFIX,
     GENESIS_CHECKPOINT_SHA256,
@@ -252,8 +255,7 @@ def handle_miner_stream_cmd(
         return 0
 
     if args.cmd == "stream-run":
-        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL            eval_pool_dir=args.eval_pool_dir,
-        ))
+        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
         chain_client = StreamChainClient(
             ws_url=args.ws_url,
             netuid=args.netuid,
@@ -346,6 +348,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--presigned-refresh-seconds", type=float, default=DEFAULT_PRESIGNED_REFRESH_SECONDS)
     p_run.add_argument("--dashboard-interval-seconds", type=float, default=DEFAULT_DASHBOARD_INTERVAL_SECONDS)
     p_run.add_argument("--weights-interval-seconds", type=float, default=DEFAULT_WEIGHTS_INTERVAL_SECONDS)
+    p_run.add_argument("--weights-close-margin-blocks", type=int, default=DEFAULT_WEIGHTS_CLOSE_MARGIN_BLOCKS, help="Submit tempo-integrated weights this many blocks before tempo close")
     p_run.add_argument("--mechanism-weights", action="store_true")
     p_run.add_argument("--version-key", type=int, default=1)
     p_run.add_argument("--key-uri", default=None, help="Validator hotkey seed/mnemonic/URI")
@@ -529,6 +532,7 @@ def handle_validator_stream_cmd(
             presigned_refresh_seconds=args.presigned_refresh_seconds,
             dashboard_interval_seconds=args.dashboard_interval_seconds,
             weights_interval_seconds=args.weights_interval_seconds,
+            weights_close_margin_blocks=args.weights_close_margin_blocks,
             use_mechanism_weights=args.mechanism_weights,
             version_key=args.version_key,
             enable_live_weights=args.enable_live_weights,
@@ -536,6 +540,7 @@ def handle_validator_stream_cmd(
             cutover_guard_blocks=args.cutover_guard_blocks,
             force_takeover=args.force_takeover,
             fp32_on_cpu=args.fp32_on_cpu,
+            eval_pool_dir=args.eval_pool_dir,
         )
         cfg.ensure_dirs()
         r2_pub = _build_r2_publisher(args)
@@ -645,7 +650,10 @@ def handle_validator_stream_cmd(
 
                 last_presigned_t = 0.0
                 last_dash_t = 0.0
-                last_weights_t = 0.0
+                last_accum_t = 0.0
+                last_weights_retry_t = 0.0
+                last_scores_watermark = None
+                last_tempo_status = None
                 stop_event = threading.Event()
                 dash_pool = concurrent.futures.ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="dash-publish"
@@ -691,14 +699,34 @@ def handle_validator_stream_cmd(
                         except Exception as exc:  # noqa: BLE001
                             logger.exception("Apply loop step error: %s", exc)
 
-                        # 3. Periodic weight setting
-                        if (now_m - last_weights_t) >= cfg.weights_interval_seconds:
+                        # 3. Tempo-integrated weight accumulation & close-aligned submission
+                        cur_watermark = db.get_scores_watermark()
+                        should_tick_weights = (
+                            bool(applied_batch)
+                            or cur_watermark != last_scores_watermark
+                            or (now_m - last_accum_t) >= cfg.weights_accum_interval_seconds
+                            or (
+                                last_tempo_status is not None
+                                and last_tempo_status.blocks_until_next_epoch <= cfg.weights_close_margin_blocks
+                                and (now_m - last_weights_retry_t) >= DEFAULT_WEIGHTS_RETRY_SECONDS
+                            )
+                        )
+                        if should_tick_weights:
                             try:
-                                wres = weight_setter.submit_once()
-                                if not (isinstance(wres, dict) and wres.get("skipped_rate_limit")):
-                                    last_weights_t = now_m
+                                wres = weight_setter.step_tempo_weights(r2_publisher=r2_pub)
+                                last_accum_t = now_m
+                                last_scores_watermark = cur_watermark
+                                if isinstance(wres, dict) and wres.get("tempo_status") is not None:
+                                    last_tempo_status = wres["tempo_status"]
+                                if isinstance(wres, dict) and (
+                                    wres.get("submitted")
+                                    or wres.get("skipped_rate_limit")
+                                    or wres.get("is_success") is False
+                                ):
+                                    last_weights_retry_t = now_m
                             except Exception as exc:  # noqa: BLE001
-                                logger.warning("Weight submission error: %s", exc)
+                                last_weights_retry_t = now_m
+                                logger.warning("Tempo weight step error: %s", exc)
 
                         # 4. Periodic schema-v3 dashboard publish (non-blocking, every 15s)
                         if (now_m - last_dash_t) >= cfg.dashboard_interval_seconds and (
@@ -709,9 +737,22 @@ def handle_validator_stream_cmd(
                                 now_blk = int(chain_client.current_block())
                                 burn = chain_client.fetch_commit_burn_config()
                                 live_burn_tao = float(burn.live_burn_tao(now_blk))
-                                next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
-                                    seconds=max(0.0, cfg.weights_interval_seconds - (now_m - last_weights_t))
-                                )
+                                win_now = db.get_latest_weight_window()
+                                if last_tempo_status is not None and last_tempo_status.tempo > 0:
+                                    rem_blks = max(0, last_tempo_status.next_epoch_block - now_blk)
+                                    if win_now is not None and win_now["submitted_block"] is not None:
+                                        blks_to_submit = rem_blks + max(
+                                            0, last_tempo_status.tempo - cfg.weights_close_margin_blocks
+                                        )
+                                    else:
+                                        blks_to_submit = max(0, rem_blks - cfg.weights_close_margin_blocks)
+                                    next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
+                                        seconds=blks_to_submit * 12.0
+                                    )
+                                else:
+                                    next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
+                                        seconds=float(cfg.weights_interval_seconds)
+                                    )
                                 dash_future = dash_pool.submit(
                                     _publish_dash_bg,
                                     dict(mg.hotkey_to_uid),

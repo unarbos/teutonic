@@ -49,6 +49,7 @@ STREAM_SCORE_BATCHES_KEY = "stream/score_batches.jsonl"
 STREAM_SKIPS_KEY = "stream/skips.jsonl"
 STREAM_LATEST_CHECKPOINT_KEY = "stream/checkpoints/latest.json"
 STREAM_SIGNER_LEASE_KEY = "stream/signer_lease.json"
+STREAM_WEIGHTS_WINDOW_KEY = "stream/weights_window.json"
 
 
 def _utc_now() -> _dt.datetime:
@@ -424,6 +425,15 @@ class StreamR2Publisher:
         self.public_store.upload_json(
             STREAM_SIGNER_LEASE_KEY,
             dict(lease),
+            cache_control="no-cache, must-revalidate",
+        )
+
+    def publish_weights_window(self, payload: Mapping[str, Any]) -> None:
+        if self.public_store is None:
+            return
+        self.public_store.upload_json(
+            STREAM_WEIGHTS_WINDOW_KEY,
+            dict(payload),
             cache_control="no-cache, must-revalidate",
         )
 

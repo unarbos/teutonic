@@ -238,6 +238,7 @@ Module: `src/teutonic_m1/stream/r2_stream.py` (extends `teutonic_m1.storage.r2`)
 | `teutonic-mech1` | `stream/scores.jsonl` | Scorers (as scored/refined) | Latest aggregated paired evaluation score `Δ_i` per `seq` (one line per seq) |
 | `teutonic-mech1` | `stream/score_batches.jsonl` | Scorers (as scored/refined) | Append-only JSONL of every per-batch evaluation `(seq, batch_idx)` for full reproducibility |
 | `teutonic-mech1` | `stream/signer_lease.json` | Validator (on start/hb) | Active signer heartbeat for single-signer safety |
+| `teutonic-mech1` | `stream/weights_window.json` | Validator (every tick/15s) | Live tempo-integrated weights accumulator state (`tempo_start_block`, `tempo_end_block`, `blocks_covered`, `average_shares`) |
 | `teutonic-site` | `mech1-dashboard.json` | Validator (every 15s) | Live streaming dashboard JSON (schema v3) |
 
 ### 5.3 Rolling Presigned URL Refresh
@@ -392,19 +393,25 @@ Module: `src/teutonic_m1/stream/weights.py`
 ### 8.1 Decaying Sum Formula
 Given all scored updates `i` with `delta_i = delta_loss_i` and log seq `seq_i`, evaluated at the current head with half-life `H_u` measured in **applied updates** tied to the network target rate implied by the on-chain commit-burn config: `H_u = max(1, round(300 / (half_life_blocks · log2(increase_mult))))`, where 300 is the number of 12 s blocks per hour. Each commit multiplies the channel-1 burn by `increase_mult` and the burn halves every `half_life_blocks`, so `H_u` is the number of commits per hour at which the burn is stationary, i.e. one hour of target submissions. The validator reads `Commitments.CommitBurnConfig` for netuid 3, channel 1 live from chain each time weights are computed and stores it as the last known value; if the read fails it uses the last known value, and if none is stored it falls back to `23`. At today's `half_life = 50` blocks and `increase_mult = 1.2`, `H_u = 22.8 → 23`. Retuning the burn therefore retunes pay automatically. `--pay-half-life-updates` (config `pay_half_life_updates`) overrides the derived value when set. Let `N` be the number of applied updates at the current head seq and `n_i` the number of applied updates with seq `<= seq_i`. Log seqs are contiguous, and `type: reset` entries occupy a seq without being updates, so both counts subtract the reset entries at or before that seq. Wall-clock time does not enter the formula: credit fades as later updates are applied, so it turns over faster when the stream is busy and lasts longer when it is quiet. (Before this change pay used a 6-hour wall-clock half-life.)
 - For each miner `m` (keyed by `hotkey`, mapped to current metagraph `uid`; contributions from deregistered hotkeys are ignored):
-  $$S_m = \sum_{i \in m} \Delta_i \cdot 2^{-(N - n_i) / H_u}$$
+  $$S_m = \sum_{i \in m} \text{credit}_i \cdot 2^{-(N - n_i) / H_u}, \quad \text{credit}_i = \max(0, \bar{\Delta}_i - 2\,\text{SE}_i)$$
 - **Sum, not average:** More positive updates always increase `S_m`; splitting across Sybil hotkeys preserves `Σ S_m`.
-- **Negative updates count:** If `Δ_i < 0`, it reduces `S_m(t)`.
-- **Floor & normalization:**
-  - `P_m = max(S_m(t), 0.0)`
-  - If `Σ_k P_k > 0`: `w_m = P_m / Σ_k P_k`
-  - Else: empty map (100% burn to `BURN_UID = 0`).
+- **Non-improving updates earn 0 credit:** Updates that do not beat their king `K_i` by more than `2 * SE` earn `credit_i = 0`.
+- **Instantaneous share vector `p(b)`:**
+  - `P_m = max(S_m, 0.0)`
+  - If `Σ_k P_k > 0`: `p_m(b) = P_m / Σ_k P_k`
+  - Else: `p_0(b) = 1.0` (100% burn to `BURN_UID = 0`).
 - Lookback cutoff: ignore updates older than `lookback_half_lives * H_u` applied updates (`16 * 23 = 368` updates at `H_u = 23`; decay factor `< 2^{-16} ≈ 1.5e-5`).
 
 ### 8.2 On-Chain Weight Submission
 - Reuses `FinneyChainLedger.set_normalized_weights` and `weights_to_u16(..., burn_uid=BURN_UID)` from `teutonic_m1.chain.finney`.
 - **Emission share / burn split:** Preserved **exactly** as in the existing codebase (SN3's 25% Mechanism 1 emission share is controlled on-chain; the validator submits normalized weights summing to 1.0, or 100% to UID 0 if no miner has positive score, using `--mechanism-weights` / `--mecid` flags identically to the existing CLI).
-- Cadence: background weight-setter loop runs every `--weights-interval-seconds` (default `3600` s = 1 hour, configurable to match SN3 tempo), respects `weights_rate_limit_wait_blocks`, raises `version_key` via `effective_version_key`, and records every attempt in SQLite `stream_weight_submissions`.
+- **Tempo-integrated block-weighted accumulator:** Because on-chain emission for a full SN3 tempo is distributed according to the weights in place when the tempo closes, the validator integrates the instantaneous share vector `p(b)` over every block of the tempo:
+  - Whenever `p(b)` changes (new score/rescore, newly applied update decay step, void) and at least every 15s (well under 1 minute), it adds `p_prev * (current_block - last_accumulated_block)` to a SQLite-persisted accumulator (`stream_weight_windows` + idempotent `stream_weight_intervals` keyed by `(tempo_start_block, start_block, end_block)`).
+  - The validator reads `SubtensorModule.Tempo`, `BlocksSinceLastStep`, and `LastEpochBlock` for netuid 3 atomically at chain head.
+  - Once `blocks_until_next_epoch <= weights_close_margin_blocks` (default `15` blocks ≈ 3 minutes before tempo close) and weights have not yet been submitted for the current `tempo_start_block`, it submits `accumulator / total_blocks` (normalized, including burn UID 0 share), respecting `WeightsSetRateLimit`.
+  - On submission failure, it keeps accumulating and retries every 15s while in the close window. After the tempo boundary (`LastEpochBlock` advances), a fresh accumulator window opens automatically.
+  - Restarts load the persisted window and never trigger an immediate weight set unless no weights have been submitted for the current tempo and close is within `weights_close_margin_blocks`.
+  - Live accumulator state is published to `stream/weights_window.json` and summarized in `mech1-dashboard.json` under `weights.window`.
 
 ---
 

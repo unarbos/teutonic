@@ -39,6 +39,19 @@ class StreamCommitmentPayload:
 
 
 @dataclass(frozen=True)
+class TempoStatus:
+    """On-chain subnet tempo / epoch progress snapshot at a single block."""
+
+    netuid: int
+    current_block: int
+    tempo: int
+    last_epoch_block: int
+    blocks_since_last_step: int
+    next_epoch_block: int
+    blocks_until_next_epoch: int
+
+
+@dataclass(frozen=True)
 class StreamChainCommitment:
     """One verified on-chain stream commitment ordered strictly by (block_number, extrinsic_index)."""
 
@@ -458,6 +471,45 @@ class StreamChainClient:
 
     def weights_rate_limit_wait_blocks(self, hotkey_ss58: str) -> tuple[int, int]:
         return self.ledger.weights_rate_limit_wait_blocks(hotkey_ss58)
+
+    def fetch_tempo_status(self) -> TempoStatus:
+        """Query SubtensorModule Tempo, BlocksSinceLastStep, and LastEpochBlock atomically at chain head."""
+        block_hash = self.substrate.get_chain_head()
+        cur_block = int(self.substrate.get_block_number(block_hash))
+        tempo_val = self.substrate.query(
+            "SubtensorModule", "Tempo", [self.netuid], block_hash=block_hash
+        ).value
+        tempo = int(tempo_val or 0)
+        bsls_val = self.substrate.query(
+            "SubtensorModule", "BlocksSinceLastStep", [self.netuid], block_hash=block_hash
+        ).value
+        bsls = int(bsls_val or 0)
+        last_epoch_block = 0
+        try:
+            leb_val = self.substrate.query(
+                "SubtensorModule", "LastEpochBlock", [self.netuid], block_hash=block_hash
+            ).value
+            if leb_val is not None:
+                last_epoch_block = int(leb_val)
+        except Exception:  # noqa: BLE001
+            last_epoch_block = 0
+        if last_epoch_block <= 0:
+            last_epoch_block = max(0, cur_block - bsls)
+        if tempo > 0:
+            blocks_remaining = max(0, tempo - bsls)
+            next_epoch_block = max(last_epoch_block + tempo, cur_block + blocks_remaining)
+        else:
+            blocks_remaining = 0
+            next_epoch_block = cur_block
+        return TempoStatus(
+            netuid=int(self.netuid),
+            current_block=cur_block,
+            tempo=tempo,
+            last_epoch_block=last_epoch_block,
+            blocks_since_last_step=bsls,
+            next_epoch_block=next_epoch_block,
+            blocks_until_next_epoch=blocks_remaining,
+        )
 
     def set_normalized_weights(
         self,

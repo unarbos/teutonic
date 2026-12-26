@@ -200,6 +200,7 @@ def build_live_settings_markdown(
         f"  - Append-only log: {r2_base}/stream/log.jsonl",
         f"  - Scores log: {r2_base}/stream/scores.jsonl",
         f"  - Skips log: {r2_base}/stream/skips.jsonl",
+        f"  - Live tempo weights accumulator: {r2_base}/stream/weights_window.json",
         f"  - Latest checkpoint pointer: {r2_base}/stream/checkpoints/latest.json",
         f"  - Presigned upload manifest: {r2_base}/stream/presigned/manifest.json",
         "  - Live dashboard JSON: https://teutonic.ai/mech1-dashboard.json",

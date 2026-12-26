@@ -204,6 +204,30 @@ CREATE TABLE IF NOT EXISTS stream_voids (
     reason TEXT NOT NULL,
     voided_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS stream_weight_windows (
+    tempo_start_block INTEGER PRIMARY KEY,
+    tempo_end_block INTEGER NOT NULL,
+    tempo INTEGER NOT NULL,
+    last_accumulated_block INTEGER NOT NULL,
+    last_shares_json TEXT NOT NULL,
+    accumulated_json TEXT NOT NULL,
+    total_blocks INTEGER NOT NULL DEFAULT 0,
+    submitted_block INTEGER,
+    submitted_tx_hash TEXT,
+    submitted_at_utc TEXT,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stream_weight_intervals (
+    tempo_start_block INTEGER NOT NULL,
+    start_block INTEGER NOT NULL,
+    end_block INTEGER NOT NULL,
+    blocks INTEGER NOT NULL,
+    shares_json TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL,
+    PRIMARY KEY (tempo_start_block, start_block, end_block)
+);
 """
 
 
@@ -2018,6 +2042,269 @@ class StreamStateDB:
             d["is_success"] = bool(d["is_success"])
             d["dry_run"] = bool(d["dry_run"])
             return d
+
+    @staticmethod
+    def _decode_weight_window_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_last = json.loads(d.pop("last_shares_json"))
+        raw_acc = json.loads(d.pop("accumulated_json"))
+        d["last_shares"] = {int(k): float(v) for k, v in raw_last.items()}
+        d["accumulated"] = {int(k): float(v) for k, v in raw_acc.items()}
+        d["tempo_start_block"] = int(d["tempo_start_block"])
+        d["tempo_end_block"] = int(d["tempo_end_block"])
+        d["tempo"] = int(d["tempo"])
+        d["last_accumulated_block"] = int(d["last_accumulated_block"])
+        d["total_blocks"] = int(d["total_blocks"])
+        if d["submitted_block"] is not None:
+            d["submitted_block"] = int(d["submitted_block"])
+        return d
+
+    def get_weight_window(self, tempo_start_block: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM stream_weight_windows WHERE tempo_start_block = ?",
+                (int(tempo_start_block),),
+            ).fetchone()
+            return self._decode_weight_window_row(row) if row is not None else None
+
+    def get_latest_weight_window(self) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM stream_weight_windows ORDER BY tempo_start_block DESC LIMIT 1"
+            ).fetchone()
+            return self._decode_weight_window_row(row) if row is not None else None
+
+    def list_weight_intervals(self, tempo_start_block: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM stream_weight_intervals WHERE tempo_start_block = ? ORDER BY start_block ASC, end_block ASC",
+                (int(tempo_start_block),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["shares"] = {int(k): float(v) for k, v in json.loads(d.pop("shares_json")).items()}
+                out.append(d)
+            return out
+
+    def accumulate_weight_window(
+        self,
+        *,
+        tempo_start_block: int,
+        tempo_end_block: int,
+        tempo: int,
+        current_block: int,
+        current_shares: dict[int, float],
+        updated_at_utc: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Idempotently accumulate block-weighted shares for the tempo starting at tempo_start_block.
+
+        - Keyed by (tempo_start_block, start_block, end_block) so retries/restarts never double-count.
+        - On tempo boundary crossing (a prior window exists with start < tempo_start_block), closes
+          any remaining blocks of the prior window up to tempo_start_block and credits
+          (tempo_start_block, current_block] in the new window using the prior share vector so
+          zero blocks are lost across boundaries.
+        - On cold start mid-tempo (no prior window), starts accumulating from current_block with
+          total_blocks=0 and last_shares=current_shares.
+        """
+        w_start = int(tempo_start_block)
+        w_end = int(tempo_end_block)
+        t_len = int(tempo)
+        cur_blk = int(current_block)
+        now = updated_at_utc or _utc_now()
+        clean_shares = {int(u): float(v) for u, v in current_shares.items() if math.isfinite(float(v)) and float(v) > 0.0}
+        clean_shares_json = json.dumps({str(k): v for k, v in sorted(clean_shares.items())}, sort_keys=True)
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM stream_weight_windows WHERE tempo_start_block = ?",
+                    (w_start,),
+                ).fetchone()
+
+                if row is None:
+                    prev_row = self._conn.execute(
+                        "SELECT * FROM stream_weight_windows WHERE tempo_start_block < ? ORDER BY tempo_start_block DESC LIMIT 1",
+                        (w_start,),
+                    ).fetchone()
+                    accum: dict[int, float] = {}
+                    total_blocks = 0
+                    carry_shares: Optional[dict[int, float]] = None
+
+                    if prev_row is not None:
+                        prev = self._decode_weight_window_row(prev_row)
+                        carry_shares = dict(prev["last_shares"])
+                        prev_last_blk = int(prev["last_accumulated_block"])
+                        if w_start > prev_last_blk and carry_shares:
+                            prev_delta = w_start - prev_last_blk
+                            prev_acc = dict(prev["accumulated"])
+                            for u, sh in carry_shares.items():
+                                prev_acc[u] = prev_acc.get(u, 0.0) + sh * prev_delta
+                            prev_total = int(prev["total_blocks"]) + prev_delta
+                            carry_json = json.dumps({str(k): v for k, v in sorted(carry_shares.items())}, sort_keys=True)
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO stream_weight_intervals (
+                                    tempo_start_block, start_block, end_block, blocks, shares_json, recorded_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (prev["tempo_start_block"], prev_last_blk, w_start, prev_delta, carry_json, now),
+                            )
+                            self._conn.execute(
+                                """
+                                UPDATE stream_weight_windows
+                                SET last_accumulated_block = ?,
+                                    accumulated_json = ?,
+                                    total_blocks = ?,
+                                    updated_at_utc = ?
+                                WHERE tempo_start_block = ?
+                                """,
+                                (
+                                    w_start,
+                                    json.dumps({str(k): v for k, v in sorted(prev_acc.items())}, sort_keys=True),
+                                    prev_total,
+                                    now,
+                                    prev["tempo_start_block"],
+                                ),
+                            )
+                        if cur_blk > w_start and carry_shares:
+                            init_delta = cur_blk - w_start
+                            for u, sh in carry_shares.items():
+                                accum[u] = accum.get(u, 0.0) + sh * init_delta
+                            total_blocks = init_delta
+                            carry_json = json.dumps({str(k): v for k, v in sorted(carry_shares.items())}, sort_keys=True)
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO stream_weight_intervals (
+                                    tempo_start_block, start_block, end_block, blocks, shares_json, recorded_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (w_start, w_start, cur_blk, init_delta, carry_json, now),
+                            )
+
+                    acc_json = json.dumps({str(k): v for k, v in sorted(accum.items())}, sort_keys=True)
+                    self._conn.execute(
+                        """
+                        INSERT INTO stream_weight_windows (
+                            tempo_start_block, tempo_end_block, tempo,
+                            last_accumulated_block, last_shares_json, accumulated_json,
+                            total_blocks, submitted_block, submitted_tx_hash, submitted_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+                        """,
+                        (w_start, w_end, t_len, cur_blk, clean_shares_json, acc_json, total_blocks, now),
+                    )
+                else:
+                    existing = self._decode_weight_window_row(row)
+                    last_blk = int(existing["last_accumulated_block"])
+                    prev_shares = dict(existing["last_shares"])
+                    accum = dict(existing["accumulated"])
+                    total_blocks = int(existing["total_blocks"])
+
+                    if cur_blk > last_blk:
+                        delta_blocks = cur_blk - last_blk
+                        prev_json = json.dumps({str(k): v for k, v in sorted(prev_shares.items())}, sort_keys=True)
+                        cur = self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO stream_weight_intervals (
+                                tempo_start_block, start_block, end_block, blocks, shares_json, recorded_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (w_start, last_blk, cur_blk, delta_blocks, prev_json, now),
+                        )
+                        if cur.rowcount > 0:
+                            for u, sh in prev_shares.items():
+                                accum[u] = accum.get(u, 0.0) + sh * delta_blocks
+                            total_blocks += delta_blocks
+                        self._conn.execute(
+                            """
+                            UPDATE stream_weight_windows
+                            SET tempo_end_block = ?,
+                                tempo = ?,
+                                last_accumulated_block = ?,
+                                last_shares_json = ?,
+                                accumulated_json = ?,
+                                total_blocks = ?,
+                                updated_at_utc = ?
+                            WHERE tempo_start_block = ?
+                            """,
+                            (
+                                w_end,
+                                t_len,
+                                cur_blk,
+                                clean_shares_json,
+                                json.dumps({str(k): v for k, v in sorted(accum.items())}, sort_keys=True),
+                                total_blocks,
+                                now,
+                                w_start,
+                            ),
+                        )
+                    elif cur_blk == last_blk:
+                        self._conn.execute(
+                            """
+                            UPDATE stream_weight_windows
+                            SET tempo_end_block = ?,
+                                tempo = ?,
+                                last_shares_json = ?,
+                                updated_at_utc = ?
+                            WHERE tempo_start_block = ?
+                            """,
+                            (w_end, t_len, clean_shares_json, now, w_start),
+                        )
+                    # If cur_blk < last_blk (stale RPC read), ignore to stay monotonic & idempotent.
+
+                updated_row = self._conn.execute(
+                    "SELECT * FROM stream_weight_windows WHERE tempo_start_block = ?",
+                    (w_start,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return self._decode_weight_window_row(updated_row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_weight_window_submitted(
+        self,
+        *,
+        tempo_start_block: int,
+        submitted_block: Optional[int],
+        tx_hash: Optional[str],
+        submitted_at_utc: Optional[str] = None,
+    ) -> None:
+        now = submitted_at_utc or _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE stream_weight_windows
+                SET submitted_block = ?,
+                    submitted_tx_hash = ?,
+                    submitted_at_utc = ?,
+                    updated_at_utc = ?
+                WHERE tempo_start_block = ?
+                """,
+                (
+                    None if submitted_block is None else int(submitted_block),
+                    tx_hash,
+                    now,
+                    now,
+                    int(tempo_start_block),
+                ),
+            )
+
+    def get_scores_watermark(self) -> tuple[int, int, str, int]:
+        """Lightweight signature for detecting score/head/void changes."""
+        with self._lock:
+            head_seq = self.get_head_seq()
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(scored_at_utc), '') AS max_ts FROM stream_scores"
+            ).fetchone()
+            vrow = self._conn.execute("SELECT COUNT(*) AS vcnt FROM stream_voids").fetchone()
+            return (
+                int(head_seq),
+                int(row["cnt"] if row else 0),
+                str(row["max_ts"] if row else ""),
+                int(vrow["vcnt"] if vrow else 0),
+            )
 
     # ----------------------------------------------------------------- voids
     def void_seq(self, seq: int, reason: str, *, voided_at_utc: Optional[str] = None) -> dict[str, Any]:

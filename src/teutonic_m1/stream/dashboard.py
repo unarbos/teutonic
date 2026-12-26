@@ -17,6 +17,7 @@ from teutonic_m1.stream.state_db import StreamStateDB
 from teutonic_m1.stream.weights import (
     compute_stream_weights,
     compute_update_credit,
+    compute_window_average_weights,
     resolve_pay_half_life_updates,
 )
 from teutonic_m1.stream.wire import build_canonical_schema
@@ -218,12 +219,40 @@ def build_stream_dashboard(
         ru["scoring"] = int(ru["seq"]) in slotted_seqs
 
     latest_w = db.get_latest_weight_submission()
+    latest_win = db.get_latest_weight_window() if hasattr(db, "get_latest_weight_window") else None
+    window_summary: Optional[dict[str, Any]] = None
+    if latest_win is not None:
+        win_avg, _, _ = compute_window_average_weights(
+            latest_win["accumulated"],
+            latest_win["total_blocks"],
+            fallback_shares=latest_win["last_shares"],
+            burn_uid=cfg.burn_uid,
+        )
+        win_rem = (
+            max(0, int(latest_win["tempo_end_block"]) - int(current_block))
+            if current_block is not None
+            else None
+        )
+        window_summary = {
+            "tempo": int(latest_win["tempo"]),
+            "tempo_start_block": int(latest_win["tempo_start_block"]),
+            "tempo_end_block": int(latest_win["tempo_end_block"]),
+            "blocks_until_next_epoch": win_rem,
+            "close_margin_blocks": int(cfg.weights_close_margin_blocks),
+            "blocks_covered": int(latest_win["total_blocks"]),
+            "last_accumulated_block": int(latest_win["last_accumulated_block"]),
+            "submitted": latest_win["submitted_block"] is not None,
+            "submitted_block": latest_win["submitted_block"],
+            "submitted_tx_hash": latest_win["submitted_tx_hash"],
+            "average_shares": {str(u): float(v) for u, v in sorted(win_avg.items())},
+        }
     weights_obj = {
         "last_submitted_at_utc": latest_w["submitted_at_utc"] if latest_w else None,
         "last_tx_hash": latest_w["tx_hash"] if latest_w else None,
         "next_due_at_utc": next_weights_due_utc,
         "dests": latest_w["dests"] if latest_w else dests,
         "weights_u16": latest_w["weights_u16"] if latest_w else weights_u16,
+        "window": window_summary,
     }
 
     return {

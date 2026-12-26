@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Collection, Mapping, Optional, Sequence
 
 from teutonic_m1.chain.finney import BURN_UID, weights_to_u16
+from teutonic_m1.stream.chain import TempoStatus
 from teutonic_m1.stream.config import (
     DEFAULT_CUTOVER_GUARD_BLOCKS,
     DEFAULT_PAY_HALF_LIFE_UPDATES,
@@ -241,6 +242,105 @@ def compute_stream_weights(
 
     dests, weights_u16 = weights_to_u16(normalized, burn_uid=burn_uid)
     return decayed, normalized, dests, weights_u16
+
+
+def instantaneous_share_vector(
+    normalized_weights: Mapping[int, float],
+    *,
+    burn_uid: int = BURN_UID,
+) -> dict[int, float]:
+    """Return instantaneous normalized share vector p(b) summing to 1.0 (or {burn_uid: 1.0} if empty)."""
+    cleaned: dict[int, float] = {}
+    for uid, val in normalized_weights.items():
+        v = float(val)
+        if math.isfinite(v) and v > 0.0:
+            cleaned[int(uid)] = cleaned.get(int(uid), 0.0) + v
+    total = sum(cleaned.values())
+    if total > 0.0:
+        return {uid: val / total for uid, val in cleaned.items()}
+    return {int(burn_uid): 1.0}
+
+
+def compute_window_average_weights(
+    accumulated: Mapping[int, float],
+    total_blocks: int,
+    *,
+    fallback_shares: Optional[Mapping[int, float]] = None,
+    burn_uid: int = BURN_UID,
+) -> tuple[dict[int, float], list[int], list[int]]:
+    """Compute (avg_shares_by_uid, dests, weights_u16) from a tempo accumulator."""
+    if int(total_blocks) > 0:
+        raw: dict[int, float] = {}
+        for uid, val in accumulated.items():
+            v = float(val) / float(total_blocks)
+            if math.isfinite(v) and v > 0.0:
+                raw[int(uid)] = raw.get(int(uid), 0.0) + v
+        total = sum(raw.values())
+        if total > 0.0:
+            avg_shares = {uid: val / total for uid, val in raw.items()}
+            dests, weights_u16 = weights_to_u16(avg_shares, burn_uid=burn_uid)
+            return avg_shares, dests, weights_u16
+    avg_shares = instantaneous_share_vector(fallback_shares or {}, burn_uid=burn_uid)
+    dests, weights_u16 = weights_to_u16(avg_shares, burn_uid=burn_uid)
+    return avg_shares, dests, weights_u16
+
+
+def build_weights_window_payload(
+    window: Mapping[str, Any],
+    *,
+    netuid: int,
+    current_block: int,
+    blocks_until_next_epoch: int,
+    close_margin_blocks: int,
+    burn_uid: int = BURN_UID,
+) -> dict[str, Any]:
+    """Build the public transparency payload for stream/weights_window.json."""
+    accumulated = {int(k): float(v) for k, v in (window.get("accumulated") or {}).items()}
+    last_shares = {int(k): float(v) for k, v in (window.get("last_shares") or {}).items()}
+    total_blocks = int(window.get("total_blocks", 0))
+    avg_shares, dests, weights_u16 = compute_window_average_weights(
+        accumulated,
+        total_blocks,
+        fallback_shares=last_shares,
+        burn_uid=burn_uid,
+    )
+    all_uids = sorted(set(avg_shares.keys()) | set(last_shares.keys()) | set(accumulated.keys()))
+    uids_list = [
+        {
+            "uid": uid,
+            "average_share": float(avg_shares.get(uid, 0.0)),
+            "instantaneous_share": float(last_shares.get(uid, 0.0)),
+            "accumulated_block_share": float(accumulated.get(uid, 0.0)),
+        }
+        for uid in all_uids
+    ]
+    uids_list.sort(key=lambda r: (-r["average_share"], r["uid"]))
+    tempo_start = int(window["tempo_start_block"])
+    tempo_end = int(window["tempo_end_block"])
+    submit_target = max(tempo_start, tempo_end - int(close_margin_blocks))
+    return {
+        "schema_version": 1,
+        "updated_at_utc": _utc_now_iso(),
+        "netuid": int(netuid),
+        "tempo": int(window["tempo"]),
+        "tempo_start_block": tempo_start,
+        "tempo_end_block": tempo_end,
+        "current_block": int(current_block),
+        "blocks_until_next_epoch": int(blocks_until_next_epoch),
+        "close_margin_blocks": int(close_margin_blocks),
+        "submit_target_block": submit_target,
+        "blocks_covered": total_blocks,
+        "last_accumulated_block": int(window["last_accumulated_block"]),
+        "submitted": window.get("submitted_block") is not None,
+        "submitted_block": window.get("submitted_block"),
+        "submitted_tx_hash": window.get("submitted_tx_hash"),
+        "submitted_at_utc": window.get("submitted_at_utc"),
+        "average_shares": {str(u): float(v) for u, v in sorted(avg_shares.items())},
+        "instantaneous_shares": {str(u): float(v) for u, v in sorted(last_shares.items())},
+        "dests": dests,
+        "weights_u16": weights_u16,
+        "uids": uids_list,
+    }
 
 
 def find_legacy_validator_processes(*, proc_root: Path = Path("/proc"), own_pid: Optional[int] = None) -> list[tuple[int, str]]:
@@ -535,3 +635,249 @@ class StreamWeightSetter:
                 error=f"{type(exc).__name__}: {exc}",
             )
             raise
+
+    def accumulate_once(
+        self,
+        *,
+        hotkey_to_uid: Optional[Mapping[str, int]] = None,
+        tempo_status: Optional[TempoStatus] = None,
+        now_ts: Optional[float] = None,
+    ) -> tuple[dict[str, Any], TempoStatus, dict[str, float]]:
+        """Compute instantaneous share vector p(b) and accumulate into the persisted tempo window."""
+        if hotkey_to_uid is None:
+            if self.chain_client is None:
+                raise RuntimeError("No hotkey_to_uid or chain_client provided")
+            mg = self.chain_client.fetch_metagraph()
+            hotkey_to_uid = mg.hotkey_to_uid
+        if tempo_status is None:
+            if self.chain_client is None:
+                raise RuntimeError("No tempo_status or chain_client provided")
+            tempo_status = self.chain_client.fetch_tempo_status()
+
+        decayed, normalized, _dests, _weights_u16 = self.compute_current_weights(
+            hotkey_to_uid, now_ts=now_ts
+        )
+        p_now = instantaneous_share_vector(normalized, burn_uid=self.cfg.burn_uid)
+        window = self.db.accumulate_weight_window(
+            tempo_start_block=tempo_status.last_epoch_block,
+            tempo_end_block=tempo_status.next_epoch_block,
+            tempo=tempo_status.tempo,
+            current_block=tempo_status.current_block,
+            current_shares=p_now,
+        )
+        return window, tempo_status, decayed
+
+    def should_submit_for_tempo(
+        self,
+        window: Mapping[str, Any],
+        tempo_status: TempoStatus,
+    ) -> bool:
+        """True iff weights have not been submitted this tempo and close is within margin."""
+        if window.get("submitted_block") is not None:
+            return False
+        if int(tempo_status.tempo) <= 0:
+            return False
+        return int(tempo_status.blocks_until_next_epoch) <= int(self.cfg.weights_close_margin_blocks)
+
+    def step_tempo_weights(
+        self,
+        *,
+        hotkey_to_uid: Optional[Mapping[str, int]] = None,
+        tempo_status: Optional[TempoStatus] = None,
+        r2_publisher: Optional[StreamR2Publisher] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Accumulate current block interval, publish transparency window, and submit near tempo close."""
+        window, ts, decayed = self.accumulate_once(
+            hotkey_to_uid=hotkey_to_uid,
+            tempo_status=tempo_status,
+            now_ts=now_ts,
+        )
+        payload = build_weights_window_payload(
+            window,
+            netuid=self.cfg.netuid,
+            current_block=ts.current_block,
+            blocks_until_next_epoch=ts.blocks_until_next_epoch,
+            close_margin_blocks=self.cfg.weights_close_margin_blocks,
+            burn_uid=self.cfg.burn_uid,
+        )
+        if r2_publisher is not None:
+            try:
+                r2_publisher.publish_weights_window(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to publish stream/weights_window.json: %s", exc)
+
+        if not self.should_submit_for_tempo(window, ts):
+            reason = "already_submitted" if window.get("submitted_block") is not None else "not_due"
+            return {
+                "submitted": False,
+                "reason": reason,
+                "window": window,
+                "window_payload": payload,
+                "tempo_status": ts,
+            }
+
+        avg_shares, dests, weights_u16 = compute_window_average_weights(
+            window["accumulated"],
+            window["total_blocks"],
+            fallback_shares=window["last_shares"],
+            burn_uid=self.cfg.burn_uid,
+        )
+        dry_run = not self.cfg.enable_live_weights
+        if not dry_run and self.signer_guard is not None:
+            self.signer_guard.heartbeat()
+
+        if dry_run or self.chain_client is None or self.keypair is None:
+            self.db.record_weight_submission(
+                block_number=ts.current_block,
+                tx_hash=None,
+                is_success=True,
+                dry_run=True,
+                dests=dests,
+                weights_u16=weights_u16,
+                scores=decayed,
+            )
+            self.db.mark_weight_window_submitted(
+                tempo_start_block=ts.last_epoch_block,
+                submitted_block=ts.current_block,
+                tx_hash=None,
+            )
+            window = self.db.get_weight_window(ts.last_epoch_block) or window
+            payload = build_weights_window_payload(
+                window,
+                netuid=self.cfg.netuid,
+                current_block=ts.current_block,
+                blocks_until_next_epoch=ts.blocks_until_next_epoch,
+                close_margin_blocks=self.cfg.weights_close_margin_blocks,
+                burn_uid=self.cfg.burn_uid,
+            )
+            if r2_publisher is not None:
+                try:
+                    r2_publisher.publish_weights_window(payload)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to publish stream/weights_window.json: %s", exc)
+            return {
+                "submitted": True,
+                "dry_run": True,
+                "is_success": True,
+                "dests": dests,
+                "weights_u16": weights_u16,
+                "normalized_weights": avg_shares,
+                "decayed_scores": decayed,
+                "window": window,
+                "window_payload": payload,
+                "tempo_status": ts,
+            }
+
+        wait_blocks, earliest_block = self.chain_client.weights_rate_limit_wait_blocks(
+            self.keypair.ss58_address
+        )
+        if wait_blocks > 0:
+            logger.info(
+                "Deferring tempo set_weights (tempo_start=%d, rem=%d): rate-limited for %d blocks (earliest=%d)",
+                ts.last_epoch_block,
+                ts.blocks_until_next_epoch,
+                wait_blocks,
+                earliest_block,
+            )
+            return {
+                "submitted": False,
+                "dry_run": False,
+                "skipped_rate_limit": True,
+                "wait_blocks": wait_blocks,
+                "earliest_block": earliest_block,
+                "dests": dests,
+                "weights_u16": weights_u16,
+                "window": window,
+                "window_payload": payload,
+                "tempo_status": ts,
+            }
+
+        try:
+            res = self.chain_client.set_normalized_weights(
+                keypair=self.keypair,
+                normalized_weights=avg_shares,
+                burn_uid=self.cfg.burn_uid,
+                version_key=self.cfg.version_key,
+                use_mechanism_weights=self.cfg.use_mechanism_weights,
+                dry_run=False,
+            )
+            ok = bool(res.get("is_success", False))
+            tx_hash = res.get("extrinsic_hash")
+            self.db.record_weight_submission(
+                block_number=ts.current_block,
+                tx_hash=tx_hash,
+                is_success=ok,
+                dry_run=False,
+                dests=res.get("dests", dests),
+                weights_u16=res.get("weights", weights_u16),
+                scores=decayed,
+                error=res.get("error_message"),
+            )
+            if ok:
+                self.db.mark_weight_window_submitted(
+                    tempo_start_block=ts.last_epoch_block,
+                    submitted_block=ts.current_block,
+                    tx_hash=tx_hash,
+                )
+                window = self.db.get_weight_window(ts.last_epoch_block) or window
+                payload = build_weights_window_payload(
+                    window,
+                    netuid=self.cfg.netuid,
+                    current_block=ts.current_block,
+                    blocks_until_next_epoch=ts.blocks_until_next_epoch,
+                    close_margin_blocks=self.cfg.weights_close_margin_blocks,
+                    burn_uid=self.cfg.burn_uid,
+                )
+                if r2_publisher is not None:
+                    try:
+                        r2_publisher.publish_weights_window(payload)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Failed to publish stream/weights_window.json: %s", exc)
+                logger.info(
+                    "Submitted tempo-integrated weights: tempo_start=%d blocks_covered=%d rem=%d tx=%s dests=%s",
+                    ts.last_epoch_block,
+                    window["total_blocks"],
+                    ts.blocks_until_next_epoch,
+                    tx_hash,
+                    res.get("dests", dests),
+                )
+            else:
+                logger.warning(
+                    "Tempo set_weights returned is_success=False (tempo_start=%d, rem=%d, err=%s); will retry",
+                    ts.last_epoch_block,
+                    ts.blocks_until_next_epoch,
+                    res.get("error_message"),
+                )
+            out = dict(res)
+            out["submitted"] = ok
+            out["window"] = window
+            out["window_payload"] = payload
+            out["tempo_status"] = ts
+            return out
+        except Exception as exc:  # noqa: BLE001
+            self.db.record_weight_submission(
+                block_number=ts.current_block,
+                tx_hash=None,
+                is_success=False,
+                dry_run=False,
+                dests=dests,
+                weights_u16=weights_u16,
+                scores=decayed,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            logger.warning(
+                "Tempo set_weights failed (tempo_start=%d, rem=%d): %s; continuing accumulation and retrying",
+                ts.last_epoch_block,
+                ts.blocks_until_next_epoch,
+                exc,
+            )
+            return {
+                "submitted": False,
+                "dry_run": False,
+                "is_success": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "window": window,
+                "window_payload": payload,
+                "tempo_status": ts,
+            }
