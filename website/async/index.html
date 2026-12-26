@@ -1430,8 +1430,6 @@
                 : "Data unavailable · retrying",
             );
           if (last) {
-            if (Date.now() - Date.parse(last.validator.updated_at_utc) > 300000)
-              issues.push("Validator data delayed");
             if (Date.now() - last.network.at(-1).ms > 240000)
               issues.push("Chain data delayed");
             if (
