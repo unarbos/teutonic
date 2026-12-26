@@ -574,38 +574,10 @@
         font-family: var(--font);
         font-weight: 500;
       }
-      .r2 {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        justify-content: flex-end;
-      }
-      .r2 input,
-      .r2 button {
-        font: inherit;
+      :root .table-wrap td a.teu-file {
         color: var(--volume);
-        background: transparent;
-        border: 0;
-      }
-      .r2 input {
-        width: 100%;
-        min-width: 0;
-        cursor: text;
-        text-align: right;
-        text-overflow: ellipsis;
-      }
-      .r2 input:focus {
-        text-align: left;
-        text-overflow: clip;
-      }
-      .r2 button {
-        font: 600 10px var(--font);
-        border: 1px solid var(--faint);
-        padding: 3px 5px;
-        color: var(--ink);
-      }
-      .r2 button:hover {
-        border-color: currentColor;
+        border-bottom: 1px dotted currentColor;
+        font-weight: 700;
       }
       #global {
         user-select: none;
@@ -833,7 +805,7 @@
                 <th>Status</th>
                 <th>Loss reduction</th>
                 <th>Eval tokens</th>
-                <th>R2 URL</th>
+                <th>Link</th>
                 <th colspan="1">Time</th>
               </tr>
             </thead>
@@ -1074,28 +1046,6 @@
             : detail || "–";
           return '<td class="samples"' + hint + ">" + label + "</td>";
         }
-        el("feed").addEventListener("focusin", (e) => {
-          if (e.target.matches(".r2 input")) e.target.select();
-        });
-        el("feed").addEventListener("click", async (e) => {
-          const box = e.target.closest(".r2");
-          if (!box) return;
-          const field = box.querySelector("input");
-          if (e.target === field) {
-            field.select();
-            return;
-          }
-          const button = box.querySelector("button");
-          try {
-            await navigator.clipboard.writeText(field.value);
-            button.textContent = "Copied";
-          } catch {
-            field.focus();
-            field.select();
-            button.textContent = "Selected";
-          }
-          setTimeout(() => (button.textContent = "Copy"), 1800);
-        });
         function feed(data) {
           const evaluations = new Map(
             (data.validator.recent_updates || [])
@@ -1120,7 +1070,7 @@
                 b.extrinsic_index - a.extrinsic_index,
             )
             .slice(0, 128);
-
+          const bytes = s.update_bytes;
           const table = el("feed"),
             parent = table.closest(".table-wrap"),
             pos = parent.scrollTop;
@@ -1133,24 +1083,19 @@
                   queued: "Queued",
                   observed: "Observed",
                 }[r.status];
-                const key = r.public_key;
-                const url =
-                  typeof key === "string" &&
-                  /^stream[/]updates[/][0-9]+_[0-9a-f]{16}[.]teu$/.test(key)
-                    ? "https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/" +
-                      key
-                    : "";
-                const link = url
-                  ? '<div class="r2"><input readonly aria-label="Public R2 URL for update ' +
-                    Number(r.seq) +
-                    '" title="' +
-                    url +
-                    '" value="' +
-                    url +
-                    '"><button type="button" aria-live="polite" aria-label="Copy URL for update ' +
-                    Number(r.seq) +
-                    '">Copy</button></div>'
-                  : "–";
+                const link =
+                  r.public_key &&
+                  /^stream[/]updates[/][0-9]+_[0-9a-f]{16}[.]teu$/.test(
+                    r.public_key,
+                  )
+                    ? '<a class="teu-file" rel="noopener" href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/' +
+                      r.public_key +
+                      '" title="' +
+                      bytes.toLocaleString("en-US") +
+                      ' bytes">' +
+                      (bytes / 1e6).toFixed(2) +
+                      " MB</a>"
+                    : "—";
                 const t = Date.parse(r.commit_timestamp_utc);
                 const stamp =
                   '<span class="timestamps"><span></span><time datetime="' +
@@ -1184,12 +1129,6 @@
                 );
               })
               .join("") || empty(6, "Waiting for commitments");
-          table.querySelectorAll(".r2 input").forEach((input) => {
-            input.scrollLeft = input.scrollWidth;
-            input.onblur = () => {
-              input.scrollLeft = input.scrollWidth;
-            };
-          });
           parent.scrollTop = pos;
           timestamps();
         }

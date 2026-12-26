@@ -108,11 +108,9 @@ python3 -m http.server 8080 --bind 127.0.0.1</pre>
       <li>
         <code>updates</code> joins the logs by sequence through the validator
         head. Head links, hotkeys and differences are checked. The validator
-        snapshot resolves races with the scorer. Use Copy in the R2 URL column
-        to copy a direct public URL without downloading the file. Each verified
-        file URL is the public bucket origin plus a slash and
-        <code>public_key</code>. File size is
-        <code>validator.stream.update_bytes</code>.
+        snapshot resolves races with the scorer. Each verified file URL is the
+        public bucket origin plus a slash and <code>public_key</code>. File size
+        is <code>validator.stream.update_bytes</code>.
       </li>
       <li>
         <code>unmatched</code> lists recent on-chain stream commitments without
