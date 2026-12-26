@@ -252,45 +252,118 @@ class StreamStateDB:
             if "crowned" not in cols:
                 self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN crowned INTEGER")
 
-        # Backfill legacy rows (scored vs parent before king-based scoring launched).
-        # Batch 0 determines crowned; king_seq is seq - 1 (the actual parent they were compared against).
-        legacy_batches = self._conn.execute(
-            "SELECT seq, batch_idx, delta_loss FROM stream_score_batches WHERE king_seq IS NULL OR crowned IS NULL ORDER BY seq ASC, batch_idx ASC"
+        # Strict king-from-genesis backfill for legacy parent-scored rows:
+        # ONLY rows whose actual comparison (parent = seq - 1) equals the true king from
+        # genesis/last_reset are populated. Legacy rows where king != parent are NEVER
+        # grandfathered and remain NULL (0 credit) until re-scored against their true king.
+        last_reset = self.get_last_reset_seq() or 0
+        expected_king = int(last_reset)
+        rows = self._conn.execute(
+            "SELECT seq, delta_loss, king_seq, crowned FROM stream_scores WHERE seq > ? ORDER BY seq ASC",
+            (int(last_reset),),
         ).fetchall()
-        if legacy_batches:
-            b0_crowned: dict[int, int] = {}
-            for r in legacy_batches:
-                s = int(r["seq"])
-                if int(r["batch_idx"]) == 0:
-                    b0_crowned[s] = 1 if float(r["delta_loss"]) > 0.0 else 0
-            for r in legacy_batches:
-                s = int(r["seq"])
-                bidx = int(r["batch_idx"])
-                cr = b0_crowned.get(s, 1 if float(r["delta_loss"]) > 0.0 else 0)
-                self._conn.execute(
-                    "UPDATE stream_score_batches SET king_seq = COALESCE(king_seq, ?), crowned = COALESCE(crowned, ?) WHERE seq = ? AND batch_idx = ?",
-                    (max(0, s - 1), cr, s, bidx),
-                )
-
-        legacy_scores = self._conn.execute(
-            "SELECT seq, delta_loss FROM stream_scores WHERE king_seq IS NULL OR crowned IS NULL ORDER BY seq ASC"
-        ).fetchall()
-        for r in legacy_scores:
+        for r in rows:
             s = int(r["seq"])
+            k_existing = r["king_seq"]
+            c_existing = r["crowned"]
+            if k_existing is not None and c_existing is not None:
+                if int(k_existing) != expected_king:
+                    break
+                if int(c_existing):
+                    expected_king = s
+                continue
+            # Legacy row (evaluated vs parent = s - 1): valid iff parent == expected_king
+            if (s - 1) != expected_king:
+                break
             b0 = self._conn.execute(
-                "SELECT king_seq, crowned, delta_loss FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC LIMIT 1",
+                "SELECT delta_loss FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC LIMIT 1",
                 (s,),
             ).fetchone()
-            if b0 is not None and b0["crowned"] is not None:
-                k_seq = int(b0["king_seq"]) if b0["king_seq"] is not None else max(0, s - 1)
-                cr = int(b0["crowned"])
-            else:
-                k_seq = max(0, s - 1)
-                cr = 1 if float(r["delta_loss"]) > 0.0 else 0
+            b0_delta = float(b0["delta_loss"]) if b0 is not None else float(r["delta_loss"])
+            cr = 1 if b0_delta > 0.0 else 0
             self._conn.execute(
-                "UPDATE stream_scores SET king_seq = COALESCE(king_seq, ?), crowned = COALESCE(crowned, ?) WHERE seq = ?",
-                (k_seq, cr, s),
+                "UPDATE stream_scores SET king_seq = ?, crowned = ? WHERE seq = ?",
+                (expected_king, cr, s),
             )
+            self._conn.execute(
+                "UPDATE stream_score_batches SET king_seq = ?, crowned = ? WHERE seq = ?",
+                (expected_king, cr, s),
+            )
+            if cr:
+                expected_king = s
+
+    def invalidate_non_king_scores_from_genesis(self) -> dict[str, Any]:
+        """Walk from genesis/last_reset and delete any scores whose king_seq != true king.
+
+        Preserves every prefix head whose comparison model already equals the true king;
+        clears scores/batches/claims/slots from the first mismatch onward so scorers
+        re-score them against their true king and they receive 0 credit until re-scored.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                last_reset = self.get_last_reset_seq() or 0
+                expected_king = int(last_reset)
+                rows = self._conn.execute(
+                    "SELECT seq, delta_loss, king_seq, crowned FROM stream_scores WHERE seq > ? ORDER BY seq ASC",
+                    (int(last_reset),),
+                ).fetchall()
+                first_invalid: Optional[int] = None
+                for r in rows:
+                    s = int(r["seq"])
+                    k_val = r["king_seq"]
+                    c_val = r["crowned"]
+                    if k_val is None or c_val is None or int(k_val) != expected_king:
+                        first_invalid = s
+                        break
+                    # Re-verify batch-0 crown verdict matches stored crowned
+                    b0 = self._conn.execute(
+                        "SELECT delta_loss FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC LIMIT 1",
+                        (s,),
+                    ).fetchone()
+                    b0_delta = float(b0["delta_loss"]) if b0 is not None else float(r["delta_loss"])
+                    expected_cr = 1 if b0_delta > 0.0 else 0
+                    if int(c_val) != expected_cr:
+                        self._conn.execute(
+                            "UPDATE stream_scores SET crowned = ? WHERE seq = ?",
+                            (expected_cr, s),
+                        )
+                        self._conn.execute(
+                            "UPDATE stream_score_batches SET crowned = ? WHERE seq = ?",
+                            (expected_cr, s),
+                        )
+                    if expected_cr:
+                        expected_king = s
+
+                deleted_scores = 0
+                if first_invalid is not None:
+                    cur = self._conn.execute(
+                        "DELETE FROM stream_scores WHERE seq >= ?", (first_invalid,)
+                    )
+                    deleted_scores = int(cur.rowcount or 0)
+                    self._conn.execute(
+                        "DELETE FROM stream_score_batches WHERE seq >= ?", (first_invalid,)
+                    )
+                    self._conn.execute(
+                        "DELETE FROM stream_score_claims WHERE seq >= ?", (first_invalid,)
+                    )
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stream_scorer_slots'"
+                    ).fetchone()
+                    if exists is not None:
+                        self._conn.execute(
+                            "DELETE FROM stream_scorer_slots WHERE seq >= ?", (first_invalid,)
+                        )
+                self._conn.execute("COMMIT")
+                return {
+                    "last_reset_seq": int(last_reset),
+                    "first_invalid_seq": first_invalid,
+                    "deleted_scores": deleted_scores,
+                    "current_king_seq": int(expected_king),
+                }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def resolve_king_for_seq(self, seq: int) -> Optional[int]:
         """Return the fixed comparison model K_seq for update seq, or None if seq-1 has no crown verdict yet."""
@@ -572,6 +645,24 @@ class StreamStateDB:
                 """
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def requeue_missing_staged_commitment(
+        self, block_number: int, extrinsic_index: int
+    ) -> None:
+        """Reset a ready commitment whose staged file vanished back to pending for R2 re-download."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE stream_commitments
+                SET status = 'pending',
+                    staged_path = NULL,
+                    reject_reason = NULL,
+                    updated_at_utc = ?
+                WHERE block_number = ? AND extrinsic_index = ?
+                """,
+                (now, int(block_number), int(extrinsic_index)),
+            )
 
     def update_commitment_status(
         self,

@@ -821,10 +821,14 @@ class StreamApplyEngine:
 
             staged = Path(str(nxt["staged_path"]))
             if not staged.is_file():
-                self.db.update_commitment_status(
-                    blk, ext_idx, "rejected", reject_reason="staged_file_missing"
+                logger.warning(
+                    "Staged file missing for commitment (%d, %d) (%s); re-queuing for R2 re-download and SHA-256 verification",
+                    blk,
+                    ext_idx,
+                    staged,
                 )
-                continue
+                self.db.requeue_missing_staged_commitment(blk, ext_idx)
+                return None
 
             t_start = time.monotonic()
             next_seq = self.master.head_seq + 1
@@ -852,7 +856,12 @@ class StreamApplyEngine:
 
             public_key = stream_update_public_key(next_seq, update_sha)
             archive_path = self.cfg.updates_dir / f"{next_seq:08d}_{update_sha[:16]}.teu"
-            shutil.move(str(staged), str(archive_path))
+            if archive_path.exists():
+                archive_path.unlink()
+            try:
+                os.link(str(staged), str(archive_path))
+            except OSError:
+                shutil.copy2(str(staged), str(archive_path))
 
             ckpt_prefix: Optional[str] = None
             ckpt_sha: Optional[str] = None
@@ -892,6 +901,8 @@ class StreamApplyEngine:
                 checkpoint_local_dir=ckpt_local_dir,
                 defer_checkpoint_meta=snap_job is not None,
             )
+
+            staged.unlink(missing_ok=True)
 
             if snap_job is not None:
                 snapshot, ckpt_dir, ckpt_prefix = snap_job

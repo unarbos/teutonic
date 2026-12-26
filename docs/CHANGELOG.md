@@ -9,7 +9,8 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
   - Crown verdict is decided deterministically on batch 0 (`crowned = delta_0 > 0`), setting `K_{i+1} = i` if crowned else `K_i`. Refinement batches keep evaluating against `K_i` without flipping `crowned`.
   - FIFO slots admit update `i` as soon as `i - 1` has its batch-0 verdict, keeping all 8 GPUs busy with zero idle wait. Scorers step back to `K_i` via cached sparse undo patches and never step back across a head reset.
   - Pay credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`, decayed by `2^(-(N - n_i) / H_u)`. Negation and duplicate attacks earn ~0 credit.
-  - Migrated legacy parent-scored rows (seqs 1..34) with `king_seq = seq - 1` and `crowned = (batch0_delta > 0)`, preserving seq 28 in `stream_voids` (`exact negation of seq 27`) as a harmless backstop.
+  - Recomputed crown verdicts and credits strictly from genesis (no grandfathering with `K = parent`): legacy heads where `K_i == parent` keep their stored batches, heads where `K_i != parent` are cleared and re-scored against their true king, and any head without a valid king comparison earns `0` credit. Preserved seq 28 in `stream_voids` as a harmless backstop.
+  - Hardened `apply_loop` staging durability: staged `.teu` files are linked/copied to `updates/` and unlinked only after `record_applied_update` commits; any `ready` commitment with a missing staged file is automatically re-queued to `pending` for R2 re-download and SHA-256 verification instead of being skipped.
   - Exposed `stream.king_seq` and per-update `king_seq`, `crowned`, `credit` in `mech1-dashboard.json` and `stream/scores.jsonl`; updated `llms.txt` and `ASYNC_STREAM_SPEC.md`.
 
 ## Pending / Upcoming

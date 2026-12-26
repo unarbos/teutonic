@@ -184,6 +184,8 @@ def compute_decayed_scores(
         seq_i = int(row["seq"])
         if seq_i in voided_set or seq_i > head:
             continue
+        if "king_seq" in row and (row["king_seq"] is None or row.get("crowned") is None):
+            continue
         age = float(max(0, n_now - applied_update_ordinal(seq_i, resets)))
         if max_age is not None and age > max_age:
             continue

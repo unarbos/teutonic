@@ -341,10 +341,12 @@ def test_reset_sets_new_king_and_blocks_backward_seek_across_reset(tmp_path: Pat
         scorer.close()
 
 
-def test_legacy_score_migration_backfills_king_and_crowned(tmp_path: Path) -> None:
-    """Opening an existing DB with NULL king_seq/crowned backfills king_seq=seq-1 and crowned from batch 0."""
+def test_legacy_score_migration_strict_from_genesis_no_grandfathering(tmp_path: Path) -> None:
+    """Legacy rows where parent == king are kept; rows where parent != king are NOT grandfathered and earn 0 credit."""
     db_path = tmp_path / "legacy.db"
     db = StreamStateDB(db_path)
+    # seq 1 (+0.2 vs 0 -> crowned, king=1), seq 2 (-0.3 vs 1 -> NOT crowned, king stays 1),
+    # seq 3 (+0.3 vs parent 2 -> legacy repair! NOT against king=1!)
     db.record_score(
         seq=1, uid=10, hotkey="hk1", gpu_id=0, seed=1, seed_block=100, seed_block_hash="0x1",
         n_seqs=4, total_tokens=128, loss_before=3.0, loss_after=2.8, delta_loss=0.2, se=0.01,
@@ -354,6 +356,11 @@ def test_legacy_score_migration_backfills_king_and_crowned(tmp_path: Path) -> No
         seq=2, uid=11, hotkey="hk2", gpu_id=0, seed=2, seed_block=101, seed_block_hash="0x2",
         n_seqs=4, total_tokens=128, loss_before=2.8, loss_after=3.1, delta_loss=-0.3, se=0.01,
         per_seq_before=[2.8] * 4, per_seq_after=[3.1] * 4, eval_seconds=1.0,
+    )
+    db.record_score(
+        seq=3, uid=12, hotkey="hk3", gpu_id=0, seed=3, seed_block=102, seed_block_hash="0x3",
+        n_seqs=4, total_tokens=128, loss_before=3.1, loss_after=2.8, delta_loss=0.3, se=0.01,
+        per_seq_before=[3.1] * 4, per_seq_after=[2.8] * 4, eval_seconds=1.0,
     )
     db.close()
 
@@ -368,9 +375,61 @@ def test_legacy_score_migration_backfills_king_and_crowned(tmp_path: Path) -> No
     try:
         s1 = db2.get_score(1)
         s2 = db2.get_score(2)
+        s3 = db2.get_score(3)
         assert s1 is not None and s1["king_seq"] == 0 and s1["crowned"] == 1
         assert s2 is not None and s2["king_seq"] == 1 and s2["crowned"] == 0
+        # seq 3 was evaluated vs parent 2 != king 1 -> MUST NOT be grandfathered!
+        assert s3 is not None and s3["king_seq"] is None and s3["crowned"] is None
         assert db2.get_current_king_seq() == 1
         assert db2.resolve_king_for_seq(3) == 1
+
+        # Unverified seq 3 gets 0 credit in compute_stream_weights
+        rows = [
+            {"seq": 1, "hotkey": "hk1", "delta_loss": 0.2, "se": 0.01, "king_seq": 0, "crowned": 1},
+            {"seq": 3, "hotkey": "hk3", "delta_loss": 0.3, "se": 0.01, "king_seq": None, "crowned": None},
+        ]
+        dec, norm, dests, _ = compute_stream_weights(rows, {"hk1": 10, "hk3": 12}, head_seq=3)
+        assert "hk3" not in dec
+        assert dests == [10]
+
+        # Invalidating non-king scores deletes seq 3 and leaves seqs 1..2 intact
+        res = db2.invalidate_non_king_scores_from_genesis()
+        assert res["first_invalid_seq"] == 3
+        assert res["deleted_scores"] == 1
+        assert res["current_king_seq"] == 1
+        assert db2.get_score(1) is not None
+        assert db2.get_score(2) is not None
+        assert db2.get_score(3) is None
     finally:
         db2.close()
+
+
+def test_missing_staged_file_requeues_instead_of_skipping(tmp_path: Path) -> None:
+    """If a ready commitment's staged file vanishes, apply_loop re-queues it to pending instead of skipping."""
+    cfg, db, master, schema, first_key, _, direction, _ = _setup_king_env(tmp_path, num_scorers=1)
+    p1, s1 = _make_delta_teu(schema, first_key, direction * 0.2, tmp_path / "u1.teu")
+    c = _commit(1001, 273, "5F273" + "1" * 43, p1, s1)
+    db.record_block_commitments(1001, [c])
+    # Mark ready with a missing staged path (simulating crash after move before DB commit)
+    missing_path = cfg.staging_dir / "1001_1.teu"
+    db.update_commitment_status(1001, 1, "ready", staged_path=str(missing_path))
+    assert not missing_path.exists()
+
+    engine = StreamApplyEngine(cfg, db, master)
+    try:
+        # First step re-queues to pending instead of marking rejected/skipped
+        applied = engine.step_once(wait_prefetch=True)
+        # Re-queued and re-downloaded/applied on the next step (or same step)
+        row = db._conn.execute(
+            "SELECT status, reject_reason FROM stream_commitments WHERE block_number=1001 AND extrinsic_index=1"
+        ).fetchone()
+        assert row is not None
+        assert row["status"] in ("pending", "ready", "applied")
+        assert row["reject_reason"] is None
+        if row["status"] != "applied":
+            applied2 = engine.step_once(wait_prefetch=True)
+            assert len(applied2) == 1
+            assert applied2[0]["seq"] == 1
+    finally:
+        engine.shutdown(wait=True)
+    db.close()
