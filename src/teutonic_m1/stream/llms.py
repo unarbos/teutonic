@@ -33,7 +33,9 @@ SITE_LLMS_KEY = "llms.txt"
 DEFAULT_LLMS_URL = "https://teutonic.ai/llms.txt"
 DEFAULT_REPO_URL = "https://github.com/unarbos/teutonic"
 DEFAULT_SPEC_URL = "https://teutonic.ai/async/SPEC.md"
-DEFAULT_DATA_MANIFEST_URL = "https://text.teutonic.ai/teutonic-text/manifest.json"
+DEFAULT_DATA_MANIFEST_URL = (
+    "https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json"
+)
 DEFAULT_TOKENIZER_ID = "dendriteholdings/teutonic-II-110B-genesis"
 DEFAULT_TOKENIZER_REV = "8f971f030f5d801f812540007b396058f69cc08a"
 
