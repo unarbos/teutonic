@@ -260,6 +260,35 @@
       .verdict.error {
         color: var(--bad);
       }
+      .run-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        margin-top: 10px;
+      }
+      .run-tabs[hidden] {
+        display: none;
+      }
+      .run-tabs button {
+        border: var(--border);
+        background: var(--paper);
+        color: var(--ink);
+        padding: 3px 8px;
+        font: 600 11px/1 var(--font);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+      .run-tabs button:hover,
+      .run-tabs button[aria-selected="true"] {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .run-tabs button:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
       .history-filters {
         display: flex;
         flex-wrap: wrap;
@@ -824,6 +853,7 @@
       <section class="hero">
         <img alt="Teuton" class="logo" src="/favicon.png" />
         <h1>Teutonic</h1>
+        <nav id="run-tabs" class="run-tabs" aria-label="Runs" hidden></nav>
         <div id="status" role="status">Loading validator data…</div>
       </section>
       <section id="mini-loss">
@@ -1569,7 +1599,84 @@
           loss();
         }
         let offline = false;
+        // Run tabs: runs/index.json lists every run; archived runs are frozen
+        // snapshots with the same schema as live.json.
+        const tabs = el("run-tabs"),
+          archive = new Map();
+        let runs = [],
+          currentRun = null,
+          selected = null,
+          shownRun = null,
+          timer = null;
+        const runNumber = (id) => String(Number(String(id).replace(/\D+/g, "")));
+        const isArchived = () =>
+          selected !== null && currentRun !== null && selected !== currentRun;
+        function drawTabs() {
+          tabs.replaceChildren(
+            ...runs.map((r) => {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.textContent = "Run " + runNumber(r.id);
+              b.dataset.run = r.id;
+              b.setAttribute("role", "tab");
+              b.setAttribute("aria-selected", String(r.id === selected));
+              b.title =
+                r.id === currentRun ? "Live run" : "Archived run (frozen)";
+              b.onclick = () => selectRun(r.id);
+              return b;
+            }),
+          );
+          tabs.hidden = runs.length === 0;
+        }
+        async function loadRuns() {
+          try {
+            const res = await fetch("/dashboard-v4/runs/index.json", {
+              cache: "no-cache",
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw Error(res.status);
+            const idx = await res.json();
+            if (!Array.isArray(idx.runs) || !idx.runs.length) return;
+            runs = idx.runs;
+            currentRun = idx.current || runs.at(-1).id;
+            if (selected === null || !runs.some((r) => r.id === selected)) {
+              const want = new URLSearchParams(location.search).get("run");
+              selected = runs.some((r) => r.id === want) ? want : currentRun;
+            }
+            drawTabs();
+          } catch (e) {
+            console.warn("Run index", e);
+          }
+        }
+        function selectRun(id) {
+          if (id === selected) return;
+          selected = id;
+          last = null;
+          start = 0;
+          end = 0;
+          scores = [];
+          offline = false;
+          drawTabs();
+          const url = new URL(location.href);
+          if (id === currentRun) url.searchParams.delete("run");
+          else url.searchParams.set("run", id);
+          history.replaceState(null, "", url);
+          clearTimeout(timer);
+          refresh();
+        }
+        function valid(d) {
+          return (
+            d.schema === 4 &&
+            d.validator.mode === "async_stream" &&
+            d.network.length
+          );
+        }
         function health() {
+          if (isArchived() && shownRun === selected && last) {
+            el("status").textContent =
+              "Run " + runNumber(selected) + " · archived";
+            return;
+          }
           el("status").textContent = !offline
             ? ""
             : last
@@ -1577,19 +1684,39 @@
               : "Data unavailable · retrying";
         }
         async function refresh() {
+          clearTimeout(timer);
+          const run = selected;
           try {
+            if (isArchived()) {
+              let d = archive.get(run);
+              if (!d) {
+                const res = await fetch(
+                  "/dashboard-v4/runs/" + encodeURIComponent(run) + "/live.json",
+                  { cache: "no-cache", signal: AbortSignal.timeout(15000) },
+                );
+                if (!res.ok) throw Error(res.status);
+                d = await res.json();
+                if (!valid(d)) throw Error("Unsupported snapshot");
+                archive.set(run, d);
+              }
+              if (run !== selected) return;
+              if (last !== d) {
+                render(d);
+                last = d;
+              }
+              shownRun = run;
+              offline = false;
+              health();
+              return; // frozen: no live polling while viewing an archived run
+            }
             const res = await fetch("/dashboard-v4/live.json", {
               cache: "no-cache",
               signal: AbortSignal.timeout(15000),
             });
             if (!res.ok) throw Error(res.status);
             const d = await res.json();
-            if (
-              d.schema !== 4 ||
-              d.validator.mode !== "async_stream" ||
-              !d.network.length
-            )
-              throw Error("Unsupported snapshot");
+            if (!valid(d)) throw Error("Unsupported snapshot");
+            if (isArchived() || run !== selected) return;
             if (
               !last ||
               d.block_tip !== last.block_tip ||
@@ -1599,13 +1726,15 @@
               render(d);
               last = d;
             }
+            shownRun = currentRun;
             offline = false;
           } catch (e) {
             console.warn("Dashboard refresh", e);
-            offline = true;
+            if (run === selected) offline = true;
           }
           health();
-          setTimeout(refresh, 15000);
+          if (!isArchived()) timer = setTimeout(refresh, 15000);
+          else if (offline) timer = setTimeout(refresh, 15000);
         }
         new ResizeObserver(() => {
           if (last) {
@@ -1617,7 +1746,17 @@
           timestamps();
           health();
         }, 10000);
-        refresh();
+        loadRuns().then(refresh);
+        setInterval(async () => {
+          const before = currentRun;
+          await loadRuns();
+          if (before !== null && currentRun !== before && selected === before) {
+            // A new run went live: follow it unless an archive is open.
+            selected = currentRun;
+            drawTabs();
+          }
+          if (isArchived() && shownRun !== selected) refresh();
+        }, 60000);
       })();
     </script>
   </body>

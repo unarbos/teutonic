@@ -1,0 +1,49 @@
+{
+  "current": "run-0002",
+  "runs": [
+    {
+      "config": {
+        "format": "teu1+teu2-sparse",
+        "max_update_bytes": 4026531840,
+        "norm_cap_ratio": 0.01,
+        "scoring": {
+          "credit": "max(0,mean-2*SE)",
+          "crown": "batch0_delta>0",
+          "pay_half_life_updates": 23,
+          "rule": "king"
+        }
+      },
+      "data_prefix": "stream/runs/run-0001/",
+      "end_block": 9809693,
+      "end_time": "2026-12-26T21:33:03Z",
+      "id": "run-0001",
+      "start_block": 9808478,
+      "start_time": "2026-12-26T17:33:32Z",
+      "status": "archived"
+    },
+    {
+      "config": {
+        "checkpoint_prefix": "checkpoints/mech1/epoch_0000",
+        "format": "teu2-fragment-only",
+        "fragment_enforce_block": 9809757,
+        "fragment_norm_cap_ratio": 0.25,
+        "fragments_version": "fragments_v1",
+        "max_update_bytes": 4026531840,
+        "scoring": {
+          "credit": "max(0,mean-2*SE)",
+          "crown": "batch0_delta>0",
+          "pay_carryover": true,
+          "pay_half_life_updates": 23,
+          "rule": "king"
+        }
+      },
+      "data_prefix": "stream/runs/run-0002/",
+      "end_block": null,
+      "end_time": null,
+      "id": "run-0002",
+      "start_block": 9809757,
+      "start_time": "2026-12-26T21:45:17Z",
+      "status": "live"
+    }
+  ]
+}

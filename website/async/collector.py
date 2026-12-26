@@ -184,7 +184,7 @@ def build(d, log, score_log, blocks, usd, prior_scores=()):
     }
     logged = scores.copy()
     for u in d["recent_updates"]:
-        if u["status"] == "scored":
+        if u["status"] in ("scored", "voided"):
             scores[u["seq"]] = u
         else:
             scores.pop(u["seq"], None)
@@ -193,9 +193,20 @@ def build(d, log, score_log, blocks, usd, prior_scores=()):
     updates = []
     stats = defaultdict(lambda: dict(wins=0, total_loss=0.0, scored=0, commits=0))
     matched = set()
+    # A reset starts a new run: earlier updates stay in the log (and in the
+    # carried-over miner stats) but are not part of the current run's curve.
+    resets = {
+        u["seq"]
+        for u in log[1 : head + 1]
+        if u.get("kind") == "reset" or u.get("type") == "reset"
+    }
+    run_start = max(resets, default=0)
+    run_block = log[run_start].get("reset_block") or 0 if run_start else 0
     for i, u in enumerate(log[1 : head + 1], 1):
         if u["seq"] != i or u["prev_head_hash"] != log[i - 1]["head_hash"]:
             raise ValueError("broken log")
+        if i in resets:
+            continue
         if not re.fullmatch(
             r"stream/updates/[0-9]+_[0-9a-f]{16}\.teu", u["public_key"]
         ):
@@ -218,8 +229,11 @@ def build(d, log, score_log, blocks, usd, prior_scores=()):
         }
         matched.add((u["block_number"], u["extrinsic_index"]))
         st = stats[hk]
+        in_run = i > run_start
         st["commits"] += 1
         sc = scores.get(i)
+        if sc and (sc.get("loss_before") is None or sc.get("loss_after") is None):
+            sc = None
         if sc:
             if sc["hotkey"] != hk or not math.isclose(
                 sc["loss_before"] - sc["loss_after"], sc["delta_loss"], abs_tol=1e-6
@@ -248,10 +262,13 @@ def build(d, log, score_log, blocks, usd, prior_scores=()):
             st["total_loss"] += sc["delta_loss"]
             st["scored"] += 1
         row["status"] = "scored" if sc else "scoring"
-        updates.append(row)
+        if in_run:
+            updates.append(row)
     pending = []
     for b in blocks:
         if b["block"] < START:
+            continue
+        if b["block"] < run_block:
             continue
         for c in b["commitments"]:
             if not c.get("stream") or (b["block"], c["index"]) in matched:
@@ -327,10 +344,18 @@ def snapshot(blocks):
         usd = pool.submit(quote)
         dashboard = json.loads(d.result())
         records_now = scores.result()
+        current_run = None
         try:
-            return build(
+            current_run = json.loads(get(STREAM + "runs/index.json")).get("current")
+        except Exception:
+            current_run = None
+        try:
+            out = build(
                 dashboard, logs.result(), records_now, blocks, usd.result(), _recent_scores
             )
+            if current_run:
+                out["current_run"] = current_run
+            return out
         finally:
             recent = {u["seq"] for u in dashboard["recent_updates"]}
             _recent_scores.append({r["seq"]: r for r in records_now if r["seq"] in recent})
