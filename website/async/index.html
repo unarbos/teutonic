@@ -552,6 +552,13 @@
       :root .table-wrap :is(td, th) {
         font-variant-numeric: tabular-nums;
       }
+      #feed td.samples {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      #feed td.samples[title] {
+        cursor: help;
+      }
       .timestamps {
         display: flex;
         align-items: baseline;
@@ -789,13 +796,15 @@
               <col style="width: 22%" />
               <col style="width: 14%" />
               <col style="width: 14%" />
-              <col style="width: 44%" />
+              <col style="width: 21%" />
+              <col style="width: 23%" />
             </colgroup>
             <thead>
               <tr>
                 <th>UID</th>
                 <th>Status</th>
                 <th>Loss reduction</th>
+                <th>Samples</th>
                 <th>File size</th>
                 <th colspan="1">Time</th>
               </tr>
@@ -1016,7 +1025,31 @@
             );
           }
         }
+        function sampleCell(update) {
+          const {
+            eval_samples: seqs,
+            eval_batches: batches,
+            eval_tokens: tokens,
+          } = update || {};
+          const valid = (n) => Number.isSafeInteger(n) && n >= 0;
+          if (!valid(seqs) || !valid(batches)) return "<td>–</td>";
+          const label =
+            seqs.toLocaleString("en-US") +
+            (seqs === 1 ? " seq" : " seqs") +
+            " · " +
+            batches.toLocaleString("en-US") +
+            (batches === 1 ? " batch" : " batches");
+          const hint = valid(tokens)
+            ? ' title="' + tokens.toLocaleString("en-US") + ' tokens"'
+            : "";
+          return '<td class="samples"' + hint + ">" + label + "</td>";
+        }
         function feed(data) {
+          const evaluations = new Map(
+            (data.validator.recent_updates || [])
+              .filter((u) => Number.isSafeInteger(u.seq))
+              .map((u) => [u.seq, u]),
+          );
           const v = data.validator,
             s = v.stream,
             q = s.queue_depth,
@@ -1084,14 +1117,16 @@
                   tone(r.delta_loss) +
                   '">' +
                   signed(r.delta_loss) +
-                  "</td><td>" +
+                  "</td>" +
+                  sampleCell(evaluations.get(r.seq)) +
+                  "<td>" +
                   link +
                   "</td><td>" +
                   stamp +
                   "</td></tr>"
                 );
               })
-              .join("") || empty(5, "Waiting for commitments");
+              .join("") || empty(6, "Waiting for commitments");
           parent.scrollTop = pos;
           timestamps();
         }

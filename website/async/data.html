@@ -95,6 +95,13 @@ python3 -m http.server 8080 --bind 127.0.0.1</pre>
         · <a href="/async/SPEC.md">Protocol</a>
       </li>
       <li>
+        The Samples column matches <code>validator.recent_updates</code> by
+        sequence. It shows <code>eval_samples</code> sequences and
+        <code>eval_batches</code> batches. Hover for <code>eval_tokens</code>. A
+        dash means counts are unavailable, including updates outside the
+        validator’s recent window.
+      </li>
+      <li>
         <code>updates</code> joins the logs by sequence through the validator
         head. Head links, hotkeys and differences are checked. The validator
         snapshot resolves races with the scorer. Each verified file URL is the
