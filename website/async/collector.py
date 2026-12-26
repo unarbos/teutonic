@@ -158,20 +158,20 @@ def sample_counts(score, logged):
     ):
         return {}
     n, t = logged.get("n_seqs"), logged.get("total_tokens")
+    batches = logged.get("eval_batches", 1)
     if (
-        not valid(n)
+        not valid(batches)
+        or not batches
+        or not valid(n)
         or not valid(t)
         or not n
-        or any(
-            k in logged
-            for k in ("batch_idx", "batch_index", "eval_batches", "batch_count")
-        )
+        or any(k in logged for k in ("batch_idx", "batch_index", "batch_count"))
     ):
         return {}
-    return dict(eval_samples=n, eval_tokens=t, eval_batches=1)
+    return dict(eval_samples=n, eval_tokens=t, eval_batches=batches)
 
 
-def build(d, log, score_log, blocks, usd):
+def build(d, log, score_log, blocks, usd, prior_scores=()):
     if d["mode"] != "async_stream" or d["network"]["netuid"] != 3:
         raise ValueError("unexpected validator")
     head = d["stream"]["head_seq"]
@@ -237,7 +237,13 @@ def build(d, log, score_log, blocks, usd):
                     )
                 }
             )
-            row.update(sample_counts(sc, logged.get(i)))
+            counts = sample_counts(sc, logged.get(i))
+            if not counts:
+                for previous in reversed(prior_scores):
+                    counts = sample_counts(sc, previous.get(i))
+                    if counts:
+                        break
+            row.update(counts)
             st["wins"] += int(sc["delta_loss"] > 0)
             st["total_loss"] += sc["delta_loss"]
             st["scored"] += 1
@@ -309,15 +315,25 @@ def build(d, log, score_log, blocks, usd):
     )
 
 
+# A rescore may replace a log entry before the public snapshot catches up.
+_recent_scores = deque(maxlen=4)
+
+
 def snapshot(blocks):
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         d = pool.submit(get, SITE + "/mech1-dashboard.json")
         logs = pool.submit(records, STREAM + "log.jsonl")
         scores = pool.submit(records, STREAM + "scores.jsonl")
         usd = pool.submit(quote)
-        return build(
-            json.loads(d.result()), logs.result(), scores.result(), blocks, usd.result()
-        )
+        dashboard = json.loads(d.result())
+        records_now = scores.result()
+        try:
+            return build(
+                dashboard, logs.result(), records_now, blocks, usd.result(), _recent_scores
+            )
+        finally:
+            recent = {u["seq"] for u in dashboard["recent_updates"]}
+            _recent_scores.append({r["seq"]: r for r in records_now if r["seq"] in recent})
 
 
 def output(name, obj, publish):

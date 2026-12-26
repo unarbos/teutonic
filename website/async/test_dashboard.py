@@ -99,6 +99,17 @@ class DashboardTests(unittest.TestCase):
             (row["eval_samples"], row["eval_batches"], row["eval_tokens"]),
             (32, 1, 49911),
         )
+        for batches in (1, 3):
+            score.update(eval_batches=batches)
+            row = snapshot()["updates"][0]
+            self.assertEqual(row["eval_tokens"], 49911)
+            self.assertEqual(row["eval_batches"], batches)
+        newer = dict(score, scored_at_utc="w", total_tokens=61000)
+        cached = build(d, [dict(head_hash="a"), update], [newer], [b], {}, [{1: score}])
+        self.assertEqual(cached["updates"][0]["eval_tokens"], 49911)
+        score.update(eval_batches=0)
+        self.assertNotIn("eval_tokens", snapshot()["updates"][0])
+        score.update(eval_batches=1)
         d["recent_updates"][0].update(
             eval_samples=96, eval_batches=3, eval_tokens=151000
         )

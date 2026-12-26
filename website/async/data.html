@@ -100,8 +100,9 @@ python3 -m http.server 8080 --bind 127.0.0.1</pre>
         <code>eval_samples</code> sequences and
         <code>eval_batches</code> batches. When only those counts are available
         they appear with their units instead. Older scores use matching records
-        in <code>scores.jsonl</code>. The original scorer recorded one batch,
-        with <code>n_seqs</code> sequences and <code>total_tokens</code> tokens.
+        in <code>scores.jsonl</code>. The collector reads <code>n_seqs</code>,
+        <code>total_tokens</code> and <code>eval_batches</code> from each score.
+        Original single-batch records omit the batch count.
         The public <code>updates</code> array includes these backfilled counts.
         A dash means no verified count is available.
       </li>
