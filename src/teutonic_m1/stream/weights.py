@@ -708,14 +708,32 @@ class StreamWeightSetter:
                 logger.warning("Failed to publish stream/weights_window.json: %s", exc)
 
         if not self.should_submit_for_tempo(window, ts):
-            reason = "already_submitted" if window.get("submitted_block") is not None else "not_due"
-            return {
-                "submitted": False,
-                "reason": reason,
-                "window": window,
-                "window_payload": payload,
-                "tempo_status": ts,
-            }
+            # Late fallback: if the main loop stalled through the close margin of the
+            # previous tempo (e.g. a long dense apply), that window rolled over without
+            # a submission. Submit its block-weighted average now instead of skipping it.
+            prev = None
+            if int(ts.tempo) > 0:
+                prev = self.db.get_weight_window(int(ts.last_epoch_block) - int(ts.tempo))
+            if (
+                prev is not None
+                and prev.get("submitted_block") is None
+                and int(prev.get("total_blocks") or 0) > 0
+            ):
+                logger.warning(
+                    "Previous tempo window %s missed its close margin; submitting it late at block %d",
+                    prev.get("tempo_start_block"),
+                    ts.current_block,
+                )
+                window = prev
+            else:
+                reason = "already_submitted" if window.get("submitted_block") is not None else "not_due"
+                return {
+                    "submitted": False,
+                    "reason": reason,
+                    "window": window,
+                    "window_payload": payload,
+                    "tempo_status": ts,
+                }
 
         avg_shares, dests, weights_u16 = compute_window_average_weights(
             window["accumulated"],
@@ -738,11 +756,11 @@ class StreamWeightSetter:
                 scores=decayed,
             )
             self.db.mark_weight_window_submitted(
-                tempo_start_block=ts.last_epoch_block,
+                tempo_start_block=int(window["tempo_start_block"]),
                 submitted_block=ts.current_block,
                 tx_hash=None,
             )
-            window = self.db.get_weight_window(ts.last_epoch_block) or window
+            window = self.db.get_weight_window(int(window["tempo_start_block"])) or window
             payload = build_weights_window_payload(
                 window,
                 netuid=self.cfg.netuid,
@@ -816,11 +834,11 @@ class StreamWeightSetter:
             )
             if ok:
                 self.db.mark_weight_window_submitted(
-                    tempo_start_block=ts.last_epoch_block,
+                    tempo_start_block=int(window["tempo_start_block"]),
                     submitted_block=ts.current_block,
                     tx_hash=tx_hash,
                 )
-                window = self.db.get_weight_window(ts.last_epoch_block) or window
+                window = self.db.get_weight_window(int(window["tempo_start_block"])) or window
                 payload = build_weights_window_payload(
                     window,
                     netuid=self.cfg.netuid,

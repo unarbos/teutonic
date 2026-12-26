@@ -567,3 +567,24 @@ def test_tempo_weight_setter_timing_retry_rate_limit_and_restart(tmp_path: Path)
         res = setter.step_tempo_weights(r2_publisher=r2)
         assert res["submitted"] is True
         assert len(chain.submissions) == 2
+
+        # 10. Next tempo (start 1720) accumulates, but the loop stalls through its close margin
+        chain.last_epoch_block = 1720
+        chain.block = 1725
+        res = setter.step_tempo_weights(r2_publisher=r2)
+        assert res["submitted"] is False and res["reason"] == "not_due"
+
+        # 11. First tick after rollover (start 2080): the missed 1720 window is submitted late
+        chain.last_epoch_block = 2080
+        chain.block = 2090
+        res = setter.step_tempo_weights(r2_publisher=r2)
+        assert res["submitted"] is True
+        assert len(chain.submissions) == 3
+        assert db.get_weight_window(1720)["submitted_block"] == 2090
+        assert db.get_weight_window(2080)["submitted_block"] is None
+
+        # 12. Late window is not re-submitted; current window waits for its own close
+        chain.block = 2095
+        res = setter.step_tempo_weights(r2_publisher=r2)
+        assert res["submitted"] is False and res["reason"] == "not_due"
+        assert len(chain.submissions) == 3
