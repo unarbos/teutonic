@@ -596,7 +596,7 @@ class StreamScorerWorker:
             )
         return patch_out if want_patch else None
 
-    def _seek_master_to(self, target_seq: int) -> None:
+    def _seek_master_to(self, target_seq: int, *, build_patch: bool = True) -> None:
         """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
         target_seq = int(target_seq)
         last_reset_seq = self.db.get_last_reset_seq() or 0
@@ -654,7 +654,10 @@ class StreamScorerWorker:
             inter = self.db.list_updates(after_seq=self.master.head_seq, up_to_seq=target_seq)
             start_seq = self.master.head_seq
             start_hash = self.master.head_hash
-            if len(inter) >= 2 and self._max_patch_cache > 0:
+            if not build_patch:
+                for u in inter:
+                    self._apply_single_update_with_cache(u, store_in_cache=False, want_patch=False)
+            elif len(inter) >= 2 and self._max_patch_cache > 0:
                 self._pair_patch = None
                 collapsed: dict[str, tuple[Optional[np.ndarray], np.ndarray, np.ndarray]] = {}
                 collapsed_bytes = 0
@@ -746,7 +749,7 @@ class StreamScorerWorker:
             torch.cuda.empty_cache()
         self.master = self._init_master(device=self._master_device, max_seq=target_seq)
         if self.master.head_seq < target_seq:
-            self._seek_master_to(target_seq)
+            self._seek_master_to(target_seq, build_patch=build_patch)
 
     def _publish_logs(self, batch_rec: dict[str, Any]) -> None:
         """Persist scores.jsonl (aggregated) and score_batches.jsonl (append-only) and push to R2."""
@@ -830,7 +833,7 @@ class StreamScorerWorker:
         t0 = time.monotonic()
 
         # 1. Position master at king K_i (usually target_seq - 1; backward sparse patches otherwise)
-        self._seek_master_to(king_seq)
+        self._seek_master_to(king_seq, build_patch=False)
         if preempt_cb is not None and preempt_cb():
             raise PreemptedError("Preempted before sampling")
 
@@ -1021,3 +1024,4 @@ class StreamScorerWorker:
                     time.sleep(max(2.0, poll_interval_seconds))
         finally:
             self.close()
+

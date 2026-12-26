@@ -833,16 +833,25 @@ def _apply_section_inplace(
         patch_new = np.empty(n, dtype=np.float32)
 
     if sec.index_mode == TEU2_INDEX_DENSE:
+        cuda_int4 = (not is_cpu) and (sec.dtype == TEU2_DTYPE_INT4_BLOCK)
+        scales_cuda = (
+            torch.from_numpy(
+                np.array(
+                    np.frombuffer(raw, dtype="<f4", count=sec.n_scales, offset=sec.scales_offset),
+                    copy=True,
+                )
+            ).to(device=tensor.device, dtype=torch.float32)
+            if cuda_int4
+            else None
+        )
+        t_scale_f = float(t_scale)
+        has_t_scale = t_scale != np.float32(1.0)
         for start in range(0, numel, _SECTION_CHUNK_ELEMS):
             cnt = min(_SECTION_CHUNK_ELEMS, numel - start)
             end = start + cnt
-            raw_val = _decode_section_values_chunk_f32(raw, sec, start, cnt)
-            if t_scale != np.float32(1.0):
-                scaled_val = (raw_val * t_scale).astype(np.float32)
-            else:
-                scaled_val = raw_val
-
             if is_cpu:
+                raw_val = _decode_section_values_chunk_f32(raw, sec, start, cnt)
+                scaled_val = (raw_val * t_scale).astype(np.float32) if has_t_scale else raw_val
                 assert w_np is not None
                 old_c = w_np[start:end]
                 new_c = (old_c + scaled_val).astype(np.float32)
@@ -858,7 +867,38 @@ def _apply_section_inplace(
                     patch_new[start:end] = new_c
                 w_np[start:end] = new_c
             else:
-                val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
+                if cuda_int4:
+                    assert scales_cuda is not None
+                    byte_start = start // 2
+                    byte_end = (start + cnt + 1) // 2
+                    packed_np = np.frombuffer(
+                        raw, dtype=np.uint8, count=byte_end - byte_start, offset=sec.values_offset + byte_start
+                    )
+                    p_t = torch.from_numpy(np.array(packed_np, copy=True)).to(device=tensor.device, dtype=torch.uint8)
+                    lo = (p_t & 0x0F).to(torch.int8) - 8
+                    hi = (p_t >> 4).to(torch.int8) - 8
+                    q_start = start - byte_start * 2
+                    q_t = torch.stack((lo, hi), dim=-1).reshape(-1)[q_start : q_start + cnt]
+                    sb = sec.scale_block
+                    first_blk = start // sb
+                    last_blk = (start + cnt - 1) // sb
+                    if first_blk == last_blk:
+                        val_t = q_t.to(torch.float32) * scales_cuda[first_blk]
+                    elif (start % sb) == 0 and (cnt % sb) == 0:
+                        n_blk = cnt // sb
+                        val_t = (
+                            q_t.reshape(n_blk, sb).to(torch.float32)
+                            * scales_cuda[first_blk : first_blk + n_blk, None]
+                        ).reshape(-1)
+                    else:
+                        blk_idx = torch.arange(start, start + cnt, device=tensor.device, dtype=torch.long) // sb
+                        val_t = q_t.to(torch.float32) * scales_cuda[blk_idx]
+                    if has_t_scale:
+                        val_t = val_t * t_scale_f
+                else:
+                    raw_val = _decode_section_values_chunk_f32(raw, sec, start, cnt)
+                    scaled_val = (raw_val * t_scale).astype(np.float32) if has_t_scale else raw_val
+                    val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
                 old_t = flat[start:end]
                 new_t = old_t + val_t
                 if return_delta_sq:
@@ -1962,3 +2002,4 @@ def encode_fragment_teu2(
         "file_bytes": file_size,
         "sha256_hex": sha.hexdigest(),
     }
+
