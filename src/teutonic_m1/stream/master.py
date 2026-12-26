@@ -29,6 +29,7 @@ from teutonic_m1.stream.config import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MAX_TOTAL_ENTRIES,
     DEFAULT_MAX_UPDATE_BYTES,
+    DEFAULT_FRAGMENT_NORM_CAP_RATIO,
     DEFAULT_NORM_CAP_FLOOR,
     DEFAULT_NORM_CAP_RATIO,
     DEFAULT_TOP_K,
@@ -38,6 +39,7 @@ from teutonic_m1.stream.wire import (
     apply_update_to_state,
     build_canonical_schema,
     compute_update_tensor_delta_norms,
+    detect_teu2_fragment,
     float32_to_hex,
     hex_to_float32,
 )
@@ -281,8 +283,14 @@ class FP32MasterState:
         *,
         norm_cap_ratio: float = DEFAULT_NORM_CAP_RATIO,
         norm_cap_floor: float = DEFAULT_NORM_CAP_FLOOR,
+        fragment_norm_cap_ratio: Optional[float] = DEFAULT_FRAGMENT_NORM_CAP_RATIO,
     ) -> tuple[dict[int, np.float32], dict[str, str]]:
-        """Compute per-tensor norm cap scale factors against current fp32 master weights.
+        """Compute norm cap scale factors against current fp32 master weights.
+
+        For dense single-fragment TEU2 updates (Streaming-DiLoCo), applies a single
+        per-fragment norm cap: ||Delta_frag|| <= fragment_norm_cap_ratio * max(||W_frag||, floor),
+        recording the same float32 scale on every tensor in the fragment so replay is exact.
+        For legacy sparse TEU1/TEU2 updates, applies the per-tensor norm cap.
 
         Returns:
             (scales_by_idx, tensor_scales_hex) where both contain ONLY tensors with scale != 1.0.
@@ -297,6 +305,36 @@ class FP32MasterState:
         sq_norms = self._ensure_tensor_sq_norms_f64()
         scales_by_idx: dict[int, np.float32] = {}
         scales_hex: dict[str, str] = {}
+
+        frag = None
+        if fragment_norm_cap_ratio is not None:
+            try:
+                frag = detect_teu2_fragment(
+                    teu_path,
+                    self.model_config,
+                    max_update_bytes=self.max_update_bytes,
+                    max_decompressed_bytes=self.max_decompressed_bytes,
+                    max_total_entries=self.max_total_entries,
+                )
+            except Exception:  # noqa: BLE001
+                frag = None
+
+        if frag is not None:
+            frag_delta_sq = sum(float(delta_norms[tid]) ** 2 for tid in frag.tensor_ids)
+            frag_delta_norm = math.sqrt(max(0.0, frag_delta_sq))
+            if frag_delta_norm > 0.0:
+                frag_w_sq = sum(max(0.0, sq_norms[nm]) for nm in frag.tensor_names)
+                frag_w_norm = math.sqrt(max(0.0, frag_w_sq))
+                effective_w_norm = max(frag_w_norm, float(norm_cap_floor))
+                cap = float(fragment_norm_cap_ratio) * effective_w_norm
+                if frag_delta_norm > cap:
+                    scale_f = np.float32(cap / frag_delta_norm)
+                    if scale_f != np.float32(1.0):
+                        hex_s = float32_to_hex(float(scale_f))
+                        for tid in frag.tensor_ids:
+                            scales_by_idx[tid] = scale_f
+                            scales_hex[str(tid)] = hex_s
+            return scales_by_idx, scales_hex
 
         for layout, delta_norm in zip(self.schema.tensors, delta_norms):
             if delta_norm <= 0.0:
@@ -326,6 +364,7 @@ class FP32MasterState:
         *,
         norm_cap_ratio: float = DEFAULT_NORM_CAP_RATIO,
         norm_cap_floor: float = DEFAULT_NORM_CAP_FLOOR,
+        fragment_norm_cap_ratio: Optional[float] = DEFAULT_FRAGMENT_NORM_CAP_RATIO,
         recorded_tensor_scales_hex: Optional[Mapping[str, str]] = None,
         checkpoint_snap: bool = False,
         patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
@@ -346,6 +385,7 @@ class FP32MasterState:
                 teu_path,
                 norm_cap_ratio=norm_cap_ratio,
                 norm_cap_floor=norm_cap_floor,
+                fragment_norm_cap_ratio=fragment_norm_cap_ratio,
             )
 
         delta_sq_out: Optional[dict[str, float]] = (
@@ -598,28 +638,3 @@ class FP32MasterState:
                         f"reset head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
                     )
                 applied += 1
-                continue
-
-            teu_path = Path(resolve_teu_path(entry))
-            update_sha = str(entry["update_sha256"]).lower()
-            if verify_sha256:
-                actual_sha = sha256_file(teu_path)
-                if actual_sha != update_sha:
-                    raise HashChainError(
-                        f"SHA-256 mismatch for seq={seq} ({teu_path}): {actual_sha} != {update_sha}"
-                    )
-            scales_hex = entry.get("tensor_scales_hex") or {}
-            snap = bool(entry.get("checkpoint_snap", False))
-            _, new_hash = self.apply_update(
-                teu_path,
-                update_sha,
-                recorded_tensor_scales_hex=scales_hex,
-                checkpoint_snap=snap,
-            )
-            expected_hash = str(entry["head_hash"])
-            if new_hash != expected_hash:
-                raise HashChainError(
-                    f"head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
-                )
-            applied += 1
-        return applied

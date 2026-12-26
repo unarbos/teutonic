@@ -262,6 +262,9 @@ class StreamR2Publisher:
         last_reset_seq: Optional[int] = None,
         last_reset_block: Optional[int] = None,
         base_checkpoint: Optional[Mapping[str, Any]] = None,
+        llms_version: Optional[str] = None,
+        breaking_change_at: Optional[str] = None,
+        current_run: Optional[str] = None,
     ) -> None:
         if self.public_store is None:
             return
@@ -278,6 +281,9 @@ class StreamR2Publisher:
             "last_reset_seq": int(last_reset_seq) if last_reset_seq is not None else None,
             "last_reset_block": int(last_reset_block) if last_reset_block is not None else None,
             "base_checkpoint": dict(base_checkpoint) if base_checkpoint is not None else None,
+            "llms_version": llms_version,
+            "breaking_change_at": breaking_change_at,
+            "current_run": current_run,
             "updated_at_utc": _utc_iso(),
         }
         self.public_store.upload_json(
@@ -321,6 +327,9 @@ class StreamR2Publisher:
         last_reset_seq: Optional[int] = None,
         last_reset_block: Optional[int] = None,
         base_checkpoint: Optional[Mapping[str, Any]] = None,
+        llms_version: Optional[str] = None,
+        breaking_change_at: Optional[str] = None,
+        current_run: Optional[str] = None,
     ) -> None:
         if self.public_store is None:
             return
@@ -339,6 +348,9 @@ class StreamR2Publisher:
                 last_reset_seq=last_reset_seq,
                 last_reset_block=last_reset_block,
                 base_checkpoint=base_checkpoint,
+                llms_version=llms_version,
+                breaking_change_at=breaking_change_at,
+                current_run=current_run,
             )
         finally:
             if tmp_path is not None:
@@ -427,6 +439,54 @@ class StreamR2Publisher:
             dict(lease),
             cache_control="no-cache, must-revalidate",
         )
+
+    def publish_json(self, key: str, payload: Mapping[str, Any], *, cache_control: str = "no-cache, must-revalidate") -> None:
+        if self.public_store is None:
+            return
+        self.public_store.upload_json(
+            key,
+            dict(payload),
+            cache_control=cache_control,
+        )
+
+    def publish_bytes(
+        self,
+        key: str,
+        body: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        cache_control: str = "no-cache, must-revalidate",
+    ) -> None:
+        if self.public_store is None:
+            return
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="stream_pub_", delete=False) as tf:
+                tf.write(body)
+                tmp_path = Path(tf.name)
+            self.public_store.upload_file(
+                tmp_path,
+                key,
+                content_type=content_type,
+                cache_control=cache_control,
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def publish_fragments_json(self, payload: Mapping[str, Any]) -> None:
+        self.publish_json("stream/fragments.json", payload, cache_control="no-cache")
+
+    def publish_fragments_stats(self, payload: Mapping[str, Any]) -> None:
+        self.publish_json("stream/fragments_stats.json", payload, cache_control="no-cache")
+
+    def publish_runs_index(self, payload: Mapping[str, Any]) -> None:
+        self.publish_json("stream/runs/index.json", payload, cache_control="no-cache")
+
+    def publish_run_artifact(self, run_id: str, filename: str, body: bytes) -> None:
+        ct = "application/json" if filename.endswith(".json") else "application/x-ndjson"
+        cc = "public, max-age=3600" if filename != "index.json" else "no-cache"
+        self.publish_bytes(f"stream/runs/{run_id}/{filename}", body, content_type=ct, cache_control=cc)
 
     def publish_weights_window(self, payload: Mapping[str, Any]) -> None:
         if self.public_store is None:

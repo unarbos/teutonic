@@ -41,7 +41,7 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 TEU2_MAX_WINDOW_BYTES = 128 * 1024 * 1024  # 128 MiB (windowLog <= 27)
 DEFAULT_MAX_UPDATE_BYTES = 3840 * 1024 * 1024  # 3840 MiB = 4,026,531,840 bytes (10x the original 384 MiB)
 DEFAULT_MAX_DECOMPRESSED_BYTES_CAP = 20 * 1024 * 1024 * 1024  # 20 GiB (10x the original 2 GiB)
-DEFAULT_MAX_TOTAL_ENTRIES = 2_684_354_560  # 10 * 2^28 entries
+DEFAULT_MAX_TOTAL_ENTRIES = 8_053_063_680  # 2 * 3840 MiB (supports dense int4 5B-param fragments)
 DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
 DEFAULT_TEU2_DTYPE = "auto"
 DEFAULT_ZSTD_LEVEL = 3
@@ -51,6 +51,10 @@ TEU2_DTYPE_INT8 = 0
 TEU2_DTYPE_FP16 = 1
 TEU2_DTYPE_BF16 = 2
 TEU2_DTYPE_INT8_BLOCK = 3
+TEU2_DTYPE_INT4_BLOCK = 4
+DEFAULT_TEU2_INT4_SCALE_BLOCK = 64
+FRAGMENTS_VERSION = "fragments_v1"
+DEFAULT_FRAGMENT_NORM_CAP_RATIO = 0.25
 
 TEU2_INDEX_DENSE = 0
 TEU2_INDEX_SPARSE_U16 = 1
@@ -138,9 +142,14 @@ class StreamConfig:
     min_blocks_between_commits: int = 0
     min_hotkey_spacing_blocks: int = DEFAULT_MIN_HOTKEY_SPACING_BLOCKS
 
-    # Norm cap & checkpoints
+    # Norm cap & fragments & checkpoints
     norm_cap_ratio: float = DEFAULT_NORM_CAP_RATIO
     norm_cap_floor: float = DEFAULT_NORM_CAP_FLOOR
+    fragment_norm_cap_ratio: float = DEFAULT_FRAGMENT_NORM_CAP_RATIO
+    fragment_enforce_block: Optional[int] = None
+    fragments_version: str = FRAGMENTS_VERSION
+    active_run_id: str = "run-0002"
+    breaking_change_at: Optional[str] = None
     checkpoint_interval_seconds: float = DEFAULT_CHECKPOINT_INTERVAL_SECONDS
     checkpoint_max_updates: Optional[int] = None
     max_shard_size: str = "5GB"

@@ -37,9 +37,11 @@ from teutonic_m1.stream.r2_stream import (
     stream_update_public_key,
 )
 from teutonic_m1.stream.state_db import StreamStateDB
+from teutonic_m1.stream.fragments import build_fragments_stats, get_fragments
 from teutonic_m1.stream.wire import (
     TEUValidationError,
     build_canonical_schema,
+    detect_teu2_fragment,
     read_update_header,
     validate_update_file,
 )
@@ -423,6 +425,61 @@ class StreamApplyEngine:
         # Latest checkpoint whose files are fully written locally (published in head metadata).
         self._completed_checkpoint_seq = self._last_checkpoint_seq
         self._bg_futures: list[concurrent.futures.Future] = []
+        self.fragments = get_fragments(self.model_config)
+        self.publish_fragments_metadata()
+
+    def publish_fragments_metadata(self) -> None:
+        if self.r2_publisher is None:
+            return
+        try:
+            self.r2_publisher.publish_fragments_json(
+                self.fragments.to_dict(
+                    fragment_norm_cap_ratio=self.cfg.fragment_norm_cap_ratio,
+                    fragment_enforce_block=self.cfg.fragment_enforce_block,
+                )
+            )
+            self.publish_fragments_stats()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed publishing fragments metadata: %s", exc)
+
+    def publish_fragments_stats(self) -> None:
+        if self.r2_publisher is None:
+            return
+        try:
+            after_seq = int(self.db.get_last_reset_seq() or 0)
+            updates = self.db.list_updates(after_seq=after_seq)
+            scores_by_seq = {int(s["seq"]): s for s in self.db.list_all_scores()}
+            stats = build_fragments_stats(
+                self.fragments,
+                updates,
+                scores_by_seq,
+                after_seq=after_seq,
+            )
+            self.r2_publisher.publish_fragments_stats(stats)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed publishing fragments_stats.json: %s", exc)
+
+    def _validate_fragment_policy(self, path: Path, block_number: int) -> tuple[Optional[Any], Optional[str]]:
+        frag = None
+        try:
+            frag = detect_teu2_fragment(
+                path,
+                self.model_config,
+                max_update_bytes=self.cfg.max_update_bytes,
+                max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+                max_total_entries=self.cfg.max_total_entries,
+            )
+        except Exception:  # noqa: BLE001
+            frag = None
+        enforce_blk = self.cfg.fragment_enforce_block
+        if enforce_blk is not None and int(block_number) >= int(enforce_blk):
+            if frag is None:
+                with path.open("rb") as fh:
+                    magic = fh.read(4)
+                if magic == b"TEU1":
+                    return None, "fragment_required_teu1_rejected"
+                return None, "fragment_required_invalid_layout"
+        return frag, None
 
     def shutdown(self, wait: bool = True) -> None:
         self._prefetch_pool.shutdown(wait=wait)
@@ -440,6 +497,9 @@ class StreamApplyEngine:
         last_reset_seq: Optional[int] = None,
         last_reset_block: Optional[int] = None,
         base_checkpoint: Optional[dict[str, Any]] = None,
+        llms_version: Optional[str] = None,
+        breaking_change_at: Optional[str] = None,
+        current_run: Optional[str] = None,
     ) -> None:
         try:
             if self.r2_publisher is None:
@@ -454,7 +514,11 @@ class StreamApplyEngine:
                 last_reset_seq=last_reset_seq,
                 last_reset_block=last_reset_block,
                 base_checkpoint=base_checkpoint,
+                llms_version=llms_version,
+                breaking_change_at=breaking_change_at,
+                current_run=current_run,
             )
+            self.publish_fragments_stats()
             logger.info(
                 "Published seq=%d to R2 in %.2fs", head_seq, time.monotonic() - t0
             )
@@ -562,6 +626,20 @@ class StreamApplyEngine:
                     ext_idx,
                     "rejected",
                     reject_reason=f"invalid_teu:{exc}",
+                )
+                return
+
+            _frag, frag_reject = self._validate_fragment_policy(staged, blk)
+            if frag_reject is not None:
+                staged.unlink(missing_ok=True)
+                self.db.record_skipped_commitment(
+                    block_number=blk,
+                    extrinsic_index=ext_idx,
+                    uid=int(row["uid"]),
+                    hotkey=str(row["hotkey"]),
+                    sha256_hex=str(row["sha256_hex"]),
+                    object_key=str(row["object_key"]),
+                    reason=frag_reject,
                 )
                 return
 
@@ -844,12 +922,27 @@ class StreamApplyEngine:
             )
             base_head_seq = int(hdr.base_head_seq)
 
+            applied_frag, frag_reject = self._validate_fragment_policy(staged, blk)
+            if frag_reject is not None:
+                staged.unlink(missing_ok=True)
+                self.db.record_skipped_commitment(
+                    block_number=blk,
+                    extrinsic_index=ext_idx,
+                    uid=int(nxt["uid"]),
+                    hotkey=str(nxt["hotkey"]),
+                    sha256_hex=str(nxt["sha256_hex"]),
+                    object_key=str(nxt["object_key"]),
+                    reason=frag_reject,
+                )
+                return None
+
             t_apply0 = time.monotonic()
             tensor_scales_hex, new_head_hash = self.master.apply_update(
                 staged,
                 update_sha,
                 norm_cap_ratio=self.cfg.norm_cap_ratio,
                 norm_cap_floor=self.cfg.norm_cap_floor,
+                fragment_norm_cap_ratio=self.cfg.fragment_norm_cap_ratio,
                 checkpoint_snap=do_snap,
             )
             apply_s = time.monotonic() - t_apply0
@@ -893,12 +986,18 @@ class StreamApplyEngine:
                 public_key=public_key,
                 local_path=str(archive_path.resolve()),
                 base_head_seq=base_head_seq,
-                norm_cap_ratio=self.cfg.norm_cap_ratio,
+                norm_cap_ratio=(
+                    self.cfg.fragment_norm_cap_ratio
+                    if applied_frag is not None
+                    else self.cfg.norm_cap_ratio
+                ),
                 tensor_scales_hex=tensor_scales_hex,
                 checkpoint_snap=do_snap,
                 checkpoint_prefix=ckpt_prefix,
                 checkpoint_sha256=ckpt_sha,
                 checkpoint_local_dir=ckpt_local_dir,
+                fragment_id=applied_frag.fragment_id if applied_frag is not None else None,
+                fragment_name=applied_frag.name if applied_frag is not None else None,
                 defer_checkpoint_meta=snap_job is not None,
             )
 
@@ -932,6 +1031,9 @@ class StreamApplyEngine:
                     reset_fields["last_reset_seq"],
                     reset_fields["last_reset_block"],
                     reset_fields["base_checkpoint"],
+                    reset_fields.get("llms_version"),
+                    reset_fields.get("breaking_change_at"),
+                    reset_fields.get("current_run"),
                 )
 
             total_s = time.monotonic() - t_start

@@ -266,6 +266,7 @@ class StreamStateDB:
             )
             self._ensure_reset_columns()
             self._ensure_king_columns()
+            self._ensure_fragment_columns()
 
     def _ensure_king_columns(self) -> None:
         """Add king_seq/crowned columns on existing DBs and backfill legacy parent-scored rows."""
@@ -543,6 +544,21 @@ class StreamStateDB:
                 "ALTER TABLE stream_updates ADD COLUMN reset_reason TEXT"
             )
 
+    def _ensure_fragment_columns(self) -> None:
+        cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(stream_updates)").fetchall()
+        }
+        changed = False
+        if "fragment_id" not in cols:
+            self._conn.execute("ALTER TABLE stream_updates ADD COLUMN fragment_id INTEGER")
+            changed = True
+        if "fragment_name" not in cols:
+            self._conn.execute("ALTER TABLE stream_updates ADD COLUMN fragment_name TEXT")
+            changed = True
+        if changed:
+            self._conn.commit()
+
     def get_genesis(self) -> Optional[dict[str, Any]]:
         raw = self.get_meta("genesis_json")
         return json.loads(raw) if raw else None
@@ -588,6 +604,9 @@ class StreamStateDB:
             "last_reset_seq": self.get_last_reset_seq(),
             "last_reset_block": self.get_last_reset_block(),
             "base_checkpoint": self.get_base_checkpoint(r2_public_url=r2_public_url),
+            "llms_version": self.get_meta("llms_version"),
+            "breaking_change_at": self.get_meta("breaking_change_at"),
+            "current_run": self.get_meta("active_run_id"),
         }
 
     # ----------------------------------------------------------- commitments
@@ -934,6 +953,8 @@ class StreamStateDB:
         checkpoint_prefix: Optional[str] = None,
         checkpoint_sha256: Optional[str] = None,
         checkpoint_local_dir: Optional[str] = None,
+        fragment_id: Optional[int] = None,
+        fragment_name: Optional[str] = None,
         applied_at_utc: Optional[str] = None,
         defer_checkpoint_meta: bool = False,
     ) -> dict[str, Any]:
@@ -951,8 +972,8 @@ class StreamStateDB:
                         update_sha256, public_key, local_path, base_head_seq,
                         norm_cap_ratio, tensor_scales_hex_json, norm_capped_count,
                         checkpoint_snap, checkpoint_prefix, checkpoint_sha256,
-                        applied_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        fragment_id, fragment_name, applied_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(seq),
@@ -973,6 +994,8 @@ class StreamStateDB:
                         1 if checkpoint_snap else 0,
                         checkpoint_prefix,
                         checkpoint_sha256,
+                        int(fragment_id) if fragment_id is not None else None,
+                        str(fragment_name) if fragment_name is not None else None,
                         now,
                     ),
                 )

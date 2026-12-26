@@ -192,6 +192,7 @@ def build_live_settings_markdown(
         f"- **Wire format:** TEU2 (default, zstd-compressed byte-budget sparse/dense diff; see section 6.1) and legacy `{magic_str}` (v{TEU_VERSION}), both accepted. TEU2 limits: `max_update_bytes={int(cfg.max_update_bytes):,}` compressed bytes, `max_total_entries={int(cfg.max_total_entries):,}`. TEU1: `chunk_size={int(cfg.chunk_size)}`, `k={int(cfg.k)}`, `update_bytes={int(schema.expected_file_size):,}` bytes. `{len(schema.tensors)}` tensors, `{int(schema.total_params):,}` params.",
         f"- **Per-tensor norm cap:** `norm_cap_ratio={cfg.norm_cap_ratio:g}`, `norm_cap_floor={cfg.norm_cap_floor:g}`.",
         f"- **Per-hotkey spacing:** `min_hotkey_spacing_blocks={int(cfg.min_hotkey_spacing_blocks)}` blocks (skipped commits logged to `stream/skips.jsonl`).",
+        f"- **Active run & fragments:** `current_run={db.get_meta('active_run_id') or cfg.active_run_id if db is not None else cfg.active_run_id}`, `fragments_version={cfg.fragments_version}`, `fragment_enforce_block={db.get_meta('fragment_enforce_block') or cfg.fragment_enforce_block if db is not None else cfg.fragment_enforce_block}`, `fragment_norm_cap_ratio={cfg.fragment_norm_cap_ratio:g}` (per-fragment norm cap: `||Delta_frag|| <= {cfg.fragment_norm_cap_ratio:g} * max(||W_frag||, {cfg.norm_cap_floor:g})`), `int4-block` (dtype=4, default `scale_block=64`). After `fragment_enforce_block`, ONLY dense single-fragment TEU2 updates are accepted (TEU1 and sparse TEU2 are rejected in `stream/skips.jsonl`). Miner pay/score accumulators (`S_m` and tempo weights) CARRY OVER across resets.",
         f"- **Commit burn:** {burn_line}",
         f"- **Eval:** `eval_seqs={int(cfg.eval_seqs)}`, `eval_seq_len={int(cfg.eval_seq_len)}`, `seed_delay_blocks={int(cfg.seed_delay_blocks)}`, `num_scorers={int(cfg.num_scorers)}`, corpus: {DEFAULT_DATA_MANIFEST_URL}, tokenizer: `{DEFAULT_TOKENIZER_ID}` @ `{DEFAULT_TOKENIZER_REV}`.",
         f"- **Pay & weights (king-based scoring):** Every head `i` is scored against a fixed comparison model `K_i` (the current king, starting at genesis or the last reset checkpoint): `delta_i = loss(K_i) - loss(head_i)` on the same seeded batch. On batch 0, if `delta_i > 0`, head `i` is crowned as king for `i+1`; otherwise `K` stays put. Later batches refine against the same `K_i`. Update credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`. Decaying sum `S_m = sum credit_i * 2^(-(N - n_i) / H_u)` with `pay_half_life_updates={pay_h_u:g}` applied updates (`round(300 / (half_life_blocks * log2(increase_mult)))` from live channel-1 commit-burn config; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if all zero).",
@@ -202,6 +203,9 @@ def build_live_settings_markdown(
         f"  - Skips log: {r2_base}/stream/skips.jsonl",
         f"  - Live tempo weights accumulator: {r2_base}/stream/weights_window.json",
         f"  - Latest checkpoint pointer: {r2_base}/stream/checkpoints/latest.json",
+        f"  - Active runs index: {r2_base}/stream/runs/index.json",
+        f"  - Fragment partition ({cfg.fragments_version}): {r2_base}/stream/fragments.json",
+        f"  - Per-fragment stats: {r2_base}/stream/fragments_stats.json",
         f"  - Presigned upload manifest: {r2_base}/stream/presigned/manifest.json",
         "  - Live dashboard JSON: https://teutonic.ai/mech1-dashboard.json",
     ]
@@ -261,7 +265,14 @@ def render_llms_txt(
     content_sha256 = hashlib.sha256(canonical_for_hash.encode("utf-8")).hexdigest()
 
     ts = updated_at_utc or _utc_now_iso()
-    version_line = f"> `llms_version`: `sha256:{content_sha256}` | `updated_at_utc`: `{ts}`"
+    bc = (db.get_meta("breaking_change_at") if db is not None else None) or cfg.breaking_change_at or ts
+    run_id = (db.get_meta("active_run_id") if db is not None else None) or cfg.active_run_id
+    version_line = (
+        f"> `llms_version`: `sha256:{content_sha256}` | "
+        f"`breaking_change_at`: `{bc}` | "
+        f"`current_run`: `{run_id}` | "
+        f"`updated_at_utc`: `{ts}`"
+    )
     final_text = _replace_between_markers(
         rendered, LLMS_VERSION_BEGIN, LLMS_VERSION_END, version_line
     )

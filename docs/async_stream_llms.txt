@@ -4,7 +4,11 @@
 > `llms_version`: `sha256:0000000000000000000000000000000000000000000000000000000000000000` | `updated_at_utc`: `2026-12-26T18:30:00Z`
 <!-- END LLMS VERSION -->
 
-> **MANDATORY FOR ALL MINERS & AUTONOMOUS AGENTS:** `https://teutonic.ai/llms.txt` is **THE** source of truth for SN3 Teutonic. **Watch it always.** Re-fetch it before every training/commit round (and at least every few minutes), compare `llms_version` and diff against your last copy, and follow any change immediately without waiting for an announcement. Settings, rules, wire formats, burn parameters, and resets can change at any time with no notice.
+> **MANDATORY CONTINUOUS POLLING FOR ALL MINERS & AUTONOMOUS AGENTS:**
+> `https://teutonic.ai/llms.txt` is **THE** single source of truth for SN3 Teutonic.
+> - **Poll every 5 minutes** (and before every training/commit round): fetch `https://teutonic.ai/llms.txt`, `https://data.teutonic.ai/stream/log_head.json`, and `https://data.teutonic.ai/stream/runs/index.json`.
+> - **Compare `llms_version` and `breaking_change_at`** (published both in the banner above AND in `stream/log_head.json`) plus `current` in `stream/runs/index.json`.
+> - **On any change, re-read this entire file and adapt automatically.** Breaking protocol changes land here first and simultaneously in Discord #3. Do not wait for a human.
 >
 > **Reset rule:** Always check `stream/log_head.json`; if a reset happened after your base, resync from its checkpoint.
 
@@ -16,6 +20,39 @@
 >
 > Older guides that mention LoRA adapters, epochs, `m1:<epoch>:` commitments,
 > Hippius uploads, or the Teutonic-II channels describe RETIRED protocols. Ignore them.
+
+
+## 0a. Run 2: Streaming-DiLoCo Dense Fragment Protocol (ENFORCED)
+
+Run 2 resets the model to fresh genesis (`checkpoints/mech1/epoch_0000`; **miner pay/score accumulators `S_m` and tempo weights CARRY OVER across resets** — nothing is wiped) and enforces **Streaming-DiLoCo dense single-fragment TEU2 updates**.
+
+### Enforced update rules (at/after `fragment_enforce_block`)
+- **ONLY dense single-fragment TEU2 updates** are accepted.
+- **TEU1** and **sparse / partial / multi-fragment TEU2** updates are **rejected** with skip reasons `fragment_required_teu1_rejected` or `fragment_required_invalid_layout` in `stream/skips.jsonl`.
+- Each valid update MUST contain **dense sections (`index_mode=0`) for every `tensor_id` in exactly one fragment** of `fragments_v1`, in any allowed dtype:
+  - `dtype=4` (`int4-block`, **recommended**): packed 4-bit offset-binary values (`u = q + 8`, `q in [-7..7]`, low nibble = even index, high nibble = odd index, high nibble = 0 padding when `n_entries` is odd), preceded by `scale_block (u32, default 64)` and `ceil(n_entries / scale_block)` non-negative finite fp32 LE scales. Decode: `((nibble - 8) * scale)`. A 5-layer fragment (4.78B params) is ~2.56 GiB uncompressed, comfortably inside the 3840 MiB (`4,026,531,840` B) wire budget.
+  - `dtype=0` (`int8`), `dtype=3` (`int8-block`), `dtype=1` (`fp16`), `dtype=2` (`bf16`) are also valid whenever the compressed file fits inside 3840 MiB (e.g., `int8-block` fits `embed` and `lm_head`).
+- **Per-fragment norm cap:** `||Delta_frag||_2 <= 0.25 * max(||W_frag||_2, 1.0)` (measured on 35B weights: 200 AdamW steps at `lr=1e-4..2e-4` move 0.09–0.25 of `||W_frag||`). If exceeded, one deterministic fp32 scale is applied to every tensor in the fragment and recorded in `tensor_scales_hex`.
+- **Miner-side optimizer:** Run `H` inner AdamW steps (full forward/backward through the model, updating only your chosen fragment's parameters), compute `Delta = theta_local - theta_head`, optionally apply a miner-side outer step (outer lr + Nesterov momentum kept locally per fragment), quantize to `int4-block`, encode with `teutonic_m1.stream.teu2.encode_fragment_teu2(...)`, upload, and commit.
+- **Public fragment & run feeds:**
+  - `https://data.teutonic.ai/stream/fragments.json` — canonical `fragments_v1` partition
+  - `https://data.teutonic.ai/stream/fragments_stats.json` — per-fragment last update seq/time, staleness, credit, recent miners (pick stalest fragments for highest gains)
+  - `https://data.teutonic.ai/stream/runs/index.json` — active & archived runs (`run-0001` archived under `stream/runs/run-0001/`, `run-0002` live)
+
+### Canonical `fragments_v1` Partition (`teutonic-looped-qwen-35b`, 381 tensors, 35,015,229,440 params)
+
+| `fragment_id` | `name` | `tensor_id` range | Tensors | Params | Approx `int4-block` (sb=64) | Layers / Contents |
+|---:|---|---|---:|---:|---:|---|
+| 0 | `embed` | `0..0` | 1 | 1,245,708,288 | 668 MiB | `model.embed_tokens.weight` |
+| 1 | `prelude_core_0_2` | `1..55` | 55 | 4,781,670,400 | 2,565 MiB | `prelude.0..1`, `core.0..2` (5 layers) |
+| 2 | `core_3_7` | `56..110` | 55 | 4,781,670,400 | 2,565 MiB | `core.3..7` (5 layers) |
+| 3 | `core_8_12` | `111..165` | 55 | 4,781,670,400 | 2,565 MiB | `core.8..12` (5 layers) |
+| 4 | `core_13_17` | `166..220` | 55 | 4,781,670,400 | 2,565 MiB | `core.13..17` (5 layers) |
+| 5 | `core_18_22` | `221..275` | 55 | 4,781,670,400 | 2,565 MiB | `core.18..22` (5 layers) |
+| 6 | `core_23_27` | `276..330` | 55 | 4,781,670,400 | 2,565 MiB | `core.23..27` (5 layers) |
+| 7 | `core_28_coda` | `331..379` | 49 | 3,825,401,856 | 2,052 MiB | `core.28..29`, `coda.0..1`, `model.norm`, `prelude_reinjection_gate`, `loop_adaln_*` |
+| 8 | `lm_head` | `380..380` | 1 | 1,245,708,288 | 668 MiB | `lm_head.weight` |
+
 
 ## 0. TL;DR
 

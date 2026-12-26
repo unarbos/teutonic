@@ -52,10 +52,12 @@ from teutonic_m1.stream.config import (
     DEFAULT_MAX_TOTAL_ENTRIES,
     DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_TEU2_DTYPE,
+    DEFAULT_TEU2_INT4_SCALE_BLOCK,
     DEFAULT_TEU2_SCALE_BLOCK,
     DEFAULT_ZSTD_LEVEL,
     TEU2_DTYPE_BF16,
     TEU2_DTYPE_FP16,
+    TEU2_DTYPE_INT4_BLOCK,
     TEU2_DTYPE_INT8,
     TEU2_DTYPE_INT8_BLOCK,
     TEU2_HEADER_SIZE,
@@ -486,6 +488,30 @@ def _decode_section_values_chunk_f32(
         bits = np.frombuffer(raw, dtype="<u2", count=count, offset=sec.values_offset + start * 2)
         return (bits.astype(np.uint32) << np.uint32(16)).view("<f4")
 
+    if dt == TEU2_DTYPE_INT4_BLOCK:
+        scales = np.frombuffer(raw, dtype="<f4", count=sec.n_scales, offset=sec.scales_offset)
+        byte_start = start // 2
+        byte_end = (start + count + 1) // 2
+        packed = np.frombuffer(raw, dtype=np.uint8, count=byte_end - byte_start, offset=sec.values_offset + byte_start)
+        unpacked = np.empty(packed.size * 2, dtype=np.int8)
+        unpacked[0::2] = (packed & np.uint8(0x0F)).astype(np.int8) - np.int8(8)
+        unpacked[1::2] = (packed >> np.uint8(4)).astype(np.int8) - np.int8(8)
+        q_start = start - byte_start * 2
+        q = unpacked[q_start : q_start + count]
+        sb = sec.scale_block
+        first_blk = start // sb
+        last_blk = (start + count - 1) // sb
+        if first_blk == last_blk:
+            return (q.astype(np.float32) * scales[first_blk]).astype(np.float32)
+        if (start % sb) == 0 and (count % sb) == 0:
+            n_blk = count // sb
+            return (
+                q.reshape(n_blk, sb).astype(np.float32)
+                * scales[first_blk : first_blk + n_blk, None]
+            ).reshape(-1).astype(np.float32)
+        blk_idx = np.arange(start, start + count, dtype=np.uint64) // np.uint64(sb)
+        return (q.astype(np.float32) * scales[blk_idx]).astype(np.float32)
+
     raise TEUValidationError(f"Unknown TEU2 dtype: {dt}")
 
 
@@ -536,9 +562,9 @@ def _parse_and_validate_payload(
         )
 
     body_len = total_len - TEU2_HEADER_SIZE
-    if header.total_entries > body_len:
+    if header.total_entries > 2 * body_len:
         raise TEUValidationError(
-            f"total_entries ({header.total_entries}) exceeds decompressed body size ({body_len})"
+            f"total_entries ({header.total_entries}) exceeds 2 * decompressed body size ({2 * body_len})"
         )
 
     sections: list[_TEU2SectionSlice] = []
@@ -571,6 +597,7 @@ def _parse_and_validate_payload(
             TEU2_DTYPE_FP16,
             TEU2_DTYPE_BF16,
             TEU2_DTYPE_INT8_BLOCK,
+            TEU2_DTYPE_INT4_BLOCK,
         ):
             raise TEUValidationError(f"Unknown section dtype: {dtype}")
         if index_mode not in (
@@ -597,14 +624,14 @@ def _parse_and_validate_payload(
             raise TEUValidationError(
                 f"Cumulative n_entries exceeds max_total_entries ({int(max_total_entries)}) at tensor {t_name!r}"
             )
-        if entries_sum + n_entries > body_len:
+        if entries_sum + n_entries > 2 * body_len:
             raise TEUValidationError(
-                f"Cumulative n_entries exceeds decompressed payload size at tensor {t_name!r}"
+                f"Cumulative n_entries exceeds 2 * decompressed payload size at tensor {t_name!r}"
             )
 
         scale_block = 0
         n_scales = 0
-        if dtype == TEU2_DTYPE_INT8_BLOCK:
+        if dtype in (TEU2_DTYPE_INT8_BLOCK, TEU2_DTYPE_INT4_BLOCK):
             if offset + 4 > total_len:
                 raise TEUValidationError(f"Truncated scale_block for tensor {t_name!r}")
             scale_block = struct.unpack_from("<I", raw, offset)[0]
@@ -645,11 +672,22 @@ def _parse_and_validate_payload(
             _validate_sparse_gaps_chunked(raw, indices_offset, index_mode, n_entries, numel)
             offset += idx_bytes
 
-        elem_bytes = 1 if dtype in (TEU2_DTYPE_INT8, TEU2_DTYPE_INT8_BLOCK) else 2
-        val_bytes = n_entries * elem_bytes
+        if dtype == TEU2_DTYPE_INT4_BLOCK:
+            val_bytes = (n_entries + 1) // 2
+        else:
+            elem_bytes = 1 if dtype in (TEU2_DTYPE_INT8, TEU2_DTYPE_INT8_BLOCK) else 2
+            val_bytes = n_entries * elem_bytes
         if offset + val_bytes > total_len:
             raise TEUValidationError(f"Truncated value data for tensor {t_name!r}")
         values_offset = offset
+        if dtype == TEU2_DTYPE_INT4_BLOCK and (n_entries & 1) == 1:
+            last_byte = raw[values_offset + val_bytes - 1]
+            if isinstance(last_byte, bytes):
+                last_byte = last_byte[0]
+            if (int(last_byte) & 0xF0) != 0:
+                raise TEUValidationError(
+                    f"Non-zero padding high nibble in odd-length int4-block section for tensor {t_name!r}"
+                )
         offset += val_bytes
 
         sec = _TEU2SectionSlice(
@@ -1080,6 +1118,61 @@ def _quantize_values(
         decoded = _bf16_u16_to_fp32(bits)
         return b"", bits.tobytes(), decoded, (decoded != np.float32(0.0))
 
+    if dtype_code == TEU2_DTYPE_INT4_BLOCK:
+        sb = max(1, int(scale_block))
+        n_scales = (n + sb - 1) // sb
+        scales = np.zeros(n_scales, dtype="<f4")
+        q = np.zeros(n, dtype=np.int8)
+        decoded = np.zeros(n, dtype=np.float32)
+
+        full_blocks = n // sb
+        if full_blocks > 0:
+            full_n = full_blocks * sb
+            mat = vals[:full_n].reshape(full_blocks, sb)
+            max_abs = np.max(np.abs(mat), axis=1).astype(np.float32)
+            sc = (max_abs / np.float32(7.0)).astype(np.float32)
+            bad = (~np.isfinite(sc)) | (sc <= np.float32(0.0))
+            if np.any(bad):
+                sc = np.where(bad, max_abs, sc)
+            valid = np.isfinite(sc) & (sc > np.float32(0.0))
+            scales[:full_blocks] = np.where(valid, sc, np.float32(0.0))
+            if np.any(valid):
+                if np.all(valid):
+                    qf = np.clip(np.rint(mat / sc[:, None]), -7.0, 7.0).astype(np.int8)
+                    q[:full_n] = qf.reshape(-1)
+                    decoded[:full_n] = (qf.astype(np.float32) * sc[:, None]).reshape(-1)
+                else:
+                    v_idx = np.flatnonzero(valid)
+                    qf = np.clip(np.rint(mat[v_idx] / sc[v_idx, None]), -7.0, 7.0).astype(np.int8)
+                    q_mat = q[:full_n].reshape(full_blocks, sb)
+                    d_mat = decoded[:full_n].reshape(full_blocks, sb)
+                    q_mat[v_idx] = qf
+                    d_mat[v_idx] = qf.astype(np.float32) * sc[v_idx, None]
+
+        rem_start = full_blocks * sb
+        if rem_start < n:
+            blk = vals[rem_start:]
+            max_abs_r = float(np.max(np.abs(blk)))
+            sc_r = np.float32(max_abs_r / 7.0)
+            if not np.isfinite(sc_r) or sc_r <= np.float32(0.0):
+                sc_r = np.float32(max_abs_r)
+            if np.isfinite(sc_r) and sc_r > np.float32(0.0):
+                scales[-1] = sc_r
+                qr = np.clip(np.rint(blk / sc_r), -7.0, 7.0).astype(np.int8)
+                q[rem_start:] = qr
+                decoded[rem_start:] = (qr.astype(np.float32) * sc_r).astype(np.float32)
+
+        # Pack offset-binary u = q + 8 into uint8 (low nibble = even, high nibble = odd; 0 padding if odd)
+        u = (q.astype(np.int16) + np.int16(8)).astype(np.uint8)
+        n_bytes = (n + 1) // 2
+        packed = np.zeros(n_bytes, dtype=np.uint8)
+        packed[:] = u[0::2] & np.uint8(0x0F)
+        if n >= 2:
+            packed[: n // 2] |= (u[1::2] & np.uint8(0x0F)) << np.uint8(4)
+
+        scale_hdr = struct.pack("<I", sb) + scales.tobytes()
+        return scale_hdr, packed.tobytes(), decoded, (q != 0)
+
     raise ValueError(f"Unsupported dtype_code: {dtype_code}")
 
 
@@ -1095,8 +1188,10 @@ def _parse_dtype_option(dtype: str) -> Optional[int]:
         return TEU2_DTYPE_BF16
     if d in ("int8-block", "int8_block"):
         return TEU2_DTYPE_INT8_BLOCK
+    if d in ("int4", "int4-block", "int4_block"):
+        return TEU2_DTYPE_INT4_BLOCK
     raise ValueError(
-        f"Invalid teu2 dtype {dtype!r}; expected one of: auto, int8, fp16, bf16, int8-block"
+        f"Invalid teu2 dtype {dtype!r}; expected one of: auto, int8, fp16, bf16, int8-block, int4-block"
     )
 
 
@@ -1627,3 +1722,176 @@ def encode_teu2(
 
     sha256_hex = hashlib.sha256(best_bytes).hexdigest()
     return sha256_hex, best_recon
+
+
+def inspect_teu2_sections(
+    path: Union[str, Path],
+    model_config: Any,
+    *,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+) -> tuple[TEU2Header, list[dict[str, int]]]:
+    """Return (header, section_summaries) for a validated TEU2 file without decoding values."""
+    with _open_decompressed_teu2(
+        path,
+        max_update_bytes=max_update_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+    ) as raw:
+        header, sections, _ = _parse_and_validate_payload(
+            raw,
+            model_config,
+            max_total_entries=max_total_entries,
+            validate_values=False,
+        )
+        summaries = [
+            {
+                "tensor_id": int(s.tensor_id),
+                "dtype": int(s.dtype),
+                "index_mode": int(s.index_mode),
+                "n_entries": int(s.n_entries),
+                "scale_block": int(s.scale_block),
+            }
+            for s in sections
+        ]
+        return header, summaries
+
+
+def detect_teu2_fragment(
+    path: Union[str, Path],
+    model_config: Any,
+    *,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+) -> Optional[Any]:
+    """Return the matched FragmentSpec if path is a valid dense single-fragment TEU2 update, else None."""
+    from teutonic_m1.stream.fragments import get_fragments
+
+    p = Path(path)
+    with p.open("rb") as f:
+        magic = f.read(4)
+    if magic != ZSTD_MAGIC:
+        return None
+    _hdr, summaries = inspect_teu2_sections(
+        p,
+        model_config,
+        max_update_bytes=max_update_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+        max_total_entries=max_total_entries,
+    )
+    if not summaries:
+        return None
+    if any(s["index_mode"] != TEU2_INDEX_DENSE for s in summaries):
+        return None
+    partition = get_fragments(model_config)
+    return partition.match_tensor_ids([s["tensor_id"] for s in summaries])
+
+
+def encode_fragment_teu2(
+    delta_state: Mapping[str, Union[torch.Tensor, np.ndarray]],
+    fragment_key: Union[int, str],
+    model_config: Any,
+    out_path: Union[str, Path],
+    *,
+    base_head_seq: int = 0,
+    dtype: str = "int4-block",
+    scale_block: Optional[int] = None,
+    zstd_level: int = DEFAULT_ZSTD_LEVEL,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    residual_out: Optional[dict[str, torch.Tensor]] = None,
+) -> dict[str, Any]:
+    """Encode a dense single-fragment TEU2 update (Streaming-DiLoCo).
+
+    Streams sections directly into a single-frame zstd compressor so peak RAM stays bounded
+    even for 5B-parameter fragments (~2.7 GB uncompressed -> ~2.0-2.5 GB compressed).
+    """
+    from teutonic_m1.stream.fragments import get_fragments
+
+    partition = get_fragments(model_config)
+    frag = partition.get(fragment_key)
+    dt = _parse_dtype_option(dtype)
+    if dt is None:
+        dt = TEU2_DTYPE_INT4_BLOCK
+    sb = int(scale_block) if scale_block is not None else (
+        DEFAULT_TEU2_INT4_SCALE_BLOCK if dt == TEU2_DTYPE_INT4_BLOCK else DEFAULT_TEU2_SCALE_BLOCK
+    )
+
+    specs, schema_sha = _model_specs_and_sha(model_config)
+    total_entries = int(frag.num_params)
+    hdr_bytes = pack_teu2_header(
+        num_tensors=len(specs),
+        num_sections=frag.num_tensors,
+        total_entries=total_entries,
+        model_schema_sha256=schema_sha,
+        base_head_seq=base_head_seq,
+        flags=0,
+    )
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_suffix(out.suffix + ".tmp")
+
+    cctx = zstd.ZstdCompressor(level=int(zstd_level))
+    sha = hashlib.sha256()
+
+    class _HashWriter:
+        def __init__(self, fh: Any) -> None:
+            self._fh = fh
+            self.written = 0
+
+        def write(self, data: bytes) -> int:
+            self._fh.write(data)
+            sha.update(data)
+            self.written += len(data)
+            return len(data)
+
+        def flush(self) -> None:
+            self._fh.flush()
+
+    with tmp_out.open("wb") as raw_fh:
+        hw = _HashWriter(raw_fh)
+        with cctx.stream_writer(hw, closefd=False) as zw:
+            zw.write(hdr_bytes)
+            for tid in frag.tensor_ids:
+                t_name, t_shape, numel = specs[tid]
+                if t_name in delta_state:
+                    arr = delta_state[t_name]
+                    if isinstance(arr, torch.Tensor):
+                        vals = arr.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().reshape(-1)
+                    else:
+                        vals = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+                    if vals.size != numel:
+                        raise ValueError(f"Delta tensor {t_name!r} has {vals.size} elems != expected {numel}")
+                else:
+                    vals = np.zeros(numel, dtype=np.float32)
+
+                scale_hdr, val_bytes, decoded, _nz = _quantize_values(vals, dt, scale_block=sb)
+                sec_prefix = TEU2_SECTION_PREFIX_STRUCT.pack(
+                    int(tid), int(dt), TEU2_INDEX_DENSE, 0, int(numel)
+                )
+                zw.write(sec_prefix)
+                if scale_hdr:
+                    zw.write(scale_hdr)
+                zw.write(val_bytes)
+                if residual_out is not None:
+                    residual_out[t_name] = torch.from_numpy((vals - decoded).reshape(t_shape).copy())
+
+    file_size = hw.written
+    if file_size > int(max_update_bytes):
+        tmp_out.unlink(missing_ok=True)
+        raise TEUValidationError(
+            f"Encoded fragment {frag.name!r} size ({file_size}) exceeds max_update_bytes ({int(max_update_bytes)})"
+        )
+    os.replace(tmp_out, out)
+    return {
+        "format": "teu2",
+        "fragment_id": frag.fragment_id,
+        "fragment_name": frag.name,
+        "dtype": dtype,
+        "scale_block": sb,
+        "num_sections": frag.num_tensors,
+        "total_entries": total_entries,
+        "file_bytes": file_size,
+        "sha256_hex": sha.hexdigest(),
+    }

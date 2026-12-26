@@ -338,6 +338,8 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--max-total-entries", type=int, default=DEFAULT_MAX_TOTAL_ENTRIES)
     p_run.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
     p_run.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
+    p_run.add_argument("--fragment-enforce-block", type=int, default=None, help="Block at/after which only dense single-fragment TEU2 updates are accepted (defaults to DB meta if set)")
+    p_run.add_argument("--active-run-id", default=None, help="Active run id (defaults to DB meta or run-0002)")
     p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
     p_run.add_argument("--checkpoint-max-updates", type=int, default=None)
     p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS, help="Legacy wall-clock half-life (no longer used for pay)")
@@ -381,6 +383,19 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_sc.add_argument("--eval-pool-dir", type=Path, default=None, help="Optional local pre-tokenized eval pool directory (default: off; also TEUTONIC_EVAL_POOL_DIR)")
     p_sc.add_argument("--offline", action="store_true")
     p_sc.add_argument("--poll-seconds", type=float, default=2.0)
+
+    p_srun = sub.add_parser(
+        "stream-start-run",
+        help="Archive current run, reset head from run config JSON, publish runs/index.json, fragments.json, and llms.txt",
+    )
+    p_srun.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_srun.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_srun.add_argument("--run-config", type=Path, required=True, help="Path to run config JSON file")
+    p_srun.add_argument("--reset-block", type=int, default=None)
+    p_srun.add_argument("--block-margin", type=int, default=5)
+    p_srun.add_argument("--frozen-live-json", type=Path, default=None, help="Optional frozen live.json snapshot for archived run")
+    p_srun.add_argument("--publish-llms", action=argparse.BooleanOptionalAction, default=True)
+    p_srun.add_argument("--dry-run", action="store_true")
 
     p_rst = sub.add_parser(
         "stream-reset",
@@ -489,6 +504,17 @@ def handle_validator_stream_cmd(
             channel=args.channel,
         )
         with StreamStateDB(cfg.state_db_path) as db:
+            if cfg.fragment_enforce_block is None:
+                meta_feb = db.get_meta("fragment_enforce_block")
+                if meta_feb is not None and str(meta_feb).strip().isdigit():
+                    cfg.fragment_enforce_block = int(str(meta_feb).strip())
+            else:
+                db.set_meta("fragment_enforce_block", str(int(cfg.fragment_enforce_block)))
+            if getattr(args, "active_run_id", None):
+                cfg.active_run_id = str(args.active_run_id)
+                db.set_meta("active_run_id", cfg.active_run_id)
+            elif db.get_meta("active_run_id"):
+                cfg.active_run_id = str(db.get_meta("active_run_id"))
             worker = StreamScorerWorker(
                 cfg,
                 db,
@@ -522,6 +548,7 @@ def handle_validator_stream_cmd(
             work_dir=args.work_dir,
             norm_cap_ratio=args.norm_cap_ratio,
             norm_cap_floor=args.norm_cap_floor,
+            fragment_enforce_block=getattr(args, "fragment_enforce_block", None),
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
             checkpoint_max_updates=args.checkpoint_max_updates,
             half_life_hours=args.half_life_hours,
@@ -782,6 +809,228 @@ def handle_validator_stream_cmd(
             guard.release()
             chain_client.close()
         return 0
+
+    if args.cmd == "stream-start-run":
+        import datetime as _dt
+        from teutonic_m1.model.config import get_config
+        from teutonic_m1.stream.fragments import build_fragments_stats, get_fragments
+        from teutonic_m1.stream.runs import (
+            build_run_archive_artifacts,
+            build_runs_index,
+            load_run_config,
+            run_data_prefix,
+        )
+        run_cfg = load_run_config(args.run_config)
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            r2_public_url=args.r2_public_url,
+            max_update_bytes=run_cfg["max_update_bytes"],
+            norm_cap_ratio=run_cfg["norm_cap_ratio"],
+            fragment_norm_cap_ratio=run_cfg["fragment_norm_cap_ratio"],
+            active_run_id=run_cfg["run_id"],
+            breaking_change_at=run_cfg["breaking_change_at"],
+        )
+        cfg.ensure_dirs()
+        r2_pub = _build_r2_publisher(args)
+        reset_block = args.reset_block
+        chain_client = None
+        burn_cfg = None
+        if reset_block is None:
+            chain_client = StreamChainClient(
+                ws_url=args.ws_url,
+                netuid=args.netuid,
+                mecid=args.mecid,
+                channel=args.channel,
+            )
+            cur_blk = int(chain_client.current_block())
+            reset_block = cur_blk + max(0, int(args.block_margin))
+            try:
+                burn_cfg = chain_client.fetch_commit_burn_config()
+            except Exception:  # noqa: BLE001
+                burn_cfg = None
+        enforce_block = (
+            int(run_cfg["fragment_enforce_block"])
+            if run_cfg.get("fragment_enforce_block") is not None
+            else int(reset_block)
+        )
+        cfg.fragment_enforce_block = enforce_block
+        try:
+            now_utc = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            prefix = str(run_cfg["checkpoint_prefix"]).rstrip("/")
+            if run_cfg.get("checkpoint_dir"):
+                ckpt_dir = Path(str(run_cfg["checkpoint_dir"]))
+            else:
+                slug = prefix.replace("/", "_")
+                ckpt_dir = cfg.checkpoints_dir / f"reset_{slug}"
+                if not ckpt_dir.is_dir() or not (
+                    (ckpt_dir / "model.safetensors").is_file()
+                    or (ckpt_dir / "model.safetensors.index.json").is_file()
+                ):
+                    if not args.dry_run:
+                        r2_cli = StreamR2Client(public_url=cfg.r2_public_url)
+                        r2_cli.download_checkpoint(prefix, ckpt_dir)
+
+            with StreamStateDB(cfg.state_db_path) as db:
+                prev_reset_seq = int(db.get_last_reset_seq() or 0)
+                head_seq = int(db.get_head_seq())
+                all_updates = db.list_updates(after_seq=prev_reset_seq)
+                scores_by_seq = {int(s["seq"]): s for s in db.list_all_scores()}
+                gen = db.get_genesis() or {}
+                prev_run_id = run_cfg.get("prev_run_id") or db.get_meta("active_run_id") or "run-0001"
+                prev_updates = [u for u in all_updates if str(u.get("entry_type", "update")) == "update"]
+                prev_start_block = int(prev_updates[0]["block_number"]) if prev_updates else int(gen.get("start_block") or 0)
+                prev_end_block = int(prev_updates[-1]["block_number"]) if prev_updates else int(reset_block)
+                prev_start_time = str(prev_updates[0]["applied_at_utc"]) if prev_updates else str(gen.get("created_at_utc") or now_utc)
+                prev_end_time = str(prev_updates[-1]["applied_at_utc"]) if prev_updates else now_utc
+                prev_ckpt = {
+                    "seq": db.get_meta_int("last_checkpoint_seq", 0),
+                    "prefix": db.get_meta("last_checkpoint_prefix"),
+                    "sha256": db.get_meta("last_checkpoint_sha256"),
+                }
+                existing_runs_raw = db.get_meta("runs_history_json")
+                runs_list = json.loads(existing_runs_raw) if existing_runs_raw else []
+
+            if args.dry_run:
+                print(json.dumps({
+                    "dry_run": True,
+                    "archive_run_id": prev_run_id,
+                    "archive_updates": len(prev_updates),
+                    "new_run_id": run_cfg["run_id"],
+                    "reset_block": int(reset_block),
+                    "fragment_enforce_block": int(enforce_block),
+                    "checkpoint_prefix": prefix,
+                    "checkpoint_dir": str(ckpt_dir),
+                    "breaking_change_at": cfg.breaking_change_at,
+                }, indent=2, sort_keys=True))
+                return 0
+
+            frozen_live = None
+            if args.frozen_live_json and Path(args.frozen_live_json).is_file():
+                frozen_live = json.loads(Path(args.frozen_live_json).read_text(encoding="utf-8"))
+
+            artifacts = build_run_archive_artifacts(
+                run_id=prev_run_id,
+                updates=all_updates,
+                scores_by_seq=scores_by_seq,
+                start_seq=prev_reset_seq,
+                end_seq=head_seq,
+                start_block=prev_start_block,
+                end_block=prev_end_block,
+                start_time=prev_start_time,
+                end_time=prev_end_time,
+                config=run_cfg.get("prev_run_config") or {"format": "teu1+teu2-sparse", "norm_cap_ratio": 0.01},
+                final_checkpoint=prev_ckpt,
+                frozen_live_json=frozen_live,
+            )
+            archive_dir = cfg.work_dir / "runs" / prev_run_id
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            for fname, body in artifacts.items():
+                (archive_dir / fname).write_bytes(body)
+                if r2_pub is not None:
+                    r2_pub.publish_run_artifact(prev_run_id, fname, body)
+
+            entry = perform_stream_reset(
+                cfg,
+                checkpoint_prefix=prefix,
+                checkpoint_dir=ckpt_dir,
+                reset_block=int(reset_block),
+                reason=str(run_cfg["reason"]),
+                r2_publisher=r2_pub,
+            )
+
+            runs_list = [r for r in runs_list if r.get("id") not in (prev_run_id, run_cfg["run_id"])]
+            runs_list.append({
+                "id": prev_run_id,
+                "status": "archived",
+                "start_block": prev_start_block,
+                "end_block": prev_end_block,
+                "start_time": prev_start_time,
+                "end_time": prev_end_time,
+                "config": run_cfg.get("prev_run_config") or {"format": "teu1+teu2-sparse", "norm_cap_ratio": 0.01},
+                "data_prefix": run_data_prefix(prev_run_id),
+            })
+            runs_list.append({
+                "id": run_cfg["run_id"],
+                "status": "live",
+                "start_block": int(reset_block),
+                "end_block": None,
+                "start_time": now_utc,
+                "end_time": None,
+                "config": {
+                    "format": "teu2-fragment-only",
+                    "fragments_version": run_cfg["fragments_version"],
+                    "fragment_enforce_block": int(enforce_block),
+                    "fragment_norm_cap_ratio": float(run_cfg["fragment_norm_cap_ratio"]),
+                    "max_update_bytes": int(run_cfg["max_update_bytes"]),
+                    "checkpoint_prefix": prefix,
+                    "scoring": run_cfg.get("scoring") or {"rule": "king", "crown": "batch0_delta>0", "credit": "max(0,mean-2*SE)", "pay_carryover": True},
+                },
+                "data_prefix": run_data_prefix(run_cfg["run_id"]),
+            })
+            runs_index = build_runs_index(runs_list, current_run_id=run_cfg["run_id"])
+
+            model_cfg = get_config(cfg.model_scale)
+            partition = get_fragments(model_cfg)
+            frag_json = partition.to_dict(
+                fragment_norm_cap_ratio=cfg.fragment_norm_cap_ratio,
+                fragment_enforce_block=enforce_block,
+            )
+            frag_stats = build_fragments_stats(
+                partition, [], {}, after_seq=int(entry["seq"])
+            )
+
+            llms_sha = None
+            with StreamStateDB(cfg.state_db_path) as db:
+                db.set_meta("active_run_id", run_cfg["run_id"])
+                db.set_meta("fragment_enforce_block", str(int(enforce_block)))
+                db.set_meta("breaking_change_at", str(cfg.breaking_change_at))
+                db.set_meta("runs_history_json", json.dumps(runs_list, separators=(",", ":")))
+                if args.publish_llms and getattr(args, "site_r2_env", None):
+                    llms_pub = SiteLlmsPublisher.from_env(
+                        args.site_r2_env,
+                        local_copy=cfg.work_dir / "llms.txt",
+                    )
+                    if llms_pub is not None:
+                        llms_text, llms_sha = render_llms_txt(
+                            cfg,
+                            db=db,
+                            burn_config=burn_cfg,
+                            current_block=int(reset_block),
+                            reset_deployed=True,
+                        )
+                        db.set_meta("llms_version", f"sha256:{llms_sha}")
+                        llms_pub.publish_text(llms_text)
+                reset_fields = db.get_log_head_reset_fields(r2_public_url=cfg.r2_public_url)
+
+            (cfg.work_dir / "runs").mkdir(parents=True, exist_ok=True)
+            (cfg.work_dir / "runs" / "index.json").write_text(json.dumps(runs_index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            if r2_pub is not None:
+                r2_pub.publish_runs_index(runs_index)
+                r2_pub.publish_fragments_json(frag_json)
+                r2_pub.publish_fragments_stats(frag_stats)
+                r2_pub.publish_log_and_head(
+                    cfg.log_path,
+                    head_seq=int(entry["seq"]),
+                    head_hash=str(entry["head_hash"]),
+                    latest_checkpoint_seq=int(entry["seq"]),
+                    **reset_fields,
+                )
+
+            print(json.dumps({
+                "reset_entry": entry,
+                "runs_index": runs_index,
+                "fragment_enforce_block": int(enforce_block),
+                "llms_version": f"sha256:{llms_sha}" if llms_sha else None,
+            }, indent=2, sort_keys=True))
+            return 0
+        finally:
+            if chain_client is not None:
+                chain_client.close()
 
     if args.cmd == "stream-reset":
         cfg = StreamConfig(
