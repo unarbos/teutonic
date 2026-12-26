@@ -183,6 +183,11 @@ def build_stream_dashboard(
             }
         )
 
+    scoring_slots = db.list_scoring_slots()
+    slotted_seqs = {int(x["seq"]) for x in scoring_slots}
+    for ru in recent_updates:
+        ru["scoring"] = int(ru["seq"]) in slotted_seqs
+
     latest_w = db.get_latest_weight_submission()
     weights_obj = {
         "last_submitted_at_utc": latest_w["submitted_at_utc"] if latest_w else None,
@@ -225,6 +230,8 @@ def build_stream_dashboard(
             "chunk_size": int(cfg.chunk_size),
             "k": int(cfg.k),
             "update_bytes": int(schema.expected_file_size),
+            "scoring_slots": scoring_slots,
+            "scoring_count": len(scoring_slots),
         },
         "miners": miners_list,
         "recent_updates": recent_updates,

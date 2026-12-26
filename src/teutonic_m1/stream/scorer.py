@@ -253,6 +253,8 @@ class StreamScorerWorker:
         self._prefetched: Optional[
             tuple[dict[str, Any], int, int, str, int, concurrent.futures.Future[list[list[int]]]]
         ] = None
+        # Update currently being evaluated (for FIFO slot preemption checks)
+        self._active_seq: Optional[int] = None
 
         # Background R2 publisher so network I/O never stalls GPU evaluation
         self._publish_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
@@ -284,19 +286,20 @@ class StreamScorerWorker:
     def _start_refinement_prefetch(self) -> None:
         if self._prefetched is not None:
             return
-        if self._should_preempt():
-            return
-        ref = self.db.claim_next_refinement(
+        ref = self.db.claim_slot_batch(
             self.gpu_id,
+            self.num_scorers,
             lease_seconds=self.cfg.scorer_claim_lease_seconds,
-            half_life_hours=self.cfg.half_life_hours,
-            lookback_half_lives=self.cfg.lookback_half_lives,
-            max_batches=self.cfg.max_refinement_batches,
+            max_block_number=self._max_ready_block(),
         )
         if ref is None:
             return
         ref_update, batch_idx = ref
         seq = int(ref_update["seq"])
+        if self._active_seq is not None and seq != self._active_seq:
+            # Slot changed; leave the new update to the main loop.
+            self.db.release_score_claim(seq, batch_idx, gpu_id=self.gpu_id)
+            return
         seed_info = self._get_seed_block_hash(ref_update, batch_idx=batch_idx)
         if seed_info is None:
             self.db.release_score_claim(seq, batch_idx, gpu_id=self.gpu_id)
@@ -383,7 +386,11 @@ class StreamScorerWorker:
         return cur - int(self.cfg.seed_delay_blocks)
 
     def _should_preempt(self) -> bool:
-        return self.db.has_unclaimed_unscored_update(max_block_number=self._max_ready_block())
+        """Preempt the running batch when this GPU's FIFO slot no longer holds the update being scored."""
+        if self._active_seq is None:
+            return False
+        self.db.sync_scorer_slots(self.num_scorers, max_block_number=self._max_ready_block())
+        return self.db.get_scorer_slot(self.gpu_id) != self._active_seq
 
     def _get_seed_block_hash(
         self, update: Mapping[str, Any], *, batch_idx: int = 0
@@ -727,46 +734,23 @@ class StreamScorerWorker:
     def score_next_once(
         self, *, allow_refinement: bool = True, prefetch_next: bool = False
     ) -> Optional[dict[str, Any]]:
-        """Score the highest-priority work item: new unscored updates first, then refinement.
+        """Evaluate the next deterministic batch of the update in this GPU's FIFO slot.
 
-        If a refinement batch is preempted by an incoming ready update, immediately yields,
-        releases the refinement claim, and scores the incoming update in the same call.
+        Each GPU owns one slot. The slots hold the most recent applied updates; a newly
+        applied update takes a free slot or evicts the oldest slotted update, and the GPU
+        whose slot changed abandons its in-flight batch and switches to the new update.
         """
         while True:
-            # 1. Priority 1: newly applied unscored updates (batch_idx=0)
-            update = self.db.claim_next_unscored(
-                self.gpu_id,
-                lease_seconds=self.cfg.scorer_claim_lease_seconds,
-                max_block_number=self._max_ready_block(),
-            )
-            if update is not None:
-                self._cancel_prefetch()
-                try:
-                    return self._score_claimed(
-                        update,
-                        batch_idx=0,
-                        preemptible=False,
-                        prefetch_next=prefetch_next and allow_refinement,
-                    )
-                except Exception:
-                    self.db.release_score_claim(int(update["seq"]), 0, gpu_id=self.gpu_id)
-                    raise
-
-            # 2. Priority 2: continuous refinement on existing scored seqs (batch_idx>=1)
-            if not allow_refinement:
-                self._cancel_prefetch()
-                self.db.update_scorer_heartbeat(
-                    self.gpu_id,
-                    current_seq=max(self.master.head_seq, self.last_scored_seq),
-                    last_scored_seq=self.last_scored_seq,
-                )
-                return None
-
             token_seqs_override: Optional[list[list[int]]] = None
             seed_info_override: Optional[tuple[int, str]] = None
             if self._prefetched is not None:
                 ref_update, batch_idx, s_blk, s_hash, _seed, fut = self._prefetched
                 self._prefetched = None
+                self.db.sync_scorer_slots(self.num_scorers, max_block_number=self._max_ready_block())
+                if self.db.get_scorer_slot(self.gpu_id) != int(ref_update["seq"]):
+                    fut.cancel()
+                    self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
+                    continue
                 try:
                     token_seqs_override = fut.result()
                     seed_info_override = (s_blk, s_hash)
@@ -774,26 +758,23 @@ class StreamScorerWorker:
                     logger.warning("[scorer gpu=%d] prefetched token fetch failed: %s", self.gpu_id, exc)
                     self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
                     continue
-                if self._should_preempt():
-                    self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
-                    continue
             else:
-                ref = self.db.claim_next_refinement(
+                claimed = self.db.claim_slot_batch(
                     self.gpu_id,
+                    self.num_scorers,
                     lease_seconds=self.cfg.scorer_claim_lease_seconds,
-                    half_life_hours=self.cfg.half_life_hours,
-                    lookback_half_lives=self.cfg.lookback_half_lives,
-                    max_batches=self.cfg.max_refinement_batches,
+                    max_block_number=self._max_ready_block(),
                 )
-                if ref is None:
+                if claimed is None:
                     self.db.update_scorer_heartbeat(
                         self.gpu_id,
                         current_seq=max(self.master.head_seq, self.last_scored_seq),
                         last_scored_seq=self.last_scored_seq,
                     )
                     return None
-                ref_update, batch_idx = ref
+                ref_update, batch_idx = claimed
 
+            self._active_seq = int(ref_update["seq"])
             t_start = time.monotonic()
             try:
                 return self._score_claimed(
@@ -808,7 +789,7 @@ class StreamScorerWorker:
                 self._cancel_prefetch()
                 self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
                 logger.info(
-                    "[scorer gpu=%d] preempted refinement seq=%d batch=%d after %.2fs for incoming update",
+                    "[scorer gpu=%d] slot changed; dropped seq=%d batch=%d after %.2fs",
                     self.gpu_id,
                     int(ref_update["seq"]),
                     batch_idx,
@@ -819,6 +800,8 @@ class StreamScorerWorker:
                 self._cancel_prefetch()
                 self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
                 raise
+            finally:
+                self._active_seq = None
 
     def run_forever(
         self,

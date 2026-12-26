@@ -295,15 +295,15 @@ Each scorer `gpu_id` (of `num_scorers = 8`) maintains its own `current_seq` (sta
 
 ### 7.3 Continuous 100%-Utilization Refinement & Preemption
 To eliminate idle GPU cycles and drive down evaluation standard error (`se`) on recent updates:
-1. **New updates come first (Preemption):**
-   - Any free GPU immediately claims the lowest-seq unclaimed unscored update (`batch_idx = 0`) whose seed block is mined (`current_block >= block_number + seed_delay_blocks`) via the SQLite lease table `stream_score_claims`.
-   - GPUs running refinement batches (`batch_idx >= 1`) check for unclaimed ready updates between mini-batches / sequences (~0.5–1s granularity). When a new update becomes ready, one GPU raises `PreemptedError`, releases its refinement claim, and immediately scores the incoming update's `batch_idx = 0`.
-2. **Continuous refinement when caught up:**
-   - When no unclaimed ready unscored updates exist, every GPU continuously claims and evaluates additional deterministic batches (`batch_idx = 1, 2, ...`) on existing scored updates.
+1. **Slot changes (Preemption):**
+   - Slots are kept in the SQLite table `stream_scorer_slots` (one row per GPU). Only updates whose seed block is mined (`current_block >= block_number + seed_delay_blocks`) and that come after the last reset are eligible.
+   - A GPU checks between mini-batches / sequences (~0.5-1s granularity) whether its slot still holds the update it is scoring. If a newer update took its slot, it raises `PreemptedError`, drops the unfinished batch, and starts on its new slot update at that update's next `batch_idx`.
+2. **Continuous evaluation of slotted updates:**
+   - Every GPU continuously evaluates the next deterministic batch (`batch_idx = 0, 1, 2, ...`) of the update in its own slot.
    - **Deterministic batch seeds:**
      - `batch_idx = 0`: `SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{later_block_hash}")[:8]` (exact legacy formula).
      - `batch_idx >= 1`: `SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{later_block_hash}:batch:{batch_idx}")[:8]` with `round_index = batch_idx`.
-   - **Priority:** Maximize effective pay-weight uncertainty `max(se_i, 1e-6) * sqrt(n_done / (n_done + active_claims)) * 2^(-age_i / H)`. Because `se_i` decreases as `1 / sqrt(n_seqs)` and in-flight claims discount `se_i`, the 8 GPUs automatically spread across high-SE recent updates with zero duplicate `(seq, batch_idx)` work.
+   - **FIFO slots:** Each of the 8 scorer GPUs owns one slot holding one update and keeps evaluating that update batch after batch (`batch_idx = 0, 1, 2, ...`) for as long as it stays in the slot. When a newly applied update is ready it takes a free slot, or, if all slots are full, evicts the oldest update in any slot, and that GPU switches to the new update; an evicted update's score is frozen at whatever it accumulated, so the 8 most recent updates are always the ones being evaluated.
 3. **Bit-exact bidirectional state stepping:**
    - Each scorer caches exact sparse `(pos, old_fp32, new_fp32)` patches in host RAM for the most recent `scorer_patch_cache_size` (default 16) non-snap updates (~1.6 GB host RAM/seq, 0 extra VRAM). Stepping forward or backward between recent heads is bit-exact and takes ~25ms per step; stepping across a `checkpoint_snap` or older seq falls back to the nearest local checkpoint + replay.
 4. **Atomic aggregation & publishing:**

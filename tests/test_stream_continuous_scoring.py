@@ -214,9 +214,9 @@ def test_continuous_refinement_aggregation_claims_and_dashboard(tmp_path: Path) 
         assert ref1 is not None and ref1["eval_batches"] >= 2
         assert ref2 is not None
 
-        # Check multi-GPU claims prevent duplicate (seq, batch_idx)
-        c0 = db.claim_next_refinement(0, now_ts=time.time())
-        c1 = db.claim_next_refinement(1, now_ts=time.time())
+        # Each GPU claims the next batch on its own FIFO slot (no duplicate work)
+        c0 = db.claim_slot_batch(0, 2, now_ts=time.time())
+        c1 = db.claim_slot_batch(1, 2, now_ts=time.time())
         assert c0 is not None and c1 is not None
         assert (c0[0]["seq"], c0[1]) != (c1[0]["seq"], c1[1])
         db.release_all_claims_for_gpu(0)
@@ -282,7 +282,8 @@ def test_mid_batch_preemption_yields_to_incoming_update(tmp_path: Path) -> None:
             eval_dtype=torch.float32,
         )
         assert w0.score_next_once()["seq"] == 1
-        assert w0.score_next_once()["seq"] == 2
+        # FIFO slot: gpu 0 keeps evaluating its own slotted update batch after batch
+        assert w0.score_next_once()["seq"] == 1
 
         # Prepare a 3rd update ready to be inserted into DB when refinement starts
         u2 = db.get_update(2)
@@ -334,8 +335,9 @@ def test_mid_batch_preemption_yields_to_incoming_update(tmp_path: Path) -> None:
         w0.evaluator = _InjectingEvaluator()
         w0._eval_supports_preempt = True
 
-        # Calling score_next_once() starts refining seq 1/2, gets preempted by seq 3,
-        # releases the refinement claim, and immediately scores seq 3 (batch_idx=0)!
+        # Calling score_next_once() keeps scoring gpu 0's slot (seq 1); seq 3 takes the
+        # free... with 2 slots full, seq 3 evicts the oldest slotted update (seq 1), so
+        # gpu 0 is preempted and scores seq 3 (batch_idx=0)!
         res = w0.score_next_once()
         assert inserted["done"] is True
         assert inserted["preempted_checks"] == 1
@@ -376,3 +378,50 @@ def test_additive_backfill_existing_stream_scores(tmp_path: Path) -> None:
         assert batches[0]["total_tokens"] == 50000
     finally:
         db2.close()
+
+
+def test_fifo_slots_evict_oldest_and_dashboard_marks_slots(tmp_path: Path) -> None:
+    cfg, db, tokenizer, offline_texts, _ = _setup_tiny_stream(tmp_path, n_updates=3)
+    try:
+        # 2 slots and 3 applied updates: the slots hold the 2 most recent (seq 2 and 3).
+        slots = db.sync_scorer_slots(2)
+        assert sorted(slots.values()) == [2, 3]
+        workers = [
+            StreamScorerWorker(
+                cfg, db, gpu_id=g, num_scorers=2, tokenizer=tokenizer,
+                offline=True, offline_texts=offline_texts, device="cpu", eval_dtype=torch.float32,
+            )
+            for g in (0, 1)
+        ]
+        seqs: list[tuple[int, int]] = []
+        for _ in range(3):
+            for w in workers:
+                r = w.score_next_once()
+                assert r is not None
+                seqs.append((w.gpu_id, int(r["seq"])))
+        for g in (0, 1):
+            assert len({s for gg, s in seqs if gg == g}) == 1, seqs
+        assert db.sync_scorer_slots(2) == slots
+        batches = {s: len(db.list_score_batches(s)) for s in (2, 3)}
+        assert all(v >= 3 for v in batches.values()), batches
+
+        dash = build_stream_dashboard(cfg, db)
+        assert dash["stream"]["scoring_count"] == 2
+        assert sorted(x["seq"] for x in dash["stream"]["scoring_slots"]) == [2, 3]
+        for x in dash["stream"]["scoring_slots"]:
+            assert set(x) == {"gpu", "seq", "uid", "hotkey", "batches_so_far", "since_utc"}
+            assert x["batches_so_far"] >= 3 and x["since_utc"]
+        marks = {u["seq"]: u["scoring"] for u in dash["recent_updates"]}
+        assert marks == {1: False, 2: True, 3: True}
+
+        # With 3 slots, seq 1 takes the free slot instead of evicting anyone.
+        slots3 = db.sync_scorer_slots(3)
+        assert sorted(slots3.values()) == [1, 2, 3]
+        for g, s in slots.items():
+            assert slots3[g] == s
+        # Back to 2 slots: the oldest (seq 1) is released again.
+        assert db.sync_scorer_slots(2) == slots
+        for w in workers:
+            w.close()
+    finally:
+        db.close()

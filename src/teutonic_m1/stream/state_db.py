@@ -1246,91 +1246,167 @@ class StreamStateDB:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def claim_next_refinement(
+
+    # ---------------------------------------------------------------- FIFO slots
+    def _ensure_slot_table(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stream_scorer_slots (
+                gpu_id INTEGER PRIMARY KEY,
+                seq INTEGER NOT NULL UNIQUE,
+                assigned_at_utc TEXT
+            )
+            """
+        )
+
+    def sync_scorer_slots(
+        self,
+        num_scorers: int,
+        *,
+        max_block_number: Optional[int] = None,
+    ) -> dict[int, int]:
+        """Reconcile the per-GPU FIFO slots and return {gpu_id: seq}.
+
+        The slots hold the num_scorers most recent applied updates (after the last reset)
+        whose seed block is ready. An update that is not slotted yet takes a free slot if one
+        exists; otherwise it replaces the oldest slotted update, and that GPU switches to it.
+        Existing assignments are otherwise kept, so a GPU stays on its update batch after batch.
+        """
+        n = max(1, int(num_scorers))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_slot_table()
+                last_reset = self.get_last_reset_seq() or 0
+                params: list[Any] = [int(last_reset)]
+                ready_sql = ""
+                if max_block_number is not None:
+                    ready_sql = " AND block_number <= ?"
+                    params.append(int(max_block_number))
+                params.append(n)
+                rows = self._conn.execute(
+                    "SELECT seq FROM stream_updates"
+                    " WHERE COALESCE(entry_type, 'update') = 'update'"
+                    " AND seq > ?" + ready_sql +
+                    " ORDER BY seq DESC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+                target = [int(r["seq"]) for r in rows]
+                target_set = set(target)
+                slots = {
+                    int(r["gpu_id"]): int(r["seq"])
+                    for r in self._conn.execute("SELECT gpu_id, seq FROM stream_scorer_slots").fetchall()
+                }
+                for g, s in list(slots.items()):
+                    if g >= n or s not in target_set:
+                        del slots[g]
+                        self._conn.execute("DELETE FROM stream_scorer_slots WHERE gpu_id = ?", (g,))
+                held = set(slots.values())
+                free = [g for g in range(n) if g not in slots]
+                for s in sorted(x for x in target if x not in held):
+                    if not free:
+                        break
+                    g = free.pop(0)
+                    slots[g] = s
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO stream_scorer_slots (gpu_id, seq, assigned_at_utc) VALUES (?, ?, ?)",
+                        (g, s, _utc_now()),
+                    )
+                self._conn.execute("COMMIT")
+                return slots
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_scoring_slots(self) -> list[dict[str, Any]]:
+        """Read-only view of occupied FIFO slots for the dashboard (never assigns slots)."""
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stream_scorer_slots'"
+            ).fetchone()
+            if exists is None:
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT sl.gpu_id, sl.seq, sl.assigned_at_utc, u.uid, u.hotkey,
+                       COALESCE((SELECT COUNT(*) FROM stream_score_batches b WHERE b.seq = sl.seq), 0) AS batches
+                FROM stream_scorer_slots sl
+                JOIN stream_updates u ON u.seq = sl.seq
+                ORDER BY sl.gpu_id ASC
+                """
+            ).fetchall()
+            return [
+                {
+                    "gpu": int(r["gpu_id"]),
+                    "seq": int(r["seq"]),
+                    "uid": int(r["uid"]),
+                    "hotkey": str(r["hotkey"]),
+                    "batches_so_far": int(r["batches"]),
+                    "since_utc": r["assigned_at_utc"],
+                }
+                for r in rows
+            ]
+
+    def get_scorer_slot(self, gpu_id: int) -> Optional[int]:
+        with self._lock:
+            self._ensure_slot_table()
+            row = self._conn.execute(
+                "SELECT seq FROM stream_scorer_slots WHERE gpu_id = ?", (int(gpu_id),)
+            ).fetchone()
+            return int(row["seq"]) if row is not None else None
+
+    def claim_slot_batch(
         self,
         gpu_id: int,
+        num_scorers: int,
         *,
         lease_seconds: float = 300.0,
-        half_life_hours: float = 6.0,
-        lookback_half_lives: float = 16.0,
-        max_batches: int = 0,
+        max_block_number: Optional[int] = None,
         now_ts: Optional[float] = None,
     ) -> Optional[tuple[dict[str, Any], int]]:
-        """Atomically claim the highest pay-weight-uncertainty refinement batch (seq, batch_idx>=1).
+        """Sync FIFO slots, then claim this GPU's next batch on its slotted update.
 
-        Priority = max(se, 1e-6) * sqrt(n_done / (n_done + active_claims)) * 2^(-age / H).
+        batch_idx is the next deterministic index for that update (0, 1, 2, ...), skipping
+        any index already recorded or actively claimed.
         """
+        self.sync_scorer_slots(num_scorers, max_block_number=max_block_number)
         t_now = float(now_ts) if now_ts is not None else time.time()
         now_iso = _utc_now()
         expires = t_now + max(10.0, float(lease_seconds))
-        h_sec = max(1.0, float(half_life_hours) * 3600.0)
-        max_age = float(lookback_half_lives) * h_sec if lookback_half_lives and lookback_half_lives > 0 else None
-
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
-                    "DELETE FROM stream_score_claims WHERE lease_expires_at < ?",
-                    (t_now,),
+                    "DELETE FROM stream_score_claims WHERE lease_expires_at < ?", (t_now,)
                 )
-                rows = self._conn.execute(
-                    """
-                    SELECT
-                        u.*,
-                        s.se AS score_se,
-                        COALESCE((SELECT COUNT(*) FROM stream_score_batches b WHERE b.seq = u.seq), 1) AS n_done,
-                        COALESCE((SELECT MAX(b.batch_idx) FROM stream_score_batches b WHERE b.seq = u.seq), 0) AS max_done_batch,
-                        COALESCE((SELECT COUNT(*) FROM stream_score_claims c WHERE c.seq = u.seq), 0) AS active_claims,
-                        COALESCE((SELECT MAX(c.batch_idx) FROM stream_score_claims c WHERE c.seq = u.seq), -1) AS max_claimed_batch
-                    FROM stream_updates u
-                    JOIN stream_scores s ON s.seq = u.seq
-                    ORDER BY u.seq DESC
-                    """
-                ).fetchall()
-
-                best_key: Optional[tuple[float, int]] = None
-                best_row: Optional[sqlite3.Row] = None
-                best_batch_idx: int = 1
-
-                for r in rows:
-                    n_done = max(1, int(r["n_done"]))
-                    active_claims = max(0, int(r["active_claims"]))
-                    if max_batches > 0 and (n_done + active_claims) >= int(max_batches):
-                        continue
-                    t_i = _parse_utc_ts(r["commit_timestamp_utc"])
-                    age = max(0.0, t_now - t_i)
-                    if max_age is not None and age > max_age:
-                        continue
-                    decay = math.pow(2.0, -age / h_sec)
-                    se_val = float(r["score_se"])
-                    if not math.isfinite(se_val) or se_val < 1e-6:
-                        se_val = 1e-6
-                    eff_se = se_val * math.sqrt(float(n_done) / float(n_done + active_claims))
-                    priority = eff_se * decay
-                    seq = int(r["seq"])
-                    key = (priority, seq)
-                    if best_key is None or key > best_key:
-                        best_key = key
-                        best_row = r
-                        best_batch_idx = max(int(r["max_done_batch"]), int(r["max_claimed_batch"])) + 1
-
-                if best_row is None:
+                slot = self._conn.execute(
+                    "SELECT seq FROM stream_scorer_slots WHERE gpu_id = ?", (int(gpu_id),)
+                ).fetchone()
+                if slot is None:
                     self._conn.execute("COMMIT")
                     return None
-
-                seq = int(best_row["seq"])
+                seq = int(slot["seq"])
+                row = self._conn.execute("SELECT * FROM stream_updates WHERE seq = ?", (seq,)).fetchone()
+                nxt = self._conn.execute(
+                    """
+                    SELECT COALESCE(MAX(b), -1) + 1 AS n FROM (
+                        SELECT batch_idx AS b FROM stream_score_batches WHERE seq = ?
+                        UNION ALL
+                        SELECT batch_idx AS b FROM stream_score_claims WHERE seq = ?
+                    )
+                    """,
+                    (seq, seq),
+                ).fetchone()
+                batch_idx = int(nxt["n"])
                 self._conn.execute(
                     """
-                    INSERT INTO stream_score_claims (seq, batch_idx, gpu_id, claimed_at_utc, lease_expires_at)
+                    INSERT OR REPLACE INTO stream_score_claims (seq, batch_idx, gpu_id, claimed_at_utc, lease_expires_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (seq, int(best_batch_idx), int(gpu_id), now_iso, expires),
+                    (seq, batch_idx, int(gpu_id), now_iso, expires),
                 )
                 self._conn.execute("COMMIT")
-                u_dict = self._decode_update_row(best_row)
-                for extra in ("score_se", "n_done", "max_done_batch", "active_claims", "max_claimed_batch"):
-                    u_dict.pop(extra, None)
-                return u_dict, int(best_batch_idx)
+                return self._decode_update_row(row), batch_idx
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
