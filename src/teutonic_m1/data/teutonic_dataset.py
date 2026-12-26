@@ -203,6 +203,9 @@ class TeutonicR2Client:
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        env_manifest = os.environ.get("TEUTONIC_DATASET_MANIFEST_URL", "").strip()
+        if env_manifest and manifest_url == config.DATASET_MANIFEST_URL:
+            manifest_url = env_manifest
         self.manifest_url = manifest_url
         self.base_url = _base_url_from_manifest(manifest_url)
         self.timeout = float(timeout)

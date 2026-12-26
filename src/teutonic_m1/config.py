@@ -5,9 +5,13 @@ TOKENIZER_REVISION = "8f971f030f5d801f812540007b396058f69cc08a"
 VOCAB_SIZE = 152576
 EOS_TOKEN_ID = 151645
 
-DATASET_MANIFEST_URL = (
+# Public r2.dev URL of the teutonic-text corpus (fallback; r2.dev enforces HTTP 429 limits).
+DATASET_MANIFEST_URL_R2_DEV = (
     "https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json"
 )
+# Preferred: custom hostname text.teutonic.ai, a read-only streaming mirror of the same bytes.
+DATASET_MANIFEST_URL_CUSTOM = "https://text.teutonic.ai/teutonic-text/manifest.json"
+DATASET_MANIFEST_URL = DATASET_MANIFEST_URL_R2_DEV
 
 DEFAULT_QUORUM_K = 16
 ALLOWED_QUORUM_K = (8, 16, 32)  # any positive K is accepted; these are the planned settings
