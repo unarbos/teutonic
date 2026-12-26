@@ -616,14 +616,22 @@
       :root .table-wrap :is(td, th):nth-child(n + 4) {
         text-align: right;
       }
-      .table-wrap .meter {
-        width: 32px;
-        margin-right: 6px;
+      :root .table-wrap table.miner-table {
+        min-width: 940px;
       }
-      @media (max-width: 850px) {
-        .table-wrap .meter {
-          display: none;
-        }
+      .weight-track {
+        display: block;
+        background: var(--wash);
+        height: 8px;
+      }
+      .weight-track > span {
+        display: block;
+        height: 100%;
+        background: var(--volume);
+      }
+      #miner-heading th:last-child {
+        font: 600 10px var(--font);
+        letter-spacing: 0;
       }
       :root .table-wrap table {
         min-width: 808px;
@@ -867,14 +875,15 @@
           <table class="miner-table">
             <colgroup>
               <col style="width: 6%" />
-              <col style="width: 11%" />
-              <col style="width: 11%" />
-              <col style="width: 14%" />
-              <col style="width: 14%" />
-              <col style="width: 12%" />
-              <col style="width: 11%" />
-              <col style="width: 11%" />
+              <col style="width: 9%" />
               <col style="width: 10%" />
+              <col style="width: 12%" />
+              <col style="width: 13%" />
+              <col style="width: 10%" />
+              <col style="width: 9%" />
+              <col style="width: 9%" />
+              <col style="width: 9%" />
+              <col style="width: 13%" />
             </colgroup>
             <thead>
               <tr id="miner-heading"></tr>
@@ -937,6 +946,10 @@
           heading.append(th);
           return th;
         });
+        const share = document.createElement("th");
+        share.scope = "col";
+        share.textContent = "Weight share";
+        heading.append(share);
         function renderMiners() {
           heads.forEach((th, i) => {
             const active = columns[i][0] === sortKey;
@@ -983,9 +996,11 @@
                   fmt(r.tao, 4) +
                   "</td><td>" +
                   (r.usd == null ? "—" : "$" + fmt(r.usd, 2)) +
-                  "</td></tr>",
+                  '</td><td><span class="weight-track" aria-hidden="true"><span style="width:' +
+                  Math.min(100, Math.max(0, r.pct || 0)) +
+                  '%"></span></span></td></tr>',
               )
-              .join("") || empty(9, "Waiting for submissions");
+              .join("") || empty(10, "Waiting for submissions");
           parent.scrollTop = position;
         }
         const fmt = (n, k, unit = "") =>
