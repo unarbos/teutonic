@@ -486,7 +486,7 @@ class StreamScorerWorker:
         if self._max_patch_cache <= 0 or self._max_patch_cache_bytes <= 0:
             return
         nbytes = sum(
-            arr[0].nbytes + arr[1].nbytes + arr[2].nbytes
+            (arr[0].nbytes if arr[0] is not None else 0) + arr[1].nbytes + arr[2].nbytes
             for arr in cached.patch.values()
         )
         if nbytes > self._max_patch_cache_bytes:

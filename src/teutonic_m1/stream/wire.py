@@ -809,6 +809,16 @@ def apply_sparse_patch_to_state(
         vals = entry[val_idx]
         tensor = state_dict[name]
         flat = tensor.view(-1)
+        if pos_arr is None:
+            # Dense patch: whole tensor in order.
+            if tensor.device.type == "cpu":
+                flat.numpy()[:] = vals
+            else:
+                flat[:] = torch.from_numpy(np.ascontiguousarray(vals)).to(
+                    device=tensor.device, dtype=torch.float32
+                )
+            modified += 1
+            continue
         if tensor.device.type == "cpu":
             flat.numpy()[pos_arr] = vals
         else:

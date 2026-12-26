@@ -825,7 +825,10 @@ def _apply_section_inplace(
     patch_new: Optional[np.ndarray] = None
     if return_patch:
         pos_dt = np.uint32 if numel < (1 << 32) else np.int64
-        patch_pos = np.empty(n, dtype=pos_dt)
+        # Dense sections cover the whole tensor in order, so no position array is stored
+        # (None = dense); this saves ~4 B/param and lets the cached step be a plain slice copy.
+        if sec.index_mode != TEU2_INDEX_DENSE:
+            patch_pos = np.empty(n, dtype=pos_dt)
         patch_old = np.empty(n, dtype=np.float32)
         patch_new = np.empty(n, dtype=np.float32)
 
@@ -850,8 +853,7 @@ def _apply_section_inplace(
                         np.sum((new64 - old64) * (new64 + old64), dtype=np.float64)
                     )
                 if return_patch:
-                    assert patch_pos is not None and patch_old is not None and patch_new is not None
-                    patch_pos[start:end] = np.arange(start, end, dtype=patch_pos.dtype)
+                    assert patch_old is not None and patch_new is not None
                     patch_old[start:end] = old_c
                     patch_new[start:end] = new_c
                 w_np[start:end] = new_c
@@ -864,8 +866,7 @@ def _apply_section_inplace(
                     new64 = new_t.to(dtype=torch.float64)
                     delta_sq += float(torch.sum((new64 - old64) * (new64 + old64)).item())
                 if return_patch:
-                    assert patch_pos is not None and patch_old is not None and patch_new is not None
-                    patch_pos[start:end] = np.arange(start, end, dtype=patch_pos.dtype)
+                    assert patch_old is not None and patch_new is not None
                     patch_old[start:end] = old_t.detach().cpu().numpy()
                     patch_new[start:end] = new_t.detach().cpu().numpy()
                 flat[start:end] = new_t
@@ -927,7 +928,7 @@ def _apply_section_inplace(
 
     patch_tuple = (
         (patch_pos, patch_old, patch_new)
-        if (return_patch and patch_pos is not None and patch_old is not None and patch_new is not None)
+        if (return_patch and patch_old is not None and patch_new is not None)
         else None
     )
     return True, delta_sq, patch_tuple
