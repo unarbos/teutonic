@@ -245,6 +245,14 @@ class StreamScorerWorker:
         self._cached_block: Optional[int] = None
         self._cached_block_ts: float = 0.0
 
+        # 1-slot background token prefetcher so corpus fetching overlaps with GPU compute
+        self._prefetch_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"scorer-prefetch-{self.gpu_id}"
+        )
+        self._prefetched: Optional[
+            tuple[dict[str, Any], int, int, str, int, concurrent.futures.Future[list[list[int]]]]
+        ] = None
+
         # Background R2 publisher so network I/O never stalls GPU evaluation
         self._publish_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
             concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"scorer-pub-{self.gpu_id}")
@@ -265,8 +273,44 @@ class StreamScorerWorker:
             last_scored_seq=self.last_scored_seq,
         )
 
+    def _cancel_prefetch(self) -> None:
+        if self._prefetched is not None:
+            u, bidx, _, _, _, fut = self._prefetched
+            self._prefetched = None
+            fut.cancel()
+            self.db.release_score_claim(int(u["seq"]), bidx, gpu_id=self.gpu_id)
+
+    def _start_refinement_prefetch(self) -> None:
+        if self._prefetched is not None:
+            return
+        if self._should_preempt():
+            return
+        ref = self.db.claim_next_refinement(
+            self.gpu_id,
+            lease_seconds=self.cfg.scorer_claim_lease_seconds,
+            half_life_hours=self.cfg.half_life_hours,
+            lookback_half_lives=self.cfg.lookback_half_lives,
+            max_batches=self.cfg.max_refinement_batches,
+        )
+        if ref is None:
+            return
+        ref_update, batch_idx = ref
+        seq = int(ref_update["seq"])
+        seed_info = self._get_seed_block_hash(ref_update, batch_idx=batch_idx)
+        if seed_info is None:
+            self.db.release_score_claim(seq, batch_idx, gpu_id=self.gpu_id)
+            return
+        seed_block, seed_block_hash = seed_info
+        seed = derive_stream_eval_seed(
+            seq, str(ref_update["update_sha256"]), seed_block_hash, batch_idx=batch_idx
+        )
+        fut = self._prefetch_pool.submit(self._sample_tokens, seq, seed, batch_idx)
+        self._prefetched = (ref_update, batch_idx, seed_block, seed_block_hash, seed, fut)
+
     def close(self) -> None:
+        self._cancel_prefetch()
         self.db.release_all_claims_for_gpu(self.gpu_id)
+        self._prefetch_pool.shutdown(wait=False)
         if self._publish_pool is not None:
             self._publish_pool.shutdown(wait=True)
             self._publish_pool = None
@@ -560,9 +604,12 @@ class StreamScorerWorker:
         *,
         batch_idx: int,
         preemptible: bool,
+        token_seqs_override: Optional[list[list[int]]] = None,
+        seed_info_override: Optional[tuple[int, str]] = None,
+        prefetch_next: bool = False,
     ) -> Optional[dict[str, Any]]:
         target_seq = int(update["seq"])
-        seed_info = self._get_seed_block_hash(update, batch_idx=batch_idx)
+        seed_info = seed_info_override or self._get_seed_block_hash(update, batch_idx=batch_idx)
         if seed_info is None:
             self.db.release_score_claim(target_seq, batch_idx, gpu_id=self.gpu_id)
             return None
@@ -580,9 +627,20 @@ class StreamScorerWorker:
         seed = derive_stream_eval_seed(
             target_seq, str(update["update_sha256"]), seed_block_hash, batch_idx=batch_idx
         )
-        token_seqs = self._sample_tokens(target_seq, seed, batch_idx=batch_idx)
+        token_seqs = (
+            token_seqs_override
+            if token_seqs_override is not None
+            else self._sample_tokens(target_seq, seed, batch_idx=batch_idx)
+        )
         if preempt_cb is not None and preempt_cb():
             raise PreemptedError("Preempted before loss_before eval")
+
+        # Overlap next refinement batch token fetch with this batch's GPU forward passes
+        if prefetch_next:
+            try:
+                self._start_refinement_prefetch()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[scorer gpu=%d] prefetch start failed: %s", self.gpu_id, exc)
 
         # 3. Evaluate head_{seq-1}
         self.evaluator.sync_from_fp32(self.master.state)
@@ -654,7 +712,9 @@ class StreamScorerWorker:
         )
         return agg_rec
 
-    def score_next_once(self, *, allow_refinement: bool = True) -> Optional[dict[str, Any]]:
+    def score_next_once(
+        self, *, allow_refinement: bool = True, prefetch_next: bool = False
+    ) -> Optional[dict[str, Any]]:
         """Score the highest-priority work item: new unscored updates first, then refinement.
 
         If a refinement batch is preempted by an incoming ready update, immediately yields,
@@ -668,41 +728,72 @@ class StreamScorerWorker:
                 max_block_number=self._max_ready_block(),
             )
             if update is not None:
+                self._cancel_prefetch()
                 try:
-                    return self._score_claimed(update, batch_idx=0, preemptible=False)
+                    return self._score_claimed(
+                        update,
+                        batch_idx=0,
+                        preemptible=False,
+                        prefetch_next=prefetch_next and allow_refinement,
+                    )
                 except Exception:
                     self.db.release_score_claim(int(update["seq"]), 0, gpu_id=self.gpu_id)
                     raise
 
             # 2. Priority 2: continuous refinement on existing scored seqs (batch_idx>=1)
             if not allow_refinement:
+                self._cancel_prefetch()
                 self.db.update_scorer_heartbeat(
                     self.gpu_id,
-                    current_seq=self.master.head_seq,
+                    current_seq=max(self.master.head_seq, self.last_scored_seq),
                     last_scored_seq=self.last_scored_seq,
                 )
                 return None
 
-            ref = self.db.claim_next_refinement(
-                self.gpu_id,
-                lease_seconds=self.cfg.scorer_claim_lease_seconds,
-                half_life_hours=self.cfg.half_life_hours,
-                lookback_half_lives=self.cfg.lookback_half_lives,
-                max_batches=self.cfg.max_refinement_batches,
-            )
-            if ref is None:
-                self.db.update_scorer_heartbeat(
+            token_seqs_override: Optional[list[list[int]]] = None
+            seed_info_override: Optional[tuple[int, str]] = None
+            if self._prefetched is not None:
+                ref_update, batch_idx, s_blk, s_hash, _seed, fut = self._prefetched
+                self._prefetched = None
+                try:
+                    token_seqs_override = fut.result()
+                    seed_info_override = (s_blk, s_hash)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[scorer gpu=%d] prefetched token fetch failed: %s", self.gpu_id, exc)
+                    self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
+                    continue
+                if self._should_preempt():
+                    self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
+                    continue
+            else:
+                ref = self.db.claim_next_refinement(
                     self.gpu_id,
-                    current_seq=self.master.head_seq,
-                    last_scored_seq=self.last_scored_seq,
+                    lease_seconds=self.cfg.scorer_claim_lease_seconds,
+                    half_life_hours=self.cfg.half_life_hours,
+                    lookback_half_lives=self.cfg.lookback_half_lives,
+                    max_batches=self.cfg.max_refinement_batches,
                 )
-                return None
+                if ref is None:
+                    self.db.update_scorer_heartbeat(
+                        self.gpu_id,
+                        current_seq=max(self.master.head_seq, self.last_scored_seq),
+                        last_scored_seq=self.last_scored_seq,
+                    )
+                    return None
+                ref_update, batch_idx = ref
 
-            ref_update, batch_idx = ref
             t_start = time.monotonic()
             try:
-                return self._score_claimed(ref_update, batch_idx=batch_idx, preemptible=True)
+                return self._score_claimed(
+                    ref_update,
+                    batch_idx=batch_idx,
+                    preemptible=True,
+                    token_seqs_override=token_seqs_override,
+                    seed_info_override=seed_info_override,
+                    prefetch_next=prefetch_next,
+                )
             except PreemptedError:
+                self._cancel_prefetch()
                 self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
                 logger.info(
                     "[scorer gpu=%d] preempted refinement seq=%d batch=%d after %.2fs for incoming update",
@@ -713,6 +804,7 @@ class StreamScorerWorker:
                 )
                 continue
             except Exception:
+                self._cancel_prefetch()
                 self.db.release_score_claim(int(ref_update["seq"]), batch_idx, gpu_id=self.gpu_id)
                 raise
 
@@ -725,7 +817,7 @@ class StreamScorerWorker:
         try:
             while stop_event is None or not stop_event.is_set():
                 try:
-                    res = self.score_next_once(allow_refinement=True)
+                    res = self.score_next_once(allow_refinement=True, prefetch_next=True)
                     if res is None:
                         time.sleep(poll_interval_seconds)
                 except KeyboardInterrupt:
