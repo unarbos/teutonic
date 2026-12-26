@@ -266,6 +266,12 @@ class StreamApplyEngine:
             max_workers=1,
             thread_name_prefix="ckpt-upload",
         )
+        # Single-worker ordered background publisher so R2 uploads never block the serial apply path
+        # while strictly preserving update-before-log ordering.
+        self._publish_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="r2-publish",
+        )
         self._inflight_prefetch: set[tuple[int, int]] = set()
         self._prefetch_lock = threading.Lock()
         self._last_checkpoint_monotonic = time.monotonic()
@@ -274,7 +280,41 @@ class StreamApplyEngine:
 
     def shutdown(self, wait: bool = True) -> None:
         self._prefetch_pool.shutdown(wait=wait)
+        self._publish_pool.shutdown(wait=wait)
         self._ckpt_upload_pool.shutdown(wait=wait)
+
+    def _publish_applied_bg(
+        self,
+        archive_path: Path,
+        public_key: str,
+        log_bytes: bytes,
+        head_seq: int,
+        head_hash: str,
+        latest_checkpoint_seq: int,
+    ) -> None:
+        try:
+            if self.r2_publisher is None:
+                return
+            t0 = time.monotonic()
+            self.r2_publisher.publish_update_file(archive_path, public_key)
+            self.r2_publisher.publish_log_bytes_and_head(
+                log_bytes,
+                head_seq=head_seq,
+                head_hash=head_hash,
+                latest_checkpoint_seq=latest_checkpoint_seq,
+            )
+            logger.info(
+                "Published seq=%d to R2 in %.2fs", head_seq, time.monotonic() - t0
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Background R2 publish failed for seq=%d: %s", head_seq, exc)
+
+    def _publish_skips_bg(self, skips_log_path: Path) -> None:
+        try:
+            if self.r2_publisher is not None:
+                self.r2_publisher.publish_skips_log(skips_log_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Background R2 skips.jsonl publish failed: %s", exc)
 
     # --------------------------------------------------------- chain watcher
     def scan_chain_once(self) -> int:
@@ -388,11 +428,41 @@ class StreamApplyEngine:
                 self._inflight_prefetch.discard(key)
 
     def dispatch_prefetch(self, *, wait: bool = False) -> int:
-        """Schedule pending commitments for parallel download & validation."""
-        pending = self.db.list_commitments_by_status("pending", limit=32)
+        """Schedule pending commitments for parallel download & validation.
+
+        Skips prefetching commitments that violate per-hotkey spacing against the hotkey's
+        last APPLIED block, and defers commitments shadowed by an earlier unapplied commitment
+        from the same hotkey within min_hotkey_spacing_blocks until that earlier one resolves.
+        """
+        min_spacing = int(self.cfg.min_hotkey_spacing_blocks)
+        unapplied = self.db.list_unapplied_commitments(limit=64)
+        last_applied_cache: dict[str, Optional[int]] = {}
+        earliest_pending_blk: dict[str, int] = {}
         futures: list[concurrent.futures.Future] = []
-        for row in pending:
-            key = (int(row["block_number"]), int(row["extrinsic_index"]))
+
+        for row in unapplied:
+            blk = int(row["block_number"])
+            ext_idx = int(row["extrinsic_index"])
+            hk = str(row["hotkey"])
+            status = str(row["status"])
+
+            if min_spacing > 0:
+                if hk not in last_applied_cache:
+                    last_applied_cache[hk] = self.db.get_last_applied_block_for_hotkey(hk)
+                prev_applied = last_applied_cache[hk]
+                if prev_applied is not None and (blk - prev_applied) < min_spacing:
+                    # Guaranteed skip in apply_next_ready(): never download
+                    continue
+                prev_unapplied = earliest_pending_blk.get(hk)
+                if prev_unapplied is not None and (blk - prev_unapplied) < min_spacing:
+                    # Wait for earlier unapplied commit from this hotkey to apply or reject
+                    continue
+                earliest_pending_blk[hk] = blk
+
+            if status != "pending":
+                continue
+
+            key = (blk, ext_idx)
             with self._prefetch_lock:
                 if key in self._inflight_prefetch:
                     continue
@@ -442,6 +512,40 @@ class StreamApplyEngine:
                 self.db.update_commitment_status(blk, ext_idx, "skipped")
                 continue
 
+            min_spacing = int(self.cfg.min_hotkey_spacing_blocks)
+            if min_spacing > 0:
+                hotkey = str(nxt["hotkey"])
+                prev_applied = self.db.get_last_applied_block_for_hotkey(hotkey)
+                if prev_applied is not None and (blk - prev_applied) < min_spacing:
+                    staged_str = nxt.get("staged_path")
+                    if staged_str:
+                        Path(str(staged_str)).unlink(missing_ok=True)
+                    skip_rec = self.db.record_skipped_commitment(
+                        block_number=blk,
+                        extrinsic_index=ext_idx,
+                        uid=int(nxt["uid"]),
+                        hotkey=hotkey,
+                        commit_timestamp_utc=str(nxt["commit_timestamp_utc"]),
+                        sha256_hex=str(nxt["sha256_hex"]).lower(),
+                        reason="hotkey_spacing",
+                        prev_applied_block=prev_applied,
+                        min_spacing_blocks=min_spacing,
+                    )
+                    with open(self.cfg.skips_log_path, "a", encoding="utf-8") as sf:
+                        sf.write(json.dumps(skip_rec, separators=(",", ":")) + "\n")
+                    if self.r2_publisher is not None:
+                        self._publish_pool.submit(self._publish_skips_bg, self.cfg.skips_log_path)
+                    logger.info(
+                        "Skipped uid=%d hotkey=%s block=%d:%d reason=hotkey_spacing prev_applied=%d min_spacing=%d",
+                        skip_rec["uid"],
+                        hotkey[:8],
+                        blk,
+                        ext_idx,
+                        prev_applied,
+                        min_spacing,
+                    )
+                    continue
+
             if status != "ready":
                 # Still pending or downloading — strict ordering requires waiting
                 return None
@@ -453,6 +557,7 @@ class StreamApplyEngine:
                 )
                 continue
 
+            t_start = time.monotonic()
             next_seq = self.master.head_seq + 1
             prev_head_hash = self.master.head_hash
             update_sha = str(nxt["sha256_hex"]).lower()
@@ -464,6 +569,7 @@ class StreamApplyEngine:
             hdr = read_teu_header(staged)
             base_head_seq = int(hdr.base_head_seq)
 
+            t_apply0 = time.monotonic()
             tensor_scales_hex, new_head_hash = self.master.apply_update(
                 staged,
                 update_sha,
@@ -471,6 +577,7 @@ class StreamApplyEngine:
                 norm_cap_floor=self.cfg.norm_cap_floor,
                 checkpoint_snap=do_snap,
             )
+            apply_s = time.monotonic() - t_apply0
 
             public_key = stream_update_public_key(next_seq, update_sha)
             archive_path = self.cfg.updates_dir / f"{next_seq:08d}_{update_sha[:16]}.teu"
@@ -498,10 +605,6 @@ class StreamApplyEngine:
                 )
                 self._bg_futures.append(fut)
 
-            # Upload verified .teu BEFORE updating public log.jsonl so log never references missing file
-            if self.r2_publisher is not None:
-                self.r2_publisher.publish_update_file(archive_path, public_key)
-
             entry = self.db.record_applied_update(
                 seq=next_seq,
                 prev_head_hash=prev_head_hash,
@@ -526,22 +629,31 @@ class StreamApplyEngine:
             with open(self.cfg.log_path, "a", encoding="utf-8") as lf:
                 lf.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
+            # Upload verified .teu BEFORE updating public log.jsonl in ordered background worker
+            # so R2 latency never blocks the next serial apply.
             if self.r2_publisher is not None:
-                self.r2_publisher.publish_log_and_head(
-                    self.cfg.log_path,
-                    head_seq=next_seq,
-                    head_hash=new_head_hash,
-                    latest_checkpoint_seq=self._last_checkpoint_seq,
+                log_snapshot = self.cfg.log_path.read_bytes()
+                self._publish_pool.submit(
+                    self._publish_applied_bg,
+                    archive_path,
+                    public_key,
+                    log_snapshot,
+                    next_seq,
+                    new_head_hash,
+                    self._last_checkpoint_seq,
                 )
 
+            total_s = time.monotonic() - t_start
             logger.info(
-                "Applied seq=%d uid=%d block=%d:%d capped=%d snap=%s head=%s",
+                "Applied seq=%d uid=%d block=%d:%d capped=%d snap=%s apply_s=%.2f total_s=%.2f head=%s",
                 next_seq,
                 entry["uid"],
                 blk,
                 ext_idx,
                 entry["norm_capped_count"],
                 do_snap,
+                apply_s,
+                total_s,
                 new_head_hash[:12],
             )
             return entry
@@ -556,4 +668,6 @@ class StreamApplyEngine:
             if entry is None:
                 break
             applied.append(entry)
+        # Re-dispatch in case a rejected or skipped commit unblocked a deferred same-hotkey commit
+        self.dispatch_prefetch(wait=wait_prefetch)
         return applied

@@ -46,6 +46,7 @@ def build_stream_dashboard(
     head_seq = db.get_head_seq()
     head_hash = db.get_head_hash() or ""
     updates_rejected = db.count_commitments("rejected") + db.count_commitments("skipped")
+    updates_skipped = db.count_skips()
     updates_scored = db.count_scores()
     queue_depth = db.count_queue_depth()
 
@@ -174,7 +175,9 @@ def build_stream_dashboard(
             "head_hash": head_hash,
             "updates_applied": head_seq,
             "updates_rejected": updates_rejected,
+            "updates_skipped": updates_skipped,
             "updates_scored": updates_scored,
+            "min_hotkey_spacing_blocks": int(cfg.min_hotkey_spacing_blocks),
             "queue_depth": queue_depth,
             "scorer_lag_max": scorer_lag_max,
             "scorer_lag_by_gpu": scorer_lag_by_gpu,
@@ -189,6 +192,7 @@ def build_stream_dashboard(
         },
         "miners": miners_list,
         "recent_updates": recent_updates,
+        "skipped": db.list_recent_skips(limit=recent_limit),
         "weights": weights_obj,
     }
 

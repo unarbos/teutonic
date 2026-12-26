@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as _dt
 import json
 import logging
@@ -39,6 +40,7 @@ from teutonic_m1.stream.config import (
     DEFAULT_EVAL_SEQS,
     DEFAULT_FINALITY_LAG_BLOCKS,
     DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
     DEFAULT_MINER_INTERVAL_SECONDS,
     DEFAULT_NORM_CAP_FLOOR,
     DEFAULT_NORM_CAP_RATIO,
@@ -283,6 +285,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
     p_run.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
     p_run.add_argument("--finality-lag-blocks", type=int, default=DEFAULT_FINALITY_LAG_BLOCKS)
+    p_run.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS, help="Minimum blocks between applied updates from the same hotkey (0 disables)")
     p_run.add_argument("--presigned-refresh-seconds", type=float, default=DEFAULT_PRESIGNED_REFRESH_SECONDS)
     p_run.add_argument("--dashboard-interval-seconds", type=float, default=DEFAULT_DASHBOARD_INTERVAL_SECONDS)
     p_run.add_argument("--weights-interval-seconds", type=float, default=DEFAULT_WEIGHTS_INTERVAL_SECONDS)
@@ -408,6 +411,7 @@ def handle_validator_stream_cmd(
             half_life_hours=args.half_life_hours,
             num_scorers=args.num_scorers,
             finality_lag_blocks=args.finality_lag_blocks,
+            min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
             presigned_refresh_seconds=args.presigned_refresh_seconds,
             dashboard_interval_seconds=args.dashboard_interval_seconds,
             weights_interval_seconds=args.weights_interval_seconds,
@@ -508,6 +512,24 @@ def handle_validator_stream_cmd(
                 last_dash_t = 0.0
                 last_weights_t = 0.0
                 stop_event = threading.Event()
+                dash_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="dash-publish"
+                )
+                dash_future: Optional[concurrent.futures.Future] = None
+
+                def _publish_dash_bg(
+                    hk_map: dict[str, int], cur_blk: int, burn_tao: float, next_due_iso: str
+                ) -> None:
+                    try:
+                        dash_pub.publish_once(
+                            hotkey_to_uid=hk_map,
+                            current_block=cur_blk,
+                            commit_burn_tao=burn_tao,
+                            next_weights_due_utc=next_due_iso,
+                        )
+                        guard.heartbeat()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Dashboard publish error: %s", exc)
 
                 try:
                     while not stop_event.is_set():
@@ -528,8 +550,9 @@ def handle_validator_stream_cmd(
                                 logger.warning("Presigned manifest refresh failed: %s", exc)
 
                         # 2. Chain scan + parallel prefetch + serial apply
+                        applied_batch: list[dict[str, Any]] = []
                         try:
-                            engine.step_once(wait_prefetch=False)
+                            applied_batch = engine.step_once(wait_prefetch=False)
                         except Exception as exc:  # noqa: BLE001
                             logger.exception("Apply loop step error: %s", exc)
 
@@ -542,29 +565,35 @@ def handle_validator_stream_cmd(
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("Weight submission error: %s", exc)
 
-                        # 4. Periodic schema-v3 dashboard publish (every 15s)
-                        if (now_m - last_dash_t) >= cfg.dashboard_interval_seconds:
+                        # 4. Periodic schema-v3 dashboard publish (non-blocking, every 15s)
+                        if (now_m - last_dash_t) >= cfg.dashboard_interval_seconds and (
+                            dash_future is None or dash_future.done()
+                        ):
                             try:
                                 mg = chain_client.fetch_metagraph()
                                 burn = chain_client.fetch_commit_burn_config()
                                 next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
                                     seconds=max(0.0, cfg.weights_interval_seconds - (now_m - last_weights_t))
                                 )
-                                dash_pub.publish_once(
-                                    hotkey_to_uid=mg.hotkey_to_uid,
-                                    current_block=mg.block,
-                                    commit_burn_tao=burn.burn_tao,
-                                    next_weights_due_utc=next_due_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                                dash_future = dash_pool.submit(
+                                    _publish_dash_bg,
+                                    dict(mg.hotkey_to_uid),
+                                    int(mg.block),
+                                    float(burn.burn_tao),
+                                    next_due_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                                 )
-                                guard.heartbeat()
                                 last_dash_t = now_m
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("Dashboard publish error: %s", exc)
 
-                        time.sleep(args.poll_seconds)
+                        if applied_batch or db.count_queue_depth() > 0:
+                            time.sleep(min(0.25, float(args.poll_seconds)))
+                        else:
+                            time.sleep(args.poll_seconds)
                 except KeyboardInterrupt:
                     pass
                 finally:
+                    dash_pool.shutdown(wait=True)
                     engine.shutdown(wait=True)
         finally:
             for p in scorer_procs:

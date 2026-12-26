@@ -5,6 +5,7 @@ Implements Section 6.2 & 6.4 of docs/ASYNC_STREAM_SPEC.md.
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as _dt
 import hashlib
 import json
@@ -64,20 +65,35 @@ def compute_head_hash(
     return h.hexdigest()
 
 
-def _tensor_l2_norm_f64(tensor: torch.Tensor, chunk_elems: int = 8_388_608) -> float:
-    """Compute exact L2 norm in float64 without materializing a full float64 copy of huge tensors."""
+def _tensor_sq_norm_f64(tensor: torch.Tensor, chunk_elems: int = 8_388_608) -> float:
+    """Compute exact squared L2 norm in float64 without materializing a full float64 copy."""
     flat = tensor.detach().reshape(-1)
     n = flat.numel()
     if n == 0:
         return 0.0
+    if flat.device.type == "cpu":
+        arr = flat.numpy()
+        if n <= chunk_elems:
+            a64 = arr.astype(np.float64)
+            return float(np.dot(a64, a64))
+        total_sq = 0.0
+        for start in range(0, n, chunk_elems):
+            a64 = arr[start : start + chunk_elems].astype(np.float64)
+            total_sq += float(np.dot(a64, a64))
+        return total_sq
     if n <= chunk_elems:
         t64 = flat.to(dtype=torch.float64)
-        return math.sqrt(float(torch.sum(t64 * t64).item()))
+        return float(torch.sum(t64 * t64).item())
     total_sq = 0.0
     for start in range(0, n, chunk_elems):
         piece = flat[start : start + chunk_elems].to(dtype=torch.float64)
         total_sq += float(torch.sum(piece * piece).item())
-    return math.sqrt(total_sq)
+    return total_sq
+
+
+def _tensor_l2_norm_f64(tensor: torch.Tensor, chunk_elems: int = 8_388_608) -> float:
+    """Compute exact L2 norm in float64 without materializing a full float64 copy of huge tensors."""
+    return math.sqrt(max(0.0, _tensor_sq_norm_f64(tensor, chunk_elems=chunk_elems)))
 
 
 def load_safetensors_as_fp32(
@@ -158,6 +174,9 @@ class FP32MasterState:
         self.source_checkpoint_dir = (
             Path(source_checkpoint_dir) if source_checkpoint_dir is not None else None
         )
+        # Cached per-tensor squared L2 norms in float64, maintained incrementally on every
+        # sparse update (O(nnz) instead of O(35B)) and invalidated on bf16 snap.
+        self._tensor_sq_norms_f64: Optional[dict[str, float]] = None
 
     @classmethod
     def from_checkpoint(
@@ -189,6 +208,25 @@ class FP32MasterState:
             source_checkpoint_dir=root,
         )
 
+    def _ensure_tensor_sq_norms_f64(self, *, max_workers: int = 16) -> dict[str, float]:
+        if self._tensor_sq_norms_f64 is not None:
+            return self._tensor_sq_norms_f64
+        names = [layout.name for layout in self.schema.tensors]
+        all_cpu = all(self.state[name].device.type == "cpu" for name in names)
+        workers = min(max(1, int(max_workers)), len(names)) if (all_cpu and len(names) > 1) else 1
+        if workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                vals = list(pool.map(lambda nm: _tensor_sq_norm_f64(self.state[nm]), names))
+            self._tensor_sq_norms_f64 = dict(zip(names, vals))
+        else:
+            self._tensor_sq_norms_f64 = {
+                nm: _tensor_sq_norm_f64(self.state[nm]) for nm in names
+            }
+        return self._tensor_sq_norms_f64
+
+    def invalidate_norm_cache(self) -> None:
+        self._tensor_sq_norms_f64 = None
+
     def compute_norm_cap_scales(
         self,
         teu_path: Union[str, Path],
@@ -202,13 +240,14 @@ class FP32MasterState:
             (scales_by_idx, tensor_scales_hex) where both contain ONLY tensors with scale != 1.0.
         """
         delta_norms = compute_tensor_delta_norms(teu_path, self.model_config)
+        sq_norms = self._ensure_tensor_sq_norms_f64()
         scales_by_idx: dict[int, np.float32] = {}
         scales_hex: dict[str, str] = {}
 
         for layout, delta_norm in zip(self.schema.tensors, delta_norms):
             if delta_norm <= 0.0:
                 continue
-            w_norm = _tensor_l2_norm_f64(self.state[layout.name])
+            w_norm = math.sqrt(max(0.0, sq_norms[layout.name]))
             effective_w_norm = max(w_norm, float(norm_cap_floor))
             cap = float(norm_cap_ratio) * effective_w_norm
             if delta_norm > cap:
@@ -224,6 +263,7 @@ class FP32MasterState:
         for layout in self.schema.tensors:
             t = self.state[layout.name]
             self.state[layout.name] = t.to(torch.bfloat16).to(torch.float32)
+        self._tensor_sq_norms_f64 = None
 
     def apply_update(
         self,
@@ -253,12 +293,19 @@ class FP32MasterState:
                 norm_cap_floor=norm_cap_floor,
             )
 
+        delta_sq_out: Optional[dict[str, float]] = (
+            {} if self._tensor_sq_norms_f64 is not None else None
+        )
         apply_teu_to_state(
             teu_path,
             self.state,
             self.model_config,
             tensor_scales=scales_by_idx,
+            delta_sq_out=delta_sq_out,
         )
+        if delta_sq_out is not None and self._tensor_sq_norms_f64 is not None:
+            for nm, dsq in delta_sq_out.items():
+                self._tensor_sq_norms_f64[nm] = max(0.0, self._tensor_sq_norms_f64[nm] + dsq)
 
         if checkpoint_snap:
             self.snap_to_bf16_inplace()

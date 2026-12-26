@@ -10,6 +10,7 @@ import base64
 import datetime as _dt
 import json
 import secrets
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
@@ -41,6 +42,7 @@ STREAM_PRESIGNED_MANIFEST_KEY = "stream/presigned/manifest.json"
 STREAM_LOG_KEY = "stream/log.jsonl"
 STREAM_LOG_HEAD_KEY = "stream/log_head.json"
 STREAM_SCORES_KEY = "stream/scores.jsonl"
+STREAM_SKIPS_KEY = "stream/skips.jsonl"
 STREAM_LATEST_CHECKPOINT_KEY = "stream/checkpoints/latest.json"
 STREAM_SIGNER_LEASE_KEY = "stream/signer_lease.json"
 
@@ -298,12 +300,49 @@ class StreamR2Publisher:
         )
         return latest
 
+    def publish_log_bytes_and_head(
+        self,
+        log_bytes: bytes,
+        *,
+        head_seq: int,
+        head_hash: str,
+        latest_checkpoint_seq: int,
+    ) -> None:
+        if self.public_store is None:
+            return
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="stream_log_", suffix=".jsonl", delete=False
+            ) as tf:
+                tf.write(log_bytes)
+                tmp_path = Path(tf.name)
+            self.publish_log_and_head(
+                tmp_path,
+                head_seq=head_seq,
+                head_hash=head_hash,
+                latest_checkpoint_seq=latest_checkpoint_seq,
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
     def publish_scores_log(self, scores_log_path: Union[str, Path]) -> None:
         if self.public_store is None:
             return
         self.public_store.upload_file(
             scores_log_path,
             STREAM_SCORES_KEY,
+            content_type="application/x-ndjson",
+            cache_control="no-cache, must-revalidate",
+        )
+
+    def publish_skips_log(self, skips_log_path: Union[str, Path]) -> None:
+        if self.public_store is None:
+            return
+        self.public_store.upload_file(
+            skips_log_path,
+            STREAM_SKIPS_KEY,
             content_type="application/x-ndjson",
             cache_control="no-cache, must-revalidate",
         )

@@ -53,6 +53,7 @@ DEFAULT_NUM_SCORERS = 8
 
 # Cadence & operational defaults
 DEFAULT_FINALITY_LAG_BLOCKS = 1
+DEFAULT_MIN_HOTKEY_SPACING_BLOCKS = 25
 DEFAULT_CHECKPOINT_INTERVAL_SECONDS = 3600.0
 DEFAULT_PRESIGNED_REFRESH_SECONDS = 900.0
 DEFAULT_PRESIGNED_TTL_SECONDS = 7200
@@ -82,6 +83,7 @@ class StreamConfig:
     burn_uid: int = BURN_UID
     finality_lag_blocks: int = DEFAULT_FINALITY_LAG_BLOCKS
     min_blocks_between_commits: int = 0
+    min_hotkey_spacing_blocks: int = DEFAULT_MIN_HOTKEY_SPACING_BLOCKS
 
     # Norm cap & checkpoints
     norm_cap_ratio: float = DEFAULT_NORM_CAP_RATIO
@@ -147,6 +149,10 @@ class StreamConfig:
     @property
     def scores_log_path(self) -> Path:
         return self.work_dir / "scores.jsonl"
+
+    @property
+    def skips_log_path(self) -> Path:
+        return self.work_dir / "skips.jsonl"
 
     @property
     def signer_lock_path(self) -> Path:

@@ -117,6 +117,23 @@ CREATE TABLE IF NOT EXISTS stream_scorer_heartbeats (
     last_scored_seq INTEGER NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS stream_skips (
+    block_number INTEGER NOT NULL,
+    extrinsic_index INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    hotkey TEXT NOT NULL,
+    commit_timestamp_utc TEXT NOT NULL,
+    sha256_hex TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    prev_applied_block INTEGER,
+    min_spacing_blocks INTEGER,
+    skipped_at_utc TEXT NOT NULL,
+    PRIMARY KEY (block_number, extrinsic_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skips_hotkey
+    ON stream_skips (hotkey, block_number, extrinsic_index);
 """
 
 
@@ -405,6 +422,139 @@ class StreamStateDB:
                 WHERE status IN ('pending', 'downloading', 'ready')
                 """
             ).fetchone()
+            return int(row["c"]) if row else 0
+
+    def list_unapplied_commitments(self, *, limit: int = 64) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM stream_commitments
+                WHERE status IN ('pending', 'downloading', 'ready')
+                ORDER BY block_number ASC, extrinsic_index ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_last_applied_block_for_hotkey(self, hotkey: str) -> Optional[int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(block_number) AS b FROM stream_updates WHERE hotkey = ?",
+                (str(hotkey),),
+            ).fetchone()
+            if row is None or row["b"] is None:
+                return None
+            return int(row["b"])
+
+    def record_skipped_commitment(
+        self,
+        *,
+        block_number: int,
+        extrinsic_index: int,
+        uid: int,
+        hotkey: str,
+        commit_timestamp_utc: str,
+        sha256_hex: str,
+        reason: str,
+        prev_applied_block: Optional[int] = None,
+        min_spacing_blocks: Optional[int] = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO stream_skips
+                        (block_number, extrinsic_index, uid, hotkey, commit_timestamp_utc,
+                         sha256_hex, reason, prev_applied_block, min_spacing_blocks, skipped_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(block_number),
+                        int(extrinsic_index),
+                        int(uid),
+                        str(hotkey),
+                        str(commit_timestamp_utc),
+                        str(sha256_hex).lower(),
+                        str(reason),
+                        int(prev_applied_block) if prev_applied_block is not None else None,
+                        int(min_spacing_blocks) if min_spacing_blocks is not None else None,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE stream_commitments
+                    SET status = 'skipped',
+                        staged_path = NULL,
+                        reject_reason = ?,
+                        updated_at_utc = ?
+                    WHERE block_number = ? AND extrinsic_index = ?
+                    """,
+                    (str(reason), now, int(block_number), int(extrinsic_index)),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return {
+            "uid": int(uid),
+            "hotkey": str(hotkey),
+            "block": int(block_number),
+            "extrinsic_index": int(extrinsic_index),
+            "commit_timestamp_utc": str(commit_timestamp_utc),
+            "sha256_hex": str(sha256_hex).lower(),
+            "reason": str(reason),
+            "prev_applied_block": int(prev_applied_block) if prev_applied_block is not None else None,
+            "min_spacing_blocks": int(min_spacing_blocks) if min_spacing_blocks is not None else None,
+            "skipped_at_utc": now,
+        }
+
+    def list_recent_skips(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM stream_skips
+                ORDER BY block_number DESC, extrinsic_index DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [
+                {
+                    "uid": int(r["uid"]),
+                    "hotkey": str(r["hotkey"]),
+                    "block": int(r["block_number"]),
+                    "extrinsic_index": int(r["extrinsic_index"]),
+                    "commit_timestamp_utc": str(r["commit_timestamp_utc"]),
+                    "sha256_hex": str(r["sha256_hex"]),
+                    "reason": str(r["reason"]),
+                    "prev_applied_block": (
+                        int(r["prev_applied_block"])
+                        if r["prev_applied_block"] is not None
+                        else None
+                    ),
+                    "min_spacing_blocks": (
+                        int(r["min_spacing_blocks"])
+                        if r["min_spacing_blocks"] is not None
+                        else None
+                    ),
+                    "skipped_at_utc": str(r["skipped_at_utc"]),
+                }
+                for r in rows
+            ]
+
+    def count_skips(self, reason: Optional[str] = None) -> int:
+        with self._lock:
+            if reason is None:
+                row = self._conn.execute("SELECT COUNT(*) AS c FROM stream_skips").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM stream_skips WHERE reason = ?",
+                    (str(reason),),
+                ).fetchone()
             return int(row["c"]) if row else 0
 
     # --------------------------------------------------------------- updates

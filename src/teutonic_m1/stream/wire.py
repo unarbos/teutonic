@@ -9,6 +9,7 @@ Implements Section 3 of docs/ASYNC_STREAM_SPEC.md:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -504,7 +505,9 @@ def _apply_tensor_from_mmap(
     dt: np.dtype,
     tensor: torch.Tensor,
     t_scale: np.float32,
-) -> bool:
+    *,
+    return_delta_sq: bool = False,
+) -> Union[bool, tuple[bool, float]]:
     byte_off = TEU_HEADER_SIZE + layout.chunk_offset * schema.bytes_per_chunk
     chunks = np.frombuffer(mm, dtype=dt, count=layout.n_chunks, offset=byte_off)
     chunk_scales = chunks["scale"]
@@ -512,7 +515,7 @@ def _apply_tensor_from_mmap(
 
     active = (values != 0) & (chunk_scales[:, None] != np.float32(0.0))
     if not np.any(active):
-        return False
+        return (False, 0.0) if return_delta_sq else False
 
     indices = unpack_12bit_indices(chunks["packed_idx"], schema.k)
     c_idx, j_idx = np.nonzero(active)
@@ -529,14 +532,27 @@ def _apply_tensor_from_mmap(
         scaled_val = raw_val
 
     flat = tensor.view(-1)
+    delta_sq = 0.0
     if tensor.device.type == "cpu":
         w_np = flat.numpy()
-        w_np[pos] = (w_np[pos] + scaled_val).astype(np.float32)
+        old = w_np[pos]
+        new = (old + scaled_val).astype(np.float32)
+        w_np[pos] = new
+        if return_delta_sq:
+            old64 = old.astype(np.float64)
+            new64 = new.astype(np.float64)
+            delta_sq = float(np.sum((new64 - old64) * (new64 + old64), dtype=np.float64))
     else:
         pos_t = torch.from_numpy(pos).to(device=tensor.device, dtype=torch.long)
         val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
-        flat[pos_t] = flat[pos_t] + val_t
-    return True
+        old_t = flat[pos_t]
+        new_t = old_t + val_t
+        flat[pos_t] = new_t
+        if return_delta_sq:
+            old64 = old_t.to(dtype=torch.float64)
+            new64 = new_t.to(dtype=torch.float64)
+            delta_sq = float(torch.sum((new64 - old64) * (new64 + old64)).item())
+    return (True, delta_sq) if return_delta_sq else True
 
 
 def validate_teu_file(
@@ -617,6 +633,8 @@ def validate_teu_file(
 def compute_tensor_delta_norms(
     path: Union[str, Path],
     model_config: Any,
+    *,
+    max_workers: int = 8,
 ) -> list[float]:
     """Compute exact L2 norm (in float64) of each canonical tensor's sparse delta via mmap."""
     header = read_teu_header(path)
@@ -624,13 +642,24 @@ def compute_tensor_delta_norms(
         model_config, chunk_size=header.chunk_size, k=header.k
     )
     dt = _chunk_dtype(schema.k)
-    norms: list[float] = []
 
     with open(path, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            for layout in schema.tensors:
-                norms.append(_tensor_delta_norm_from_mmap(mm, layout, schema, dt))
+            workers = min(max(1, int(max_workers)), len(schema.tensors))
+            if workers > 1 and schema.total_chunks >= 4096:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    norms = list(
+                        pool.map(
+                            lambda lay: _tensor_delta_norm_from_mmap(mm, lay, schema, dt),
+                            schema.tensors,
+                        )
+                    )
+            else:
+                norms = [
+                    _tensor_delta_norm_from_mmap(mm, layout, schema, dt)
+                    for layout in schema.tensors
+                ]
         finally:
             mm.close()
 
@@ -643,6 +672,8 @@ def apply_teu_to_state(
     model_config: Any,
     *,
     tensor_scales: Optional[Mapping[int, Union[float, np.float32, str]]] = None,
+    delta_sq_out: Optional[dict[str, float]] = None,
+    max_workers: int = 8,
 ) -> int:
     """Apply a validated .teu sparse delta in-place to an fp32 state_dict deterministically.
 
@@ -656,6 +687,8 @@ def apply_teu_to_state(
         state_dict: Mapping of canonical tensor name -> float32 torch.Tensor (CPU or CUDA).
         model_config: Model config matching the .teu schema.
         tensor_scales: Optional mapping {tensor_idx: float32_or_hex_str}. Missing entries default to 1.0.
+        delta_sq_out: Optional dict populated with {tensor_name: delta_sq_f64} for modified tensors.
+        max_workers: Thread pool size for disjoint CPU tensor updates (1 = serial).
 
     Returns:
         Number of modified tensors.
@@ -673,21 +706,48 @@ def apply_teu_to_state(
             else:
                 scales_map[int(idx)] = np.float32(val)
 
+    work: list[tuple[TensorChunkLayout, torch.Tensor, np.float32]] = []
+    all_cpu = True
+    for layout in schema.tensors:
+        tensor = state_dict[layout.name]
+        if tensor.dtype != torch.float32:
+            raise TypeError(
+                f"Target tensor {layout.name!r} must be float32, got {tensor.dtype}"
+            )
+        if tensor.device.type != "cpu":
+            all_cpu = False
+        t_scale = scales_map.get(layout.index, np.float32(1.0))
+        if t_scale == np.float32(0.0):
+            continue
+        work.append((layout, tensor, t_scale))
+
+    want_dsq = delta_sq_out is not None
     modified = 0
     with open(path, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            for layout in schema.tensors:
-                tensor = state_dict[layout.name]
-                if tensor.dtype != torch.float32:
-                    raise TypeError(
-                        f"Target tensor {layout.name!r} must be float32, got {tensor.dtype}"
-                    )
-                t_scale = scales_map.get(layout.index, np.float32(1.0))
-                if t_scale == np.float32(0.0):
-                    continue
-                if _apply_tensor_from_mmap(mm, layout, schema, dt, tensor, t_scale):
+            def _do_one(item: tuple[TensorChunkLayout, torch.Tensor, np.float32]) -> tuple[str, bool, float]:
+                lay, ten, sc = item
+                res = _apply_tensor_from_mmap(
+                    mm, lay, schema, dt, ten, sc, return_delta_sq=want_dsq
+                )
+                if want_dsq:
+                    mod, dsq = res  # type: ignore[misc]
+                    return lay.name, bool(mod), float(dsq)
+                return lay.name, bool(res), 0.0
+
+            workers = min(max(1, int(max_workers)), len(work)) if (all_cpu and len(work) > 1 and schema.total_chunks >= 4096) else 1
+            if workers > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    results = list(pool.map(_do_one, work))
+            else:
+                results = [_do_one(item) for item in work]
+
+            for name, mod, dsq in results:
+                if mod:
                     modified += 1
+                    if delta_sq_out is not None:
+                        delta_sq_out[name] = dsq
         finally:
             mm.close()
 

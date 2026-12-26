@@ -143,7 +143,11 @@ SN3 enforces per-commitment cost on-chain via `Commitments.CommitBurnConfig(netu
     - `min_burn_rao` tuned to ~`0.01–0.05 TAO` (vs legacy 0.20 TAO for 30-min epochs; exact value calibrated against live SN3 alpha emission per 5 min so rational miners submit every ~5 min).
     - `max_burn_rao = 5_000_000_000` (5.0 TAO spike ceiling).
   - Miner CLI sets `max_burn = int(current_burn_rao * 1.25) + 10_000_000` (or user's `--max-burn-tao` cap) to prevent slippage failures.
-  - Validator config also supports an optional safety rail `min_blocks_between_commits` (default `0`, disabled — chain burn is the rate limiter).
+  - **Deterministic per-hotkey commit spacing (`--min-hotkey-spacing-blocks`, default `25` blocks / ~5 minutes):**
+    - When processing commitments in strict `(block_number, extrinsic_index)` order, any commitment whose `block_number - prev_applied_block < min_hotkey_spacing_blocks` (where `prev_applied_block` is that same hotkey's most recently **applied** update block) is skipped.
+    - Skipped commitments are never downloaded, never applied, receive no head `seq`, and are never scored. If an earlier commitment is rejected (bad SHA-256 or invalid `.teu`), it does not advance `prev_applied_block`.
+    - Every skip is recorded publicly and deterministically in SQLite (`stream_skips`), appended to `stream/skips.jsonl`, and published in `mech1-dashboard.json` under `skipped` (with `uid`, `hotkey`, `block`, `extrinsic_index`, `reason: "hotkey_spacing"`, and `prev_applied_block`).
+    - Setting `--min-hotkey-spacing-blocks 0` disables the rule.
 
 ---
 
