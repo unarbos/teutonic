@@ -396,6 +396,11 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_srun.add_argument("--frozen-live-json", type=Path, default=None, help="Optional frozen live.json snapshot for archived run")
     p_srun.add_argument("--publish-llms", action=argparse.BooleanOptionalAction, default=True)
     p_srun.add_argument("--dry-run", action="store_true")
+    p_srun.add_argument("--ws-url", default=FINNEY_WS_URL)
+    p_srun.add_argument("--netuid", type=int, default=DEFAULT_NETUID)
+    p_srun.add_argument("--mecid", type=int, default=DEFAULT_MECID)
+    p_srun.add_argument("--channel", type=int, default=DEFAULT_CHANNEL)
+    p_srun.add_argument("--r2-public-url", default=DEFAULT_R2_PUBLIC_URL)
 
     p_rst = sub.add_parser(
         "stream-reset",
