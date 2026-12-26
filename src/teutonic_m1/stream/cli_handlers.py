@@ -536,8 +536,9 @@ def handle_validator_stream_cmd(
                         # 3. Periodic weight setting
                         if (now_m - last_weights_t) >= cfg.weights_interval_seconds:
                             try:
-                                weight_setter.submit_once()
-                                last_weights_t = now_m
+                                wres = weight_setter.submit_once()
+                                if not (isinstance(wres, dict) and wres.get("skipped_rate_limit")):
+                                    last_weights_t = now_m
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("Weight submission error: %s", exc)
 
