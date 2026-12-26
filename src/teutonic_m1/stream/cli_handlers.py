@@ -812,7 +812,6 @@ def handle_validator_stream_cmd(
         return 0
 
     if args.cmd == "stream-start-run":
-        import datetime as _dt
         from teutonic_m1.stream.fragments import build_fragments_stats, get_fragments
         from teutonic_m1.stream.runs import (
             build_run_archive_artifacts,
