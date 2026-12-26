@@ -1566,24 +1566,11 @@
         }
         let offline = false;
         function health() {
-          const issues = [];
-          if (offline)
-            issues.push(
-              last
-                ? "Refresh delayed · showing last snapshot"
-                : "Data unavailable · retrying",
-            );
-          if (last) {
-            if (Date.now() - last.network.at(-1).ms > 240000)
-              issues.push("Chain data delayed");
-            if (
-              !last.market.usd.as_of ||
-              Date.now() / 1000 - last.market.usd.as_of >= 600
-            ) {
-              issues.push("USD price unavailable");
-            }
-          }
-          el("status").textContent = issues.join(" · ");
+          el("status").textContent = !offline
+            ? ""
+            : last
+              ? "Refresh delayed · showing last snapshot"
+              : "Data unavailable · retrying";
         }
         async function refresh() {
           try {
