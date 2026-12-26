@@ -129,11 +129,22 @@ def build_stream_presigned_manifest(
         slots: list[dict[str, Any]] = []
         for slot_idx in range(int(slots_per_uid)):
             obj_key = stream_submission_object_key(uid, slot_idx, ts=now)
-            put_url = submissions_store.generate_presigned_put(
-                obj_key,
-                expires_in=int(ttl_seconds),
-                content_type="application/octet-stream",
-            )
+            if hasattr(submissions_store, "client") and hasattr(submissions_store, "config"):
+                put_url = submissions_store.client.generate_presigned_url(
+                    "put_object",
+                    Params={
+                        "Bucket": submissions_store.config.bucket,
+                        "Key": obj_key,
+                        "ContentType": "application/octet-stream",
+                    },
+                    ExpiresIn=int(ttl_seconds),
+                )
+            else:
+                put_url = submissions_store.generate_presigned_put(
+                    obj_key,
+                    expires_in=int(ttl_seconds),
+                    content_type="application/octet-stream",
+                )
             slots.append(
                 {
                     "slot": slot_idx,
