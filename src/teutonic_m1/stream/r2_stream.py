@@ -129,8 +129,9 @@ def build_stream_presigned_manifest(
         slots: list[dict[str, Any]] = []
         for slot_idx in range(int(slots_per_uid)):
             obj_key = stream_submission_object_key(uid, slot_idx, ts=now)
-            if hasattr(submissions_store, "client") and hasattr(submissions_store, "config"):
-                put_url = submissions_store.client.generate_presigned_url(
+            s3_client = getattr(submissions_store, "_s3", None) or getattr(submissions_store, "client", None)
+            if s3_client is not None and hasattr(submissions_store, "config"):
+                put_url = s3_client.generate_presigned_url(
                     "put_object",
                     Params={
                         "Bucket": submissions_store.config.bucket,
