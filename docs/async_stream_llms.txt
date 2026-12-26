@@ -53,6 +53,47 @@ Run 2 resets the model to fresh genesis (`checkpoints/mech1/epoch_0000`; **miner
 | 7 | `core_28_coda` | `331..379` | 49 | 3,825,401,856 | 2,052 MiB | `core.28..29`, `coda.0..1`, `model.norm`, `prelude_reinjection_gate`, `loop_adaln_*` |
 | 8 | `lm_head` | `380..380` | 1 | 1,245,708,288 | 668 MiB | `lm_head.weight` |
 
+### Reference Streaming-DiLoCo Miner & Local Evaluator (GPU-accelerated)
+
+```bash
+# 1. Run the GPU-accelerated Streaming-DiLoCo reference miner (picks stalest fragment automatically,
+#    trains H inner AdamW steps with full backprop updating only that fragment, GPU-quantizes to
+#    int4-block TEU2 with multi-threaded zstd, uploads to R2, commits on-chain, and loops):
+teutonic-miner stream-diloco \
+  --scale 35b \
+  --work-dir ./stream_miner_work \
+  --fragment auto \
+  --teu2-dtype int4-block \
+  --scale-block 64 \
+  --inner-steps 100 \
+  --inner-lr 1.5e-4 \
+  --warmup-steps 10 \
+  --weight-decay 0.1 \
+  --grad-clip 1.0 \
+  --batch-size 1 \
+  --grad-accum 4 \
+  --seq-len 2048 \
+  --outer-lr 1.0 \
+  --outer-momentum 0.0 \
+  --gradient-checkpointing \
+  --keyfile ~/.bittensor/wallets/<wallet>/hotkeys/<ed25519_hotkey> \
+  --commit-keyfile ~/.bittensor/wallets/<wallet>/coldkey
+
+# 2. Encode an existing trained delta directory into a dense fragment int4-block TEU2 on GPU:
+teutonic-miner stream-encode \
+  --scale 35b --base-dir <head_dir> --trained-dir <trained_dir> \
+  --format teu2 --fragment core_3_7 --teu2-dtype int4-block --scale-block 64 \
+  --encode-device cuda --base-head-seq <seq> --out update.teu
+
+# 3. Local evaluation (reproduces the validator's exact seeded 32x2048 eval batch before paying to commit):
+teutonic-miner local-eval \
+  --scale 35b --work-dir ./stream_miner_work \
+  --candidate-teu update.teu --seed 42 --seq 62 --batch-idx 0 --eval-seqs 32 --eval-seq-len 2048
+```
+
+Hardware: runs on a single 8×80GB+ GPU node (uses `accelerate` multi-GPU dispatch for 70 GB bf16 weights + fp32 AdamW state for one 4.8B fragment). GPU `int4-block` quantization + multi-threaded zstd encodes a 5-layer fragment in seconds instead of minutes on CPU.
+
+
 
 ## 0. TL;DR
 

@@ -1788,6 +1788,51 @@ def detect_teu2_fragment(
     return partition.match_tensor_ids([s["tensor_id"] for s in summaries])
 
 
+
+def _quantize_int4_block_gpu(
+    tensor: torch.Tensor,
+    *,
+    scale_block: int = DEFAULT_TEU2_INT4_SCALE_BLOCK,
+    device: str = "cuda",
+) -> tuple[bytes, bytes]:
+    """GPU-accelerated int4-block quantization + offset-binary nibble packing.
+
+    Matches CPU _quantize_values(..., TEU2_DTYPE_INT4_BLOCK) bit-for-bit on finite values.
+    """
+    sb = max(1, int(scale_block))
+    flat = tensor.detach().to(device=device, dtype=torch.float32).reshape(-1)
+    n = int(flat.numel())
+    n_scales = (n + sb - 1) // sb
+    pad = n_scales * sb - n
+    if pad > 0:
+        padded = torch.cat([flat, torch.zeros(pad, dtype=torch.float32, device=flat.device)])
+    else:
+        padded = flat
+    mat = padded.view(n_scales, sb)
+    max_abs = mat.abs().amax(dim=1)
+    sc = max_abs / 7.0
+    bad = (~torch.isfinite(sc)) | (sc <= 0.0)
+    if torch.any(bad):
+        sc = torch.where(bad, max_abs, sc)
+    valid = torch.isfinite(sc) & (sc > 0.0)
+    scales_safe = torch.where(valid, sc, torch.zeros_like(sc))
+    inv_sc = torch.where(valid, 1.0 / torch.where(valid, scales_safe, torch.ones_like(scales_safe)), torch.zeros_like(scales_safe))
+    q = torch.clamp(torch.round(mat * inv_sc[:, None]), -7.0, 7.0).to(torch.int16).reshape(-1)[:n]
+    u = (q + 8).to(torch.uint8)
+    if (n & 1) == 1:
+        u_pad = torch.cat([u, torch.zeros(1, dtype=torch.uint8, device=u.device)])
+        packed = (u_pad[0::2] & 0x0F) | ((u_pad[1::2] & 0x0F) << 4)
+        # Ensure high nibble of last byte is strictly 0
+        packed[-1] = u[-1] & 0x0F
+    else:
+        packed = (u[0::2] & 0x0F) | ((u[1::2] & 0x0F) << 4)
+
+    scales_np = scales_safe.to(device="cpu", dtype=torch.float32).numpy().astype("<f4", copy=False)
+    packed_bytes = packed.to(device="cpu").numpy().tobytes()
+    scale_hdr = struct.pack("<I", sb) + scales_np.tobytes()
+    return scale_hdr, packed_bytes
+
+
 def encode_fragment_teu2(
     delta_state: Mapping[str, Union[torch.Tensor, np.ndarray]],
     fragment_key: Union[int, str],
@@ -1798,6 +1843,8 @@ def encode_fragment_teu2(
     dtype: str = "int4-block",
     scale_block: Optional[int] = None,
     zstd_level: int = DEFAULT_ZSTD_LEVEL,
+    zstd_threads: int = -1,
+    encode_device: Optional[str] = None,
     max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
     residual_out: Optional[dict[str, torch.Tensor]] = None,
 ) -> dict[str, Any]:
@@ -1832,7 +1879,16 @@ def encode_fragment_teu2(
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out.with_suffix(out.suffix + ".tmp")
 
-    cctx = zstd.ZstdCompressor(level=int(zstd_level))
+    cctx = zstd.ZstdCompressor(level=int(zstd_level), threads=int(zstd_threads))
+    use_gpu_int4 = (
+        dt == TEU2_DTYPE_INT4_BLOCK
+        and residual_out is None
+        and (
+            (encode_device is not None and str(encode_device).startswith("cuda"))
+            or (encode_device is None and torch.cuda.is_available())
+        )
+    )
+    gpu_dev = str(encode_device) if (encode_device and str(encode_device).startswith("cuda")) else "cuda"
     sha = hashlib.sha256()
 
     class _HashWriter:
@@ -1855,18 +1911,28 @@ def encode_fragment_teu2(
             zw.write(hdr_bytes)
             for tid in frag.tensor_ids:
                 t_name, t_shape, numel = specs[tid]
-                if t_name in delta_state:
-                    arr = delta_state[t_name]
-                    if isinstance(arr, torch.Tensor):
-                        vals = arr.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().reshape(-1)
+                if use_gpu_int4:
+                    if t_name in delta_state:
+                        arr = delta_state[t_name]
+                        ten = arr if isinstance(arr, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+                        if int(ten.numel()) != numel:
+                            raise ValueError(f"Delta tensor {t_name!r} has {int(ten.numel())} elems != expected {numel}")
+                        scale_hdr, val_bytes = _quantize_int4_block_gpu(ten, scale_block=sb, device=gpu_dev)
                     else:
-                        vals = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
-                    if vals.size != numel:
-                        raise ValueError(f"Delta tensor {t_name!r} has {vals.size} elems != expected {numel}")
+                        scale_hdr, val_bytes = _quantize_int4_block_gpu(torch.zeros(numel, dtype=torch.float32), scale_block=sb, device=gpu_dev)
+                    decoded = None
                 else:
-                    vals = np.zeros(numel, dtype=np.float32)
-
-                scale_hdr, val_bytes, decoded, _nz = _quantize_values(vals, dt, scale_block=sb)
+                    if t_name in delta_state:
+                        arr = delta_state[t_name]
+                        if isinstance(arr, torch.Tensor):
+                            vals = arr.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().reshape(-1)
+                        else:
+                            vals = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+                        if vals.size != numel:
+                            raise ValueError(f"Delta tensor {t_name!r} has {vals.size} elems != expected {numel}")
+                    else:
+                        vals = np.zeros(numel, dtype=np.float32)
+                    scale_hdr, val_bytes, decoded, _nz = _quantize_values(vals, dt, scale_block=sb)
                 sec_prefix = TEU2_SECTION_PREFIX_STRUCT.pack(
                     int(tid), int(dt), TEU2_INDEX_DENSE, 0, int(numel)
                 )
@@ -1874,7 +1940,7 @@ def encode_fragment_teu2(
                 if scale_hdr:
                     zw.write(scale_hdr)
                 zw.write(val_bytes)
-                if residual_out is not None:
+                if residual_out is not None and decoded is not None:
                     residual_out[t_name] = torch.from_numpy((vals - decoded).reshape(t_shape).copy())
 
     file_size = hw.written

@@ -121,7 +121,7 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_run.add_argument(
         "--teu2-dtype",
         default=DEFAULT_TEU2_DTYPE,
-        choices=["auto", "int8", "fp16", "bf16", "int8-block"],
+        choices=["auto", "int8", "fp16", "bf16", "int8-block", "int4-block"],
     )
     p_run.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
     p_run.add_argument("--uid", type=int, default=None)
@@ -160,7 +160,7 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_enc.add_argument(
         "--teu2-dtype",
         default=DEFAULT_TEU2_DTYPE,
-        choices=["auto", "int8", "fp16", "bf16", "int8-block"],
+        choices=["auto", "int8", "fp16", "bf16", "int8-block", "int4-block"],
     )
     p_enc.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
     p_enc.add_argument("--delta-dir", type=Path, default=None, help="Safetensors dir containing delta tensors directly")
@@ -168,6 +168,62 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_enc.add_argument("--trained-dir", type=Path, default=None, help="Trained checkpoint dir (for trained - base)")
     p_enc.add_argument("--base-head-seq", type=int, default=0)
     p_enc.add_argument("--out", type=Path, required=True, help="Output .teu file path")
+    p_enc.add_argument("--fragment", default=None, help="Fragment id or name from fragments_v1 (produces dense single-fragment TEU2)")
+    p_enc.add_argument("--scale-block", type=int, default=None, help="Quantization block size (default: 64 for int4-block)")
+    p_enc.add_argument("--encode-device", default=None, help="Device for GPU int4 quantization (default: cuda if available)")
+
+    p_diloco = sub.add_parser(
+        "stream-diloco",
+        help="Run the GPU-accelerated Streaming-DiLoCo fragment reference miner loop (Run 2+)",
+    )
+    p_diloco.add_argument("--work-dir", type=Path, default=Path("./stream_miner_work"))
+    p_diloco.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_diloco.add_argument("--fragment", default="auto", help="Fragment id/name or auto (stalest from fragments_stats.json)")
+    p_diloco.add_argument("--teu2-dtype", default="int4-block", choices=["int4-block", "int8-block", "int8", "fp16", "bf16"])
+    p_diloco.add_argument("--scale-block", type=int, default=64)
+    p_diloco.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
+    p_diloco.add_argument("--zstd-threads", type=int, default=-1)
+    p_diloco.add_argument("--max-update-bytes", type=int, default=DEFAULT_MAX_UPDATE_BYTES)
+    p_diloco.add_argument("--uid", type=int, default=None)
+    p_diloco.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
+    p_diloco.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
+    p_diloco.add_argument("--commit-key-uri", default=None, help="Coldkey URI for set_commitment_to")
+    p_diloco.add_argument("--commit-keyfile", default=None, help="Coldkey keyfile for set_commitment_to")
+    p_diloco.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p_diloco.add_argument("--encode-device", default=None, help="Device for GPU int4 quantization (default: cuda)")
+    p_diloco.add_argument("--inner-steps", type=int, default=100, help="H inner AdamW steps per round")
+    p_diloco.add_argument("--inner-lr", type=float, default=1.5e-4)
+    p_diloco.add_argument("--warmup-steps", type=int, default=10)
+    p_diloco.add_argument("--weight-decay", type=float, default=0.1)
+    p_diloco.add_argument("--grad-clip", type=float, default=1.0)
+    p_diloco.add_argument("--batch-size", type=int, default=1)
+    p_diloco.add_argument("--grad-accum", type=int, default=1)
+    p_diloco.add_argument("--seq-len", type=int, default=DEFAULT_EVAL_SEQ_LEN)
+    p_diloco.add_argument("--gradient-checkpointing", action="store_true")
+    p_diloco.add_argument("--outer-lr", type=float, default=1.0, help="Miner-side DiLoCo outer learning rate")
+    p_diloco.add_argument("--outer-momentum", type=float, default=0.0, help="Miner-side Nesterov outer momentum (per fragment)")
+    p_diloco.add_argument("--max-burn-tao", type=float, default=0.25)
+    p_diloco.add_argument("--min-interval-seconds", type=float, default=DEFAULT_MINER_INTERVAL_SECONDS)
+    p_diloco.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS)
+    p_diloco.add_argument("--max-rounds", type=int, default=None)
+    p_diloco.add_argument("--offline", action="store_true")
+    p_diloco.add_argument("--dry-run", action="store_true")
+
+    p_leval = sub.add_parser(
+        "local-eval",
+        help="Evaluate current head (and optional candidate .teu) on validator-matching seeded 32x2048 batches",
+    )
+    p_leval.add_argument("--work-dir", type=Path, default=Path("./stream_miner_work"))
+    p_leval.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_leval.add_argument("--candidate-teu", type=Path, default=None, help="Optional candidate .teu update to score against head")
+    p_leval.add_argument("--seed", type=int, default=42)
+    p_leval.add_argument("--seq", type=int, default=1)
+    p_leval.add_argument("--batch-idx", type=int, default=0)
+    p_leval.add_argument("--eval-seqs", type=int, default=DEFAULT_EVAL_SEQS)
+    p_leval.add_argument("--eval-seq-len", type=int, default=DEFAULT_EVAL_SEQ_LEN)
+    p_leval.add_argument("--eval-batch-size", type=int, default=1)
+    p_leval.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p_leval.add_argument("--offline", action="store_true")
 
 
 def handle_miner_stream_cmd(
@@ -176,6 +232,84 @@ def handle_miner_stream_cmd(
     load_keypair_fn: Callable[..., Any],
     load_ed25519_fn: Callable[..., Any],
 ) -> Optional[int]:
+    if args.cmd == "local-eval":
+        from teutonic_m1.stream.diloco_miner import run_local_eval
+        res = run_local_eval(
+            work_dir=args.work_dir,
+            model_scale=args.scale,
+            r2_public_url=getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL),
+            candidate_teu=args.candidate_teu,
+            seed=args.seed,
+            seq=args.seq,
+            batch_idx=args.batch_idx,
+            eval_seqs=args.eval_seqs,
+            eval_seq_len=args.eval_seq_len,
+            eval_batch_size=args.eval_batch_size,
+            device=args.device,
+            offline=args.offline,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    if args.cmd == "stream-diloco":
+        from teutonic_m1.stream.diloco_miner import DilocoMiner
+        r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
+        keypair = None
+        ed_key = None
+        commit_kp = None
+        chain_client = None
+        if args.key_uri or args.keyfile:
+            keypair = load_keypair_fn(key_uri=args.key_uri, keyfile=args.keyfile)
+            ed_key = load_ed25519_fn(key_uri=args.key_uri, keyfile=args.keyfile)
+        if args.commit_key_uri or args.commit_keyfile:
+            commit_kp = load_keypair_fn(key_uri=args.commit_key_uri, keyfile=args.commit_keyfile)
+        if keypair is not None and not args.offline:
+            chain_client = StreamChainClient(
+                ws_url=args.ws_url,
+                netuid=args.netuid,
+                mecid=args.mecid,
+                channel=args.channel,
+            )
+        miner = DilocoMiner(
+            work_dir=args.work_dir,
+            model_scale=args.scale,
+            r2_client=r2_client,
+            chain_client=chain_client,
+            keypair=keypair,
+            ed25519_key=ed_key,
+            commit_keypair=commit_kp,
+            uid=args.uid,
+            device=args.device,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            gradient_checkpointing=args.gradient_checkpointing,
+            max_burn_tao=args.max_burn_tao,
+            min_interval_seconds=args.min_interval_seconds,
+            min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
+            max_update_bytes=args.max_update_bytes,
+            zstd_level=args.zstd_level,
+            offline=args.offline,
+            fragment=args.fragment,
+            teu2_dtype=args.teu2_dtype,
+            scale_block=args.scale_block,
+            inner_steps=args.inner_steps,
+            inner_lr=args.inner_lr,
+            warmup_steps=args.warmup_steps,
+            weight_decay=args.weight_decay,
+            grad_clip=args.grad_clip,
+            grad_accum=args.grad_accum,
+            outer_lr=args.outer_lr,
+            outer_momentum=args.outer_momentum,
+            encode_device=args.encode_device,
+            zstd_threads=args.zstd_threads,
+        )
+        try:
+            miner.run_diloco_loop(max_rounds=args.max_rounds, dry_run=args.dry_run)
+        finally:
+            if chain_client is not None:
+                chain_client.close()
+        return 0
+
     if args.cmd == "stream-sync":
         r2_client = StreamR2Client(getattr(args, "r2_base_url", DEFAULT_R2_PUBLIC_URL))
         miner = StreamMiner(
@@ -211,7 +345,22 @@ def handle_miner_stream_cmd(
         else:
             raise SystemExit("Provide either --delta-dir OR both --base-dir and --trained-dir")
 
-        if args.update_format == "teu2":
+        if args.update_format == "teu2" and getattr(args, "fragment", None) is not None:
+            from teutonic_m1.stream.teu2 import encode_fragment_teu2
+            out_info = encode_fragment_teu2(
+                delta_state,
+                args.fragment,
+                model_cfg,
+                args.out,
+                base_head_seq=args.base_head_seq,
+                dtype=args.teu2_dtype if args.teu2_dtype != "auto" else "int4-block",
+                scale_block=getattr(args, "scale_block", None),
+                zstd_level=args.zstd_level,
+                encode_device=getattr(args, "encode_device", None),
+                max_update_bytes=args.max_update_bytes,
+            )
+            out_info["out"] = str(args.out.resolve())
+        elif args.update_format == "teu2":
             sha_hex, _ = encode_teu2(
                 delta_state,
                 model_cfg,
