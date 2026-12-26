@@ -26,18 +26,29 @@ import torch
 from teutonic_m1.model.init_checkpoint import _iter_parameter_specs
 from teutonic_m1.stream.config import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_TOTAL_ENTRIES,
+    DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_TOP_K,
     TEU_HEADER_SIZE,
     TEU_MAGIC,
     TEU_VERSION,
+    ZSTD_MAGIC,
+)
+from teutonic_m1.stream.teu2 import (
+    TEU2Header,
+    TEUValidationError,
+    apply_teu2_to_state,
+    compute_teu2_tensor_delta_norms,
+    decompress_teu2_file,
+    encode_teu2,
+    pack_teu2_header,
+    parse_teu2_header,
+    read_teu2_header,
+    validate_teu2_file,
 )
 
 HEADER_STRUCT = struct.Struct("<4sHHIHHQ32sQ64s")
 assert HEADER_STRUCT.size == TEU_HEADER_SIZE
-
-
-class TEUValidationError(ValueError):
-    """Raised when a .teu sparse delta file fails structural or content validation."""
 
 
 @dataclass(frozen=True)
@@ -262,7 +273,7 @@ def parse_teu_header(raw_header: bytes) -> TEUHeader:
 
 
 def read_teu_header(path: Union[str, Path]) -> TEUHeader:
-    """Read and parse the 128-byte header of a .teu file."""
+    """Read and parse the 128-byte header of a TEU1 .teu file."""
     with open(path, "rb") as f:
         raw = f.read(TEU_HEADER_SIZE)
     return parse_teu_header(raw)
@@ -805,3 +816,135 @@ def apply_sparse_patch_to_state(
             flat[pos_t] = val_t
         modified += 1
     return modified
+
+
+# ---------------------------------------------------------------------------
+# Version-dispatching wrappers (TEU1 + TEU2)
+# ---------------------------------------------------------------------------
+
+def detect_update_format(path: Union[str, Path]) -> str:
+    """Detect update file format from leading 4 magic bytes: 'teu1' or 'teu2'."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise TEUValidationError(f"Update file does not exist: {file_path}")
+    with open(file_path, "rb") as f:
+        magic = f.read(4)
+    if magic == TEU_MAGIC:
+        return "teu1"
+    if magic == ZSTD_MAGIC:
+        return "teu2"
+    raise TEUValidationError(
+        f"Unrecognized update magic {magic!r}; expected {TEU_MAGIC!r} or zstd {ZSTD_MAGIC!r}"
+    )
+
+
+def read_update_header(
+    path: Union[str, Path],
+    *,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+) -> Union[TEUHeader, TEU2Header]:
+    """Version-dispatching header reader for TEU1 and TEU2 update files."""
+    fmt = detect_update_format(path)
+    if fmt == "teu2":
+        return read_teu2_header(
+            path,
+            max_update_bytes=max_update_bytes,
+            max_decompressed_bytes=max_decompressed_bytes,
+        )
+    return read_teu_header(path)
+
+
+def validate_update_file(
+    path: Union[str, Path],
+    model_config: Any,
+    *,
+    expected_chunk_size: Optional[int] = None,
+    expected_k: Optional[int] = None,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+) -> Union[TEUHeader, TEU2Header]:
+    """Version-dispatching validator for TEU1 and TEU2 update files.
+
+    TEU1 validation (including its exact expected_file_size check) is completely unchanged
+    even if max_update_bytes is configured smaller than the TEU1 file size.
+    """
+    file_path = Path(path)
+    fmt = detect_update_format(file_path)
+    if fmt == "teu1":
+        return validate_teu_file(
+            file_path,
+            model_config,
+            expected_chunk_size=expected_chunk_size,
+            expected_k=expected_k,
+        )
+    return validate_teu2_file(
+        file_path,
+        model_config,
+        max_update_bytes=max_update_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+        max_total_entries=max_total_entries,
+    )
+
+
+def compute_update_tensor_delta_norms(
+    path: Union[str, Path],
+    model_config: Any,
+    *,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+    max_workers: int = 8,
+) -> list[float]:
+    """Version-dispatching per-tensor L2 delta norm computation (fp64) for TEU1 and TEU2."""
+    fmt = detect_update_format(path)
+    if fmt == "teu1":
+        return compute_tensor_delta_norms(path, model_config, max_workers=max_workers)
+    return compute_teu2_tensor_delta_norms(
+        path,
+        model_config,
+        max_update_bytes=max_update_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+        max_total_entries=max_total_entries,
+        max_workers=max_workers,
+    )
+
+
+def apply_update_to_state(
+    path: Union[str, Path],
+    state_dict: Mapping[str, torch.Tensor],
+    model_config: Any,
+    *,
+    tensor_scales: Optional[Mapping[int, Union[float, np.float32, str]]] = None,
+    delta_sq_out: Optional[dict[str, float]] = None,
+    patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+    max_workers: int = 8,
+) -> int:
+    """Version-dispatching deterministic in-place apply for TEU1 and TEU2 updates."""
+    fmt = detect_update_format(path)
+    if fmt == "teu1":
+        return apply_teu_to_state(
+            path,
+            state_dict,
+            model_config,
+            tensor_scales=tensor_scales,
+            delta_sq_out=delta_sq_out,
+            patch_out=patch_out,
+            max_workers=max_workers,
+        )
+    return apply_teu2_to_state(
+        path,
+        state_dict,
+        model_config,
+        tensor_scales=tensor_scales,
+        delta_sq_out=delta_sq_out,
+        patch_out=patch_out,
+        max_update_bytes=max_update_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+        max_total_entries=max_total_entries,
+        max_workers=max_workers,
+    )

@@ -241,6 +241,9 @@ class StreamScorerWorker:
         # Bounded host-RAM cache of exact sparse (old_f32, new_f32) patches for fast bidirectional stepping
         self._patch_cache: dict[int, _CachedSeqPatch] = {}
         self._max_patch_cache = max(0, int(cfg.scorer_patch_cache_size))
+        self._max_patch_cache_bytes = max(0, int(cfg.scorer_patch_cache_max_bytes))
+        self._patch_cache_bytes: dict[int, int] = {}
+        self._patch_cache_total_bytes: int = 0
 
         # Cached chain head block to keep should_preempt() sub-millisecond
         self._cached_block: Optional[int] = None
@@ -342,6 +345,9 @@ class StreamScorerWorker:
                     head_hash=str(u["head_hash"]),
                     chunk_size=self.cfg.chunk_size,
                     k=self.cfg.k,
+                    max_update_bytes=self.cfg.max_update_bytes,
+                    max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+                    max_total_entries=self.cfg.max_total_entries,
                     device=device,
                 )
         ckpt_dir = self.db.get_meta("genesis_local_dir") or str(
@@ -354,6 +360,9 @@ class StreamScorerWorker:
             head_hash=str(genesis["head_hash"]),
             chunk_size=self.cfg.chunk_size,
             k=self.cfg.k,
+            max_update_bytes=self.cfg.max_update_bytes,
+            max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+            max_total_entries=self.cfg.max_total_entries,
             device=device,
         )
 
@@ -441,13 +450,27 @@ class StreamScorerWorker:
         return rows
 
     def _store_patch(self, cached: _CachedSeqPatch) -> None:
-        if self._max_patch_cache <= 0:
+        if self._max_patch_cache <= 0 or self._max_patch_cache_bytes <= 0:
             return
+        nbytes = sum(
+            arr[0].nbytes + arr[1].nbytes + arr[2].nbytes
+            for arr in cached.patch.values()
+        )
+        if nbytes > self._max_patch_cache_bytes:
+            return
+        prev_bytes = self._patch_cache_bytes.pop(cached.seq, 0)
+        self._patch_cache_total_bytes -= prev_bytes
         self._patch_cache[cached.seq] = cached
-        # Evict lowest seqs to keep a contiguous window at the top of the stream
-        while len(self._patch_cache) > self._max_patch_cache:
+        self._patch_cache_bytes[cached.seq] = nbytes
+        self._patch_cache_total_bytes += nbytes
+        # Evict lowest seqs to keep a contiguous window bounded by count and total bytes
+        while self._patch_cache and (
+            len(self._patch_cache) > self._max_patch_cache
+            or self._patch_cache_total_bytes > self._max_patch_cache_bytes
+        ):
             oldest_seq = min(self._patch_cache.keys())
             del self._patch_cache[oldest_seq]
+            self._patch_cache_total_bytes -= self._patch_cache_bytes.pop(oldest_seq, 0)
 
     def _apply_single_update_with_cache(self, entry: Mapping[str, Any]) -> None:
         seq = int(entry["seq"])
@@ -555,6 +578,8 @@ class StreamScorerWorker:
             self.master.head_seq,
         )
         self._patch_cache.clear()
+        self._patch_cache_bytes.clear()
+        self._patch_cache_total_bytes = 0
         # Drop the live fp32 master BEFORE loading the checkpoint. Evaluating the RHS first
         # would keep the old ~140 GB fp32 master alive while the new one is materialized,
         # which OOMs a B300 that also holds the bf16 eval copy (seen after the first

@@ -112,6 +112,71 @@ Bit-exact rule (identical on CPU NumPy/PyTorch and CUDA PyTorch):
 
 ---
 
+### 3.6 TEU2 — Byte-Budget Sparse Update Wire Format (`.teu`, v2)
+
+Modules: `src/teutonic_m1/stream/teu2.py`, version-dispatching wrappers in `src/teutonic_m1/stream/wire.py`.
+
+TEU2 replaces TEU1's fixed per-chunk sparsity with a flexible byte-budget sparse/dense signed diff format. Miners choose which tensors, positions, sparsity pattern, value precision (`int8`, `fp16`, `bf16`, or sub-block `int8`), and dense vs sparse per tensor, subject only to the compressed byte budget and structural limits. TEU1 remains accepted unchanged.
+
+#### 3.6.1 Version Dispatch
+- Leading 4 bytes == `b"TEU1"`: TEU1 path, validation, decode, zero-skipping, and norm math unchanged.
+- Leading 4 bytes == `28 B5 2F FD` (zstd magic): TEU2 path (bounded streaming decompression, inner magic `b"TEU2"`, version `2`).
+- Anything else: rejected (`TEUValidationError`).
+
+#### 3.6.2 Container (RFC 8878 Single Zstd Frame)
+The uploaded TEU2 file is **exactly ONE zstd frame** whose decompressed payload is:
+
+```
+[64-byte TEU2 header][section 0][section 1]...[section S-1]
+```
+
+Container & zstd hardening rules:
+- No bytes before or after the frame (reject concatenated frames, trailing data, and skippable frames anywhere).
+- The frame MUST NOT reference a dictionary (`Dictionary_ID == 0` / absent).
+- `Window_Size <= 128 MiB` (`windowLog <= 27`; encoders must not use `--long`).
+- Frame content size MAY be omitted; decoders enforce `max_decompressed_bytes` incrementally while streaming and reject immediately if declared content size or streamed output exceeds the limit.
+- Decompressed payloads are streamed to an unlinked temp file and read via `mmap` (never held in full in parallel prefetch worker RAM).
+
+#### 3.6.3 Header (64 bytes, little-endian, `struct` format `"<4sHHIIQ32sQ"`)
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | `magic` | `b"TEU2"` |
+| 4 | 2 | `version` | `uint16 = 2` |
+| 6 | 2 | `flags` | `uint16 = 0` (reserved; nonzero rejected) |
+| 8 | 4 | `num_tensors` | `uint32`, canonical tensor count (381 for `35b`) |
+| 12 | 4 | `num_sections` | `uint32`, `S` (`0 <= S <= num_tensors`; `S == 0` is a valid no-op update) |
+| 16 | 8 | `total_entries` | `uint64`, sum of `n_entries` over all sections (dense counts `numel`) |
+| 24 | 32 | `model_schema_sha256` | same SHA-256 definition as TEU1 |
+| 56 | 8 | `base_head_seq` | `uint64`, informational hint |
+
+#### 3.6.4 Section (repeated `S` times in strictly increasing `tensor_id` order)
+| Size | Field | Description |
+|---|---|---|
+| 4 | `tensor_id` | `uint32` (`0 <= tensor_id < num_tensors`, strictly increasing) |
+| 1 | `dtype` | `uint8`: `0` = `int8` + per-section `fp32` scale; `1` = `fp16` (IEEE binary16 LE); `2` = `bf16` (LE); `3` = `int8` + per-sub-block `fp32` scales |
+| 1 | `index_mode` | `uint8`: `0` = dense (all `0..numel-1`, no index bytes); `1` = sparse `uint16` LE gaps; `2` = sparse `uint32` LE gaps |
+| 2 | `reserved` | `uint16 = 0` (nonzero rejected) |
+| 8 | `n_entries` | `uint64` (`>= 1`; `<= numel`; for dense must equal `numel`) |
+| 4 | `scale_block` | `uint32` (**only if `dtype == 3`**): entries per sub-block scale, `>= 1` (`scale_block > n_entries` is valid -> 1 scale) |
+| `4` or `4 * n_scales` | `scales` | `fp32` LE (`dtype == 0`: 1 scale; `dtype == 3`: `ceil(n_entries / scale_block)` scales; `dtype 1/2`: none). Must be finite with sign bit 0 (`+0.0` valid; negative and `-0.0` rejected). Sub-block scale `j` applies to section entries `[j*scale_block, (j+1)*scale_block)` in entry order. |
+| var | `indices` | **sparse only**: `n_entries` fixed-width LE unsigned gaps (`u16` for mode 1, `u32` for mode 2). `idx_0 = g_0`; `idx_i = idx_{i-1} + g_i` accumulated in `uint64`; require `g_i >= 1` for `i >= 1` and `idx_{n-1} < numel`. Encoders should pick `u16` when every gap `<= 65535`, else `u32`. |
+| var | `values` | `n_entries ×` (1 byte `int8` including `-128`, or 2 bytes `fp16`/`bf16`). |
+
+#### 3.6.5 Limits
+- `max_update_bytes` (default `384 MiB = 402,653,184` bytes): compressed TEU2 size must be `<= max_update_bytes`. Download and presigned manifest `max_bytes` use `max(TEU1 expected_file_size, max_update_bytes)`.
+- `max_decompressed_bytes` (default `min(4 * max_update_bytes, 2 GiB)`): streaming decompression abort cap.
+- `max_total_entries` (default `268,435,456`): header `total_entries` and actual sum of `n_entries` must be `<= max_total_entries` (and `<= decompressed_body_bytes`).
+- Large sections are validated, normed, and applied in bounded chunks (`8,388,608` entries). Scorer patch cache is additionally bounded by `scorer_patch_cache_max_bytes` (default `8 GiB`, evicting oldest first).
+
+#### 3.6.6 Deterministic Decode & Validation Rules
+- Arithmetic: **IEEE-754 binary32, round-to-nearest-even, subnormals preserved (no FTZ/DAZ)**.
+- Per entry: `int8` -> `float32(int8_val) * float32(scale)`; `fp16` -> `float32(fp16_val)`; `bf16` -> `uint32(bits) << 16` viewed as `float32`; if `tensor_scale != 1.0`: `v = float32(v * float32(tensor_scale))`; `W[idx] = float32(W[idx] + v)`.
+- **Zero-valued entries are always applied** (including `+0.0` and `-0.0`; unlike TEU1, TEU2 does not skip zeros, because `(-0.0) + (+0.0) = +0.0` can affect bf16 checkpoint bytes).
+- TEU2 tensor delta norm is the `fp64` L2 norm of the decoded pre-cap `fp32` values (`TEU1` norm math is unchanged).
+- Reject (`TEUValidationError`, logged as `invalid_teu:<msg>`) on any violation of: compressed/decompressed/entry limits; zstd dictionary/window/skippable/concatenated/trailing/truncated/corrupt frame; header magic/version/flags/`num_tensors`/`model_schema_sha256`/`num_sections > num_tensors`; `tensor_id` out of range or not strictly increasing; unknown `dtype`/`index_mode`; nonzero `reserved`; `n_entries == 0`, `> numel`, or dense `!= numel`; `dtype == 3` with `scale_block == 0`; non-finite or sign-bit-set (`< 0` or `-0.0`) scale; sparse gap `0` after first index or `idx >= numel`; any decoded `NaN`/`Inf` (including `int8 * scale` overflow); `sum(n_entries) != total_entries`; truncated or leftover bytes.
+
+---
+
 ## 4. On-Chain Commitments & Burn Rate Control
 
 Module: `src/teutonic_m1/stream/chain.py` (extends `teutonic_m1.chain.finney.FinneyChainLedger`)
@@ -163,7 +228,7 @@ Module: `src/teutonic_m1/stream/r2_stream.py` (extends `teutonic_m1.storage.r2`)
 ### 5.2 Key Layout
 | Bucket | Key | Writer | Description |
 |---|---|---|---|
-| `teutonic-mech1` | `stream/presigned/manifest.json` | Validator (every 15m) | Rolling per-UID SealedBox-encrypted pools of 6 presigned PUT URLs (2h TTL, `max_bytes=376140288`) |
+| `teutonic-mech1` | `stream/presigned/manifest.json` | Validator (every 15m) | Rolling per-UID SealedBox-encrypted pools of 6 presigned PUT URLs (2h TTL, `max_bytes=402653184`) |
 | `teutonic-mech1-submissions` | `submissions/stream/<ts>_u<uid:04d>_s<slot:02d>_<nonce>.teu` | Miner (via PUT) | Raw uploaded `.teu` delta |
 | `teutonic-mech1` | `stream/updates/<seq:08d>_<sha256_16>.teu` | Validator (immediate) | Publicly readable verified `.teu` delta |
 | `teutonic-mech1` | `stream/log.jsonl` | Validator (every apply) | Append-only JSONL ordered update log (one line per `seq >= 1`, plus genesis line `seq == 0`) |
@@ -192,7 +257,7 @@ Modules:
 ### 6.1 Parallel Download Prefetcher
 - As `stream_commitments` receives new rows in `(block_number, extrinsic_index)` order, a `ThreadPoolExecutor(max_workers=6)` downloads each submission from `teutonic-mech1-submissions` to `<work_dir>/staging/<block>_<ext_idx>.teu`, verifies:
   1. `SHA256(file) == commitment.sha256_hex`
-  2. `validate_teu_file(path, model_config)` passes
+  2. `validate_update_file(path, model_config)` passes (dispatches TEU1 or TEU2 by magic)
 - Download/validation failures are marked `status="rejected"` with `reject_reason` in SQLite (retried up to 3 times on transient HTTP/S3 errors before marking rejected).
 
 ### 6.2 Serial Apply Worker (Never Blocked by Scoring)
@@ -200,7 +265,7 @@ Processes ready commitments strictly in `(block_number, extrinsic_index)` order:
 1. **Skip rejected:** If the next commitment in order is `rejected`, advance cursor without incrementing `head_seq`.
 2. **Assign sequence number:** `seq = head_seq + 1`.
 3. **Compute per-tensor norm cap:**
-   - Configurable `norm_cap_ratio = 1e-3` (`--norm-cap-ratio`), `norm_cap_floor = 1.0` (`--norm-cap-floor`).
+   - Configurable `norm_cap_ratio = 1e-2` (`--norm-cap-ratio`), `norm_cap_floor = 1.0` (`--norm-cap-floor`).
    - For each tensor `t` in canonical order:
      - Compute `delta_norm = sqrt(sum((float64(int8_val) * float64(chunk_scale))^2))` over the sparse entries of tensor `t`.
      - Compute `w_norm = ||W_fp32[t]||_2` (in `float64`).
@@ -246,7 +311,7 @@ Each subsequent line (`seq >= 1`):
   "update_sha256": "a3f9...",
   "public_key": "stream/updates/00000001_a3f9...teu",
   "base_head_seq": 0,
-  "norm_cap_ratio": 0.001,
+  "norm_cap_ratio": 0.01,
   "tensor_scales_hex": {"12": "3f4ccccd"},
   "norm_capped_count": 1,
   "checkpoint_snap": false,
@@ -365,10 +430,11 @@ Published every 15s to `teutonic-site` R2 bucket under key `mech1-dashboard.json
     "pay_half_life_updates": 23.0,
     "pay_half_life_source": "chain",
     "pay_decay": "updates",
-    "norm_cap_ratio": 0.001,
+    "norm_cap_ratio": 0.01,
     "chunk_size": 4096,
     "k": 16,
-    "update_bytes": 376140288
+    "update_bytes": 376140288,
+    "max_update_bytes": 402653184
   },
   "miners": [
     {
@@ -410,7 +476,7 @@ Docs: `docs/async_stream_llms.txt` (ready to append/publish to `teutonic.ai/llms
 2. **Train locally:** Snapshot `W_base = W_fp32.clone()`. Sample fresh documents from the public `teutonic-text` corpus (`EpochSampler`), run `--local-steps` (default 8) of AdamW (bf16 forward/backward, fp32 master weights, gradient checkpointing).
 3. **Compute delta + error feedback:**
    - `raw_delta = (W_trained - W_base) + error_feedback`
-   - Encode `raw_delta` to `.teu` via `encode_sparse_delta(..., return_reconstructed=True)`.
+   - Encode `raw_delta` to `.teu` via `encode_teu2(..., return_reconstructed=True)` (default `--format teu2`; legacy `--format teu1` remains available via `encode_sparse_delta`).
    - Update `error_feedback = raw_delta - reconstructed_delta` (persisted across rounds).
 4. **Upload & Commit:**
    - Fetch `stream/presigned/manifest.json`, unseal own UID's slot list with Ed25519 hotkey, pick unused slot, HTTP PUT the `.teu` file.
@@ -458,8 +524,9 @@ Extend `src/teutonic_m1/cli.py` (preserving all existing legacy subcommands unto
 ```
 src/teutonic_m1/stream/
   __init__.py
-  config.py          # StreamConfig dataclass + defaults (chunk_size=4096, k=16, H=6h, c=1e-3, etc.)
-  wire.py            # .teu binary encode, decode, validate, apply_teu_to_state, error-feedback helper
+  config.py          # StreamConfig dataclass + defaults (max_update_bytes=384MiB, H=6h, c=1e-2, etc.)
+  teu2.py            # TEU2 byte-budget sparse/dense zstd binary format encode/validate/decode/apply
+  wire.py            # TEU1 codec + version-dispatching wrappers (validate_update_file, apply_update_to_state, etc.)
   chain.py           # m1s:1: commitment codec, sequential block/extrinsic watcher, StreamChainClient
   state_db.py        # SQLite WAL schema (commitments, updates, scores, weights, metadata)
   master.py          # FP32 master weights, per-tensor norm cap, hash chain, checkpoint snap & export

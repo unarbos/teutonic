@@ -36,7 +36,12 @@ from teutonic_m1.stream.r2_stream import (
     stream_update_public_key,
 )
 from teutonic_m1.stream.state_db import StreamStateDB
-from teutonic_m1.stream.wire import TEUValidationError, build_canonical_schema, validate_teu_file
+from teutonic_m1.stream.wire import (
+    TEUValidationError,
+    build_canonical_schema,
+    read_update_header,
+    validate_update_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,6 +332,9 @@ def recover_master_state(
         head_hash=ckpt_head_hash,
         chunk_size=cfg.chunk_size,
         k=cfg.k,
+        max_update_bytes=cfg.max_update_bytes,
+        max_decompressed_bytes=cfg.effective_max_decompressed_bytes,
+        max_total_entries=cfg.max_total_entries,
         device=device,
     )
 
@@ -506,13 +514,14 @@ class StreamApplyEngine:
             self.db.update_commitment_status(
                 blk, ext_idx, "downloading", increment_attempts=True
             )
+            download_max_bytes = max(self.schema.expected_file_size, int(self.cfg.max_update_bytes))
             if self._download_fn is not None:
-                self._download_fn(str(row["object_key"]), staged, self.schema.expected_file_size)
+                self._download_fn(str(row["object_key"]), staged, download_max_bytes)
             elif self.r2_publisher is not None:
                 self.r2_publisher.download_submission(
                     str(row["object_key"]),
                     staged,
-                    max_bytes=self.schema.expected_file_size,
+                    max_bytes=download_max_bytes,
                 )
             else:
                 # Local path fallback for offline/testing when object_key is a local path
@@ -534,11 +543,14 @@ class StreamApplyEngine:
                 return
 
             try:
-                validate_teu_file(
+                validate_update_file(
                     staged,
                     self.model_config,
                     expected_chunk_size=self.cfg.chunk_size,
                     expected_k=self.cfg.k,
+                    max_update_bytes=self.cfg.max_update_bytes,
+                    max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+                    max_total_entries=self.cfg.max_total_entries,
                 )
             except TEUValidationError as exc:
                 staged.unlink(missing_ok=True)
@@ -553,6 +565,33 @@ class StreamApplyEngine:
             self.db.update_commitment_status(
                 blk, ext_idx, "ready", staged_path=str(staged)
             )
+        except ValueError as exc:
+            # Oversized submission download (exceeds max_bytes): reject immediately without retrying
+            if "max_bytes" in str(exc):
+                staged.unlink(missing_ok=True)
+                self.db.update_commitment_status(
+                    blk,
+                    ext_idx,
+                    "rejected",
+                    reject_reason=f"invalid_teu:{exc}",
+                )
+                return
+            attempts = int(row.get("attempts", 0)) + 1
+            if attempts >= self.max_download_attempts:
+                staged.unlink(missing_ok=True)
+                self.db.update_commitment_status(
+                    blk,
+                    ext_idx,
+                    "rejected",
+                    reject_reason=f"download_failed:{type(exc).__name__}:{exc}",
+                )
+            else:
+                self.db.update_commitment_status(
+                    blk,
+                    ext_idx,
+                    "pending",
+                    reject_reason=f"retry:{type(exc).__name__}:{exc}",
+                )
         except Exception as exc:  # noqa: BLE001
             attempts = int(row.get("attempts", 0)) + 1
             if attempts >= self.max_download_attempts:
@@ -744,10 +783,12 @@ class StreamApplyEngine:
             update_sha = str(nxt["sha256_hex"]).lower()
             do_snap = bool(force_checkpoint_snap or self._should_checkpoint_snap(next_seq))
 
-            # Read base_head_seq hint from header
-            from teutonic_m1.stream.wire import read_teu_header
-
-            hdr = read_teu_header(staged)
+            # Read base_head_seq hint from header (works for TEU1 and TEU2)
+            hdr = read_update_header(
+                staged,
+                max_update_bytes=self.cfg.max_update_bytes,
+                max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+            )
             base_head_seq = int(hdr.base_head_seq)
 
             t_apply0 = time.monotonic()

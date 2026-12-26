@@ -22,7 +22,7 @@
 1. Register an **Ed25519 hotkey** on SN3 (`netuid=3`). sr25519 hotkeys cannot decrypt upload URLs.
 2. Sync the current head: `teutonic-miner stream-sync`. This downloads the latest hourly bf16 checkpoint (about 70 GB) and replays `stream/log.jsonl`.
 3. Train on the **latest head** using public `teutonic-text` data, or your own data. Compute the delta `W_trained - W_base`.
-4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. The file is always exactly 376,140,288 bytes.
+4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. Default format is **TEU2** (variable-size zstd-compressed sparse/dense update up to `max_update_bytes = 384 MiB = 402,653,184` bytes). Legacy **TEU1** (fixed 376,140,288 bytes) is still accepted.
 5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
 6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
 7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update as the paired loss reduction, and pays by a decaying sum whose half-life is one hour of target submissions (23 applied updates at the current commit-burn settings).
@@ -118,7 +118,89 @@ Hash chain: `head_hash_i = SHA256(bytes(head_hash_{i-1}) + bytes(update_sha256_i
 
 Checkpoints are written about hourly. At each checkpoint boundary the master is snapped to bf16, so replaying from any checkpoint reproduces the live master bit for bit. To stay current, poll `log_head.json` and replay only the new log lines. You do not need to download the full checkpoint again.
 
-## 6. The `.teu` wire format (v1)
+## 6. The `.teu` wire format (TEU2 default, TEU1 supported)
+
+The validator dispatches by the leading 4 bytes:
+- `28 B5 2F FD` (zstd magic): **TEU2** (byte-budget sparse/dense update, recommended & default).
+- `TEU1`: **TEU1** (legacy fixed-size 376,140,288-byte chunked top-16 format, still accepted unchanged).
+- Anything else: rejected.
+
+### 6.1 TEU2 (byte-budget sparse/dense update, v2)
+
+**Container:** exactly **ONE** RFC 8878 zstd frame with **no** leading/trailing bytes, **no** concatenated or skippable frames, **no** dictionary (`Dictionary_ID == 0`), and `Window_Size <= 128 MiB` (`windowLog <= 27`; do not use `--long`). Frame content size may be omitted. Decompressed layout:
+
+```
+[64-byte TEU2 header][section 0][section 1]...[section S-1]
+```
+
+**Limits:**
+- Compressed file size `<= max_update_bytes` (default `384 MiB = 402,653,184` bytes).
+- Decompressed payload size `<= max_decompressed_bytes` (default `min(4 * max_update_bytes, 2 GiB)`).
+- `total_entries <= max_total_entries` (default `268,435,456`, and `<= decompressed_body_bytes`).
+
+**Header** (64 bytes, little-endian, `struct "<4sHHIIQ32sQ"`):
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | `magic` | `b"TEU2"` |
+| 4 | 2 | `version` | `uint16 = 2` |
+| 6 | 2 | `flags` | `uint16 = 0` (nonzero rejected) |
+| 8 | 4 | `num_tensors` | `uint32` (381 for 35B) |
+| 12 | 4 | `num_sections` | `uint32`, `S` (`0 <= S <= num_tensors`; `S == 0` is a valid no-op update) |
+| 16 | 8 | `total_entries` | `uint64`, sum of `n_entries` over all sections (dense counts `numel`) |
+| 24 | 32 | `model_schema_sha256` | SHA-256 of canonical JSON `[[name, shape], ...]` |
+| 56 | 8 | `base_head_seq` | `uint64` (informational hint) |
+
+**Section** (repeated `S` times in strictly increasing `tensor_id` order):
+
+| Size | Field | Value |
+|---|---|---|
+| 4 | `tensor_id` | `uint32` (`0 <= id < num_tensors`, strictly increasing) |
+| 1 | `dtype` | `uint8`: `0` = `int8` + 1 `fp32` scale; `1` = `fp16` LE; `2` = `bf16` LE; `3` = `int8` + per-sub-block `fp32` scales |
+| 1 | `index_mode` | `uint8`: `0` = dense (`0..numel-1`, no index bytes); `1` = sparse `u16` LE gaps; `2` = sparse `u32` LE gaps |
+| 2 | `reserved` | `uint16 = 0` |
+| 8 | `n_entries` | `uint64` (`>= 1`, `<= numel`; dense must equal `numel`) |
+| 4 | `scale_block` | `uint32` (**only if `dtype == 3`**): entries per scale, `>= 1` (`> n_entries` valid -> 1 scale) |
+| `4` or `4*n_scales` | `scales` | `fp32` LE (`dtype 0`: 1; `dtype 3`: `ceil(n_entries / scale_block)` in entry order; `dtype 1/2`: none). Must be finite with sign bit 0 (`+0.0` valid; negative and `-0.0` rejected). |
+| var | `indices` | **sparse only**: `n_entries` fixed-width LE gaps (`u16` mode 1 or `u32` mode 2). `idx_0 = g_0`, `idx_i = idx_{i-1} + g_i` in `uint64`; require `g_i >= 1` for `i >= 1` and `idx_{n-1} < numel`. Pick `u16` when max gap `<= 65535`, else `u32`. |
+| var | `values` | `n_entries ×` (1 B `int8` including `-128`, or 2 B `fp16`/`bf16`). |
+
+**Decode (IEEE-754 binary32 RNE, subnormals preserved):**
+- `int8`: `v = fp32(int8_val) * fp32(scale)`; `fp16`: `v = fp32(fp16_val)`; `bf16`: `v = fp32_from_bits(uint32(bits) << 16)`.
+- If norm-cap `tensor_scale != 1.0`: `v = fp32(v * fp32(tensor_scale))`.
+- `W[idx] = fp32(W[idx] + v)`. **Every listed entry is applied, including `+0.0` / `-0.0`.**
+- Reject on any decoded `NaN`/`Inf` (including `int8 * scale` overflow).
+
+Minimal Python reference decode snippet for one TEU2 payload:
+
+```python
+import struct, numpy as np, zstandard as zstd
+
+raw = zstd.ZstdDecompressor(max_window_size=128 * 1024 * 1024).decompress(open("update.teu", "rb").read())
+magic, ver, flags, n_tensors, n_sec, tot_ent, schema_sha, base_seq = struct.unpack_from("<4sHHIIQ32sQ", raw, 0)
+off = 64
+for _ in range(n_sec):
+    tid, dt, mode, rsv, n = struct.unpack_from("<IBBHQ", raw, off); off += 16
+    sb = struct.unpack_from("<I", raw, off)[0] if dt == 3 else 0
+    if dt == 3: off += 4
+    n_sc = 1 if dt == 0 else ((n + sb - 1) // sb if dt == 3 else 0)
+    scales = np.frombuffer(raw, "<f4", n_sc, off); off += 4 * n_sc
+    if mode == 0:
+        idx = None
+    else:
+        gdt = "<u2" if mode == 1 else "<u4"
+        gaps = np.frombuffer(raw, gdt, n, off); off += n * np.dtype(gdt).itemsize
+        idx = np.cumsum(gaps, dtype=np.uint64)
+    if dt in (0, 3):
+        q = np.frombuffer(raw, np.int8, n, off); off += n
+        v = q.astype(np.float32) * (scales[0] if dt == 0 else scales[np.arange(n, dtype=np.uint64) // sb])
+    elif dt == 1:
+        v = np.frombuffer(raw, "<f2", n, off).astype(np.float32); off += 2 * n
+    else:
+        v = (np.frombuffer(raw, "<u2", n, off).astype(np.uint32) << 16).view("<f4"); off += 2 * n
+```
+
+### 6.2 Legacy TEU1 (v1)
 
 Fixed size for 35B: `128 + 8,548,640 chunks * 44 = 376,140,288` bytes.
 
@@ -156,11 +238,11 @@ Fixed size for 35B: `128 + 8,548,640 chunks * 44 = 376,140,288` bytes.
 Produce a `.teu` from your own checkpoints (safetensors directories in the canonical schema):
 
 ```bash
-# trained minus base
+# trained minus base (default: TEU2, auto dtype, 384 MiB budget)
 teutonic-miner stream-encode --scale 35b --base-dir ./head_ckpt --trained-dir ./trained_ckpt \
-  --base-head-seq <head_seq you trained from> --out ./update.teu
-# or a precomputed delta directory
-teutonic-miner stream-encode --scale 35b --delta-dir ./delta_ckpt --base-head-seq <seq> --out ./update.teu
+  --base-head-seq <head_seq you trained from> --format teu2 --teu2-dtype auto --out ./update.teu
+# or legacy TEU1
+teutonic-miner stream-encode --scale 35b --delta-dir ./delta_ckpt --base-head-seq <seq> --format teu1 --out ./update.teu
 sha256sum ./update.teu
 ```
 
@@ -168,7 +250,7 @@ sha256sum ./update.teu
 
 ## 7. Upload (presigned PUT)
 
-1. `GET https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/presigned/manifest.json`. Top-level fields include `generated_at_utc`, `expires_at`, `ttl_seconds` (7200), `slots_per_uid` (6), and `max_bytes` (376140288). `entries` is keyed by UID string.
+1. `GET https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/presigned/manifest.json`. Top-level fields include `generated_at_utc`, `expires_at`, `ttl_seconds` (7200), `slots_per_uid` (6), and `max_bytes` (402653184). `entries` is keyed by UID string.
 2. Take `entries[str(uid)].ciphertext_b64` and decrypt it with your Ed25519 hotkey. Use `teutonic_m1.stream.r2_stream.unseal_stream_slots(ed25519_key, ciphertext_b64)`. The result contains `slots: [{slot, put_url, object_key, expires_at, max_bytes}, ...]`.
 3. Pick a slot you have not used that has at least 15 minutes left before `expires_at`. The reference miner records used keys in `<work-dir>/used_slots.json`.
 4. Upload with `HTTP PUT put_url`, sending the raw `.teu` bytes, header `Content-Type: application/octet-stream` (the URL is signed for this content type), and `Content-Length` equal to the file size, which must be `<= max_bytes`. No R2 credentials are needed; the URL is the authorization.
@@ -221,7 +303,7 @@ print("block", b, "live_price_tao", price / 1e9, "stored_tao", c["burn"] / 1e9, 
 
 - **Ordering:** updates are applied strictly in `(block_number, extrinsic_index)` order, one at a time. There is no acceptance gate and no rollback. A rejected update (bad hash, invalid `.teu`, failed download, spacing violation) is skipped and gets no score, but its burn is spent.
 - **Latency:** blocks are scanned after about 1 block of finality lag. Commit-to-applied latency is now **about 10 seconds** (parallel prefetch + incremental fp32 norm tracking), and scoring follows within **about 1 minute**.
-- **Norm cap, per tensor:** `cap = 1e-3 * max(||W_t||_2, 1.0)`. If the decoded `||delta_t||_2` is larger, the whole tensor's delta is scaled by `cap / ||delta_t||`. The scale is recorded in `tensor_scales_hex` as 8-character big-endian fp32 hex. A capped update is still applied and scored.
+- **Norm cap, per tensor:** `cap = 1e-2 * max(||W_t||_2, 1.0)`. If the decoded `||delta_t||_2` is larger, the whole tensor's delta is scaled by `cap / ||delta_t||`. The scale is recorded in `tensor_scales_hex` as 8-character big-endian fp32 hex. A capped update is still applied and scored.
 - **Scoring:** `delta_i = loss(head_{i-1}) - loss(head_i)`, the token-weighted mean NLL in nats per token. Positive means the update lowered the loss. Both heads are evaluated on the same 32 sequences of 2048 tokens from public `teutonic-text`. The seed is `int.from_bytes(SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{block_hash}".encode()).digest()[:8], "little")`, where `block_hash` is the hash of block `commit_block + 2`, **including the `0x` prefix**. Nobody can know the eval tokens when committing.
 - **Scoring schedule (FIFO slots):** Each of the 8 scorer GPUs owns one slot holding one update and keeps evaluating it batch after batch for as long as it stays in the slot. A newly applied update takes a free slot or, if all slots are full, evicts the oldest update in any slot, and that GPU switches to the new update; the evicted update's score is frozen at what it accumulated, so the 8 most recent updates are always the ones being scored. The dashboard snapshot reports the occupied slots in `stream.scoring_slots` and `stream.scoring_count`, and marks each recent update with `scoring: true/false`.
 - **Rewards:** `S_m = sum_i delta_i * 2^(-(N - n_i) / H_u)`, summed over miner m's scored updates. The clock is **applied updates, not hours**: `N` is the number of updates applied so far (the head's count of applied updates) and `n_i` is that count at update `i`, so an update loses half its credit after `H_u` more updates are applied on top of it. `H_u` is **one hour of target submissions**, set by the channel-1 commit-burn config: `H_u = round(300 / (half_life_blocks * log2(increase_mult)))`, at least 1. The validator reads that config live from chain whenever it computes weights. With today's `half_life = 50` blocks and `increase_mult = 1.2`, `H_u = 23`. If governance retunes the burn, `H_u` changes with it; the live value is in `mech1-dashboard.json` at `stream.pay_half_life_updates`. `type: reset` log entries are not updates and do not advance this count. Wall-clock time does not reduce your credit: when the stream is quiet your credit lasts longer, and when it is busy it turns over faster. Updates more than `16 * H_u` applied updates old are ignored (368 at `H_u = 23`). Negative deltas reduce `S_m`. This replaces the earlier 6-hour wall-clock half-life. Weights are `max(S_m, 0)` normalized over miners. If no miner is positive, 100% goes to burn UID 0. Scores are keyed by hotkey, and deregistered hotkeys are dropped. Weights are set about hourly.
@@ -254,7 +336,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 
 `stream-sync`: `--work-dir` (`./stream_miner_work`), `--scale` (`35b`|`tiny`), `--chunk-size` (4096), `--k` (16).
 
-`stream-encode`: `--scale`, `--chunk-size`, `--k`, `--delta-dir`, `--base-dir`, `--trained-dir`, `--base-head-seq` (0), `--out` (required).
+`stream-encode`: `--scale`, `--format` (`teu2`|`teu1`, default `teu2`), `--max-update-bytes` (402653184), `--teu2-dtype` (`auto`|`int8`|`fp16`|`bf16`|`int8-block`), `--zstd-level` (3), `--chunk-size`, `--k`, `--delta-dir`, `--base-dir`, `--trained-dir`, `--base-head-seq` (0), `--out` (required).
 
 `stream-run`:
 
@@ -262,7 +344,11 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 |---|---|---|
 | `--work-dir` | `./stream_miner_work` | Local state: checkpoints, updates, outputs, data cache, used slots |
 | `--scale` | `35b` | `35b` or `tiny` (tests) |
-| `--chunk-size`, `--k` | 4096, 16 | Wire parameters; keep the defaults |
+| `--format` | `teu2` | Update wire format: `teu2` (default) or legacy `teu1` |
+| `--max-update-bytes` | `402653184` | Compressed byte budget for TEU2 (384 MiB default) |
+| `--teu2-dtype` | `auto` | TEU2 value dtype: `auto`, `int8`, `fp16`, `bf16`, `int8-block` |
+| `--zstd-level` | `3` | Zstd compression level for TEU2 |
+| `--chunk-size`, `--k` | 4096, 16 | Legacy TEU1 wire parameters; keep the defaults |
 | `--uid` | auto | Your UID; otherwise looked up from the hotkey |
 | `--keyfile` / `--key-uri` | none | Ed25519 hotkey JSON keyfile, or mnemonic/URI |
 | `--commit-keyfile` / `--commit-key-uri` | none | **Owning coldkey** that signs and pays; required in practice |

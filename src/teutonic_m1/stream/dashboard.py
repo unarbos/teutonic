@@ -250,6 +250,7 @@ def build_stream_dashboard(
             "update_bytes": int(schema.expected_file_size),
             "scoring_slots": scoring_slots,
             "scoring_count": len(scoring_slots),
+            "max_update_bytes": int(max(schema.expected_file_size, int(cfg.max_update_bytes))),
         },
         "miners": miners_list,
         "recent_updates": recent_updates,

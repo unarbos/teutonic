@@ -32,6 +32,35 @@ TEU_MAGIC = b"TEU1"
 TEU_VERSION = 1
 TEU_HEADER_SIZE = 128
 
+# TEU2 byte-budget sparse update wire format defaults
+TEU2_MAGIC = b"TEU2"
+TEU2_VERSION = 2
+TEU2_HEADER_SIZE = 64
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+TEU2_MAX_WINDOW_BYTES = 128 * 1024 * 1024  # 128 MiB (windowLog <= 27)
+DEFAULT_MAX_UPDATE_BYTES = 384 * 1024 * 1024  # 384 MiB = 402,653,184 bytes
+DEFAULT_MAX_DECOMPRESSED_BYTES_CAP = 2 * 1024 * 1024 * 1024  # 2 GiB
+DEFAULT_MAX_TOTAL_ENTRIES = 268_435_456  # 2^28 entries
+DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
+DEFAULT_TEU2_DTYPE = "auto"
+DEFAULT_ZSTD_LEVEL = 3
+DEFAULT_TEU2_SCALE_BLOCK = 4096
+
+TEU2_DTYPE_INT8 = 0
+TEU2_DTYPE_FP16 = 1
+TEU2_DTYPE_BF16 = 2
+TEU2_DTYPE_INT8_BLOCK = 3
+
+TEU2_INDEX_DENSE = 0
+TEU2_INDEX_SPARSE_U16 = 1
+TEU2_INDEX_SPARSE_U32 = 2
+
+
+def default_max_decompressed_bytes(max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES) -> int:
+    """Default streaming decompression limit: min(4 * max_update_bytes, 2 GiB)."""
+    return min(4 * int(max_update_bytes), DEFAULT_MAX_DECOMPRESSED_BYTES_CAP)
+
+
 # Expected 35B wire geometry
 EXPECTED_35B_TENSORS = 381
 EXPECTED_35B_PARAMS = 35_015_229_440
@@ -42,7 +71,7 @@ EXPECTED_35B_UPDATE_BYTES = 376_140_288
 STREAM_COMMIT_PREFIX = "m1s:1:"
 
 # Scoring & norm-cap defaults
-DEFAULT_NORM_CAP_RATIO = 1e-3
+DEFAULT_NORM_CAP_RATIO = 1e-2
 DEFAULT_NORM_CAP_FLOOR = 1.0
 DEFAULT_HALF_LIFE_HOURS = 6.0  # legacy wall-clock half-life; no longer used for pay
 # Fallback pay half-life (applied updates), used only when the chain burn config
@@ -77,6 +106,9 @@ class StreamConfig:
     model_scale: str = "35b"
     chunk_size: int = DEFAULT_CHUNK_SIZE
     k: int = DEFAULT_TOP_K
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES
+    max_decompressed_bytes: Optional[int] = None
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES
 
     # Chain
     ws_url: str = FINNEY_WS_URL
@@ -107,6 +139,7 @@ class StreamConfig:
     max_refinement_batches: int = 0
     scorer_claim_lease_seconds: float = 300.0
     scorer_patch_cache_size: int = 16
+    scorer_patch_cache_max_bytes: int = DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES
 
     # Weights & safety
     weights_interval_seconds: float = DEFAULT_WEIGHTS_INTERVAL_SECONDS
@@ -133,6 +166,12 @@ class StreamConfig:
     genesis_checkpoint_prefix: str = GENESIS_CHECKPOINT_PREFIX
     genesis_checkpoint_sha256: str = GENESIS_CHECKPOINT_SHA256
     fp32_on_cpu: bool = True
+
+    @property
+    def effective_max_decompressed_bytes(self) -> int:
+        if self.max_decompressed_bytes is not None:
+            return int(self.max_decompressed_bytes)
+        return default_max_decompressed_bytes(self.max_update_bytes)
 
     @property
     def state_db_path(self) -> Path:

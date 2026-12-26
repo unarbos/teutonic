@@ -16,6 +16,7 @@ dependencies = [
   "cryptography",
   "PyNaCl",
   "requests",
+  "zstandard",
 ]
 
 [project.optional-dependencies]

@@ -42,6 +42,8 @@ from teutonic_m1.stream.config import (
     DEFAULT_FINALITY_LAG_BLOCKS,
     DEFAULT_HALF_LIFE_HOURS,
     DEFAULT_PAY_HALF_LIFE_UPDATES,
+    DEFAULT_MAX_TOTAL_ENTRIES,
+    DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
     DEFAULT_MINER_INTERVAL_SECONDS,
     DEFAULT_NORM_CAP_FLOOR,
@@ -49,8 +51,10 @@ from teutonic_m1.stream.config import (
     DEFAULT_NUM_SCORERS,
     DEFAULT_PRESIGNED_REFRESH_SECONDS,
     DEFAULT_SEED_DELAY_BLOCKS,
+    DEFAULT_TEU2_DTYPE,
     DEFAULT_TOP_K,
     DEFAULT_WEIGHTS_INTERVAL_SECONDS,
+    DEFAULT_ZSTD_LEVEL,
     GENESIS_CHECKPOINT_PREFIX,
     GENESIS_CHECKPOINT_SHA256,
     StreamConfig,
@@ -63,7 +67,7 @@ from teutonic_m1.stream.r2_stream import StreamR2Client, StreamR2Publisher
 from teutonic_m1.stream.scorer import StreamScorerWorker
 from teutonic_m1.stream.state_db import StreamStateDB
 from teutonic_m1.stream.weights import SingleSignerGuard, StreamWeightSetter
-from teutonic_m1.stream.wire import build_canonical_schema, encode_sparse_delta
+from teutonic_m1.stream.wire import build_canonical_schema, encode_sparse_delta, encode_teu2
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,14 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--scale", default="35b", choices=["35b", "tiny"])
     p_run.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p_run.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_run.add_argument("--format", dest="update_format", default="teu2", choices=["teu2", "teu1"])
+    p_run.add_argument("--max-update-bytes", type=int, default=DEFAULT_MAX_UPDATE_BYTES)
+    p_run.add_argument(
+        "--teu2-dtype",
+        default=DEFAULT_TEU2_DTYPE,
+        choices=["auto", "int8", "fp16", "bf16", "int8-block"],
+    )
+    p_run.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
     p_run.add_argument("--uid", type=int, default=None)
     p_run.add_argument("--key-uri", default=None, help="Ed25519 hotkey seed/mnemonic/URI")
     p_run.add_argument("--keyfile", default=None, help="Path to Bittensor Ed25519 hotkey JSON")
@@ -140,6 +152,14 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_enc.add_argument("--scale", default="35b", choices=["35b", "tiny"])
     p_enc.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p_enc.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_enc.add_argument("--format", dest="update_format", default="teu2", choices=["teu2", "teu1"])
+    p_enc.add_argument("--max-update-bytes", type=int, default=DEFAULT_MAX_UPDATE_BYTES)
+    p_enc.add_argument(
+        "--teu2-dtype",
+        default=DEFAULT_TEU2_DTYPE,
+        choices=["auto", "int8", "fp16", "bf16", "int8-block"],
+    )
+    p_enc.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
     p_enc.add_argument("--delta-dir", type=Path, default=None, help="Safetensors dir containing delta tensors directly")
     p_enc.add_argument("--base-dir", type=Path, default=None, help="Base checkpoint dir (for trained - base)")
     p_enc.add_argument("--trained-dir", type=Path, default=None, help="Trained checkpoint dir (for trained - base)")
@@ -188,29 +208,47 @@ def handle_miner_stream_cmd(
         else:
             raise SystemExit("Provide either --delta-dir OR both --base-dir and --trained-dir")
 
-        sha_hex, _ = encode_sparse_delta(
-            delta_state,
-            model_cfg,
-            args.out,
-            chunk_size=args.chunk_size,
-            k=args.k,
-            base_head_seq=args.base_head_seq,
-            return_reconstructed=False,
-        )
-        schema = build_canonical_schema(model_cfg, chunk_size=args.chunk_size, k=args.k)
-        print(
-            json.dumps(
-                {
-                    "out": str(args.out.resolve()),
-                    "sha256": sha_hex,
-                    "bytes": args.out.stat().st_size,
-                    "expected_bytes": schema.expected_file_size,
-                    "base_head_seq": args.base_head_seq,
-                },
-                indent=2,
-                sort_keys=True,
+        if args.update_format == "teu2":
+            sha_hex, _ = encode_teu2(
+                delta_state,
+                model_cfg,
+                args.out,
+                max_update_bytes=args.max_update_bytes,
+                dtype=args.teu2_dtype,
+                zstd_level=args.zstd_level,
+                base_head_seq=args.base_head_seq,
+                return_reconstructed=False,
             )
-        )
+            out_info = {
+                "format": "teu2",
+                "out": str(args.out.resolve()),
+                "sha256": sha_hex,
+                "bytes": args.out.stat().st_size,
+                "max_update_bytes": int(args.max_update_bytes),
+                "teu2_dtype": args.teu2_dtype,
+                "zstd_level": int(args.zstd_level),
+                "base_head_seq": args.base_head_seq,
+            }
+        else:
+            sha_hex, _ = encode_sparse_delta(
+                delta_state,
+                model_cfg,
+                args.out,
+                chunk_size=args.chunk_size,
+                k=args.k,
+                base_head_seq=args.base_head_seq,
+                return_reconstructed=False,
+            )
+            schema = build_canonical_schema(model_cfg, chunk_size=args.chunk_size, k=args.k)
+            out_info = {
+                "format": "teu1",
+                "out": str(args.out.resolve()),
+                "sha256": sha_hex,
+                "bytes": args.out.stat().st_size,
+                "expected_bytes": schema.expected_file_size,
+                "base_head_seq": args.base_head_seq,
+            }
+        print(json.dumps(out_info, indent=2, sort_keys=True))
         return 0
 
     if args.cmd == "stream-run":
@@ -233,6 +271,10 @@ def handle_miner_stream_cmd(
             model_scale=args.scale,
             chunk_size=args.chunk_size,
             k=args.k,
+            update_format=args.update_format,
+            max_update_bytes=args.max_update_bytes,
+            teu2_dtype=args.teu2_dtype,
+            zstd_level=args.zstd_level,
             r2_client=r2_client,
             chain_client=chain_client,
             keypair=kp,
@@ -288,6 +330,9 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--scale", default="35b", choices=["35b", "tiny"])
     p_run.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p_run.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_run.add_argument("--max-update-bytes", type=int, default=DEFAULT_MAX_UPDATE_BYTES)
+    p_run.add_argument("--max-decompressed-bytes", type=int, default=None)
+    p_run.add_argument("--max-total-entries", type=int, default=DEFAULT_MAX_TOTAL_ENTRIES)
     p_run.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
     p_run.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
     p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
@@ -460,6 +505,9 @@ def handle_validator_stream_cmd(
             model_scale=args.scale,
             chunk_size=args.chunk_size,
             k=args.k,
+            max_update_bytes=args.max_update_bytes,
+            max_decompressed_bytes=args.max_decompressed_bytes,
+            max_total_entries=args.max_total_entries,
             netuid=args.netuid,
             mecid=args.mecid,
             channel=args.channel,
@@ -624,7 +672,7 @@ def handle_validator_stream_cmd(
                                     mg.hotkeys,
                                     slots_per_uid=cfg.presigned_slots_per_uid,
                                     ttl_seconds=cfg.presigned_ttl_seconds,
-                                    max_bytes=schema.expected_file_size,
+                                    max_bytes=max(schema.expected_file_size, int(cfg.max_update_bytes)),
                                 )
                                 last_presigned_t = now_m
                             except Exception as exc:  # noqa: BLE001

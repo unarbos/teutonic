@@ -27,15 +27,17 @@ from teutonic_m1.model.init_checkpoint import (
 from teutonic_m1.storage.r2 import canonical_checkpoint_sha256, sha256_file
 from teutonic_m1.stream.config import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_TOTAL_ENTRIES,
+    DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_NORM_CAP_FLOOR,
     DEFAULT_NORM_CAP_RATIO,
     DEFAULT_TOP_K,
 )
 from teutonic_m1.stream.wire import (
     apply_sparse_patch_to_state,
-    apply_teu_to_state,
+    apply_update_to_state,
     build_canonical_schema,
-    compute_tensor_delta_norms,
+    compute_update_tensor_delta_norms,
     float32_to_hex,
     hex_to_float32,
 )
@@ -194,6 +196,9 @@ class FP32MasterState:
         head_hash: str = "",
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         k: int = DEFAULT_TOP_K,
+        max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+        max_decompressed_bytes: Optional[int] = None,
+        max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
         source_checkpoint_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         self.model_config = model_config
@@ -202,6 +207,11 @@ class FP32MasterState:
         self.head_hash = str(head_hash)
         self.chunk_size = int(chunk_size)
         self.k = int(k)
+        self.max_update_bytes = int(max_update_bytes)
+        self.max_decompressed_bytes = (
+            int(max_decompressed_bytes) if max_decompressed_bytes is not None else None
+        )
+        self.max_total_entries = int(max_total_entries)
         self.schema = build_canonical_schema(model_config, chunk_size=chunk_size, k=k)
         self.source_checkpoint_dir = (
             Path(source_checkpoint_dir) if source_checkpoint_dir is not None else None
@@ -220,6 +230,9 @@ class FP32MasterState:
         head_hash: Optional[str] = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         k: int = DEFAULT_TOP_K,
+        max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+        max_decompressed_bytes: Optional[int] = None,
+        max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
         device: str = "cpu",
     ) -> "FP32MasterState":
         root = Path(checkpoint_dir)
@@ -237,6 +250,9 @@ class FP32MasterState:
             head_hash=resolved_hash or "",
             chunk_size=chunk_size,
             k=k,
+            max_update_bytes=max_update_bytes,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_total_entries=max_total_entries,
             source_checkpoint_dir=root,
         )
 
@@ -271,7 +287,13 @@ class FP32MasterState:
         Returns:
             (scales_by_idx, tensor_scales_hex) where both contain ONLY tensors with scale != 1.0.
         """
-        delta_norms = compute_tensor_delta_norms(teu_path, self.model_config)
+        delta_norms = compute_update_tensor_delta_norms(
+            teu_path,
+            self.model_config,
+            max_update_bytes=self.max_update_bytes,
+            max_decompressed_bytes=self.max_decompressed_bytes,
+            max_total_entries=self.max_total_entries,
+        )
         sq_norms = self._ensure_tensor_sq_norms_f64()
         scales_by_idx: dict[int, np.float32] = {}
         scales_hex: dict[str, str] = {}
@@ -329,13 +351,16 @@ class FP32MasterState:
         delta_sq_out: Optional[dict[str, float]] = (
             {} if self._tensor_sq_norms_f64 is not None else None
         )
-        apply_teu_to_state(
+        apply_update_to_state(
             teu_path,
             self.state,
             self.model_config,
             tensor_scales=scales_by_idx,
             delta_sq_out=delta_sq_out,
             patch_out=patch_out if not checkpoint_snap else None,
+            max_update_bytes=self.max_update_bytes,
+            max_decompressed_bytes=self.max_decompressed_bytes,
+            max_total_entries=self.max_total_entries,
         )
         if delta_sq_out is not None and self._tensor_sq_norms_f64 is not None:
             for nm, dsq in delta_sq_out.items():

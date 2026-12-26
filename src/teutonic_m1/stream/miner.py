@@ -37,9 +37,13 @@ from teutonic_m1.model.config import get_config
 from teutonic_m1.model.modeling import LoopedQwenForCausalLM
 from teutonic_m1.stream.config import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
     DEFAULT_MINER_INTERVAL_SECONDS,
+    DEFAULT_TEU2_DTYPE,
+    DEFAULT_TEU2_SCALE_BLOCK,
     DEFAULT_TOP_K,
+    DEFAULT_ZSTD_LEVEL,
 )
 from teutonic_m1.stream.llms import DEFAULT_LLMS_URL, fetch_llms_txt, parse_llms_version
 from teutonic_m1.stream.master import FP32MasterState, is_reset_entry
@@ -48,7 +52,7 @@ from teutonic_m1.stream.r2_stream import (
     unseal_stream_slots,
     upload_teu_via_presigned_url,
 )
-from teutonic_m1.stream.wire import encode_sparse_delta
+from teutonic_m1.stream.wire import encode_sparse_delta, encode_teu2
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,11 @@ class StreamMiner:
         model_scale: str = "35b",
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         k: int = DEFAULT_TOP_K,
+        update_format: str = "teu2",
+        max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+        teu2_dtype: str = DEFAULT_TEU2_DTYPE,
+        zstd_level: int = DEFAULT_ZSTD_LEVEL,
+        teu2_scale_block: int = DEFAULT_TEU2_SCALE_BLOCK,
         r2_client: Optional[StreamR2Client] = None,
         chain_client: Optional[Any] = None,
         keypair: Optional[Any] = None,
@@ -133,6 +142,14 @@ class StreamMiner:
         self.model_config = get_config(self.model_scale)
         self.chunk_size = int(chunk_size)
         self.k = int(k)
+        fmt = str(update_format).strip().lower()
+        if fmt not in ("teu2", "teu1"):
+            raise ValueError(f"Unsupported update_format {update_format!r}; expected 'teu2' or 'teu1'")
+        self.update_format = fmt
+        self.max_update_bytes = int(max_update_bytes)
+        self.teu2_dtype = str(teu2_dtype)
+        self.zstd_level = int(zstd_level)
+        self.teu2_scale_block = int(teu2_scale_block)
         self.r2_client = r2_client
         self.chain_client = chain_client
         self.keypair = keypair
@@ -329,6 +346,7 @@ class StreamMiner:
                 head_hash=ckpt_hash_use,
                 chunk_size=self.chunk_size,
                 k=self.k,
+                max_update_bytes=self.max_update_bytes,
                 device="cpu",
             )
         if last_reset_seq is not None and self._last_reset_seq != last_reset_seq:
@@ -433,6 +451,7 @@ class StreamMiner:
                 head_hash=ckpt_head_hash,
                 chunk_size=self.chunk_size,
                 k=self.k,
+                max_update_bytes=self.max_update_bytes,
                 device="cpu",
             )
 
@@ -562,15 +581,28 @@ class StreamMiner:
             if out_path is not None
             else (self.out_dir / f"delta_base{base_head_seq:08d}_r{self._round_idx:04d}.teu")
         )
-        sha256_hex, reconstructed = encode_sparse_delta(
-            raw_delta,
-            self.model_config,
-            teu_path,
-            chunk_size=self.chunk_size,
-            k=self.k,
-            base_head_seq=base_head_seq,
-            return_reconstructed=True,
-        )
+        if self.update_format == "teu2":
+            sha256_hex, reconstructed = encode_teu2(
+                raw_delta,
+                self.model_config,
+                teu_path,
+                max_update_bytes=self.max_update_bytes,
+                dtype=self.teu2_dtype,
+                zstd_level=self.zstd_level,
+                scale_block=self.teu2_scale_block,
+                base_head_seq=base_head_seq,
+                return_reconstructed=True,
+            )
+        else:
+            sha256_hex, reconstructed = encode_sparse_delta(
+                raw_delta,
+                self.model_config,
+                teu_path,
+                chunk_size=self.chunk_size,
+                k=self.k,
+                base_head_seq=base_head_seq,
+                return_reconstructed=True,
+            )
         assert reconstructed is not None
 
         # Update persistent error feedback: error_feedback = raw_delta - reconstructed_delta

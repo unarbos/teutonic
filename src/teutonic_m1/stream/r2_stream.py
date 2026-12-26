@@ -32,10 +32,13 @@ from teutonic_m1.storage.r2 import (
     download_file_with_resume,
 )
 from teutonic_m1.stream.config import (
+    DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_PRESIGNED_SLOTS_PER_UID,
     DEFAULT_PRESIGNED_TTL_SECONDS,
     EXPECTED_35B_UPDATE_BYTES,
 )
+
+DEFAULT_SUBMISSION_MAX_BYTES = max(EXPECTED_35B_UPDATE_BYTES, DEFAULT_MAX_UPDATE_BYTES)
 
 # Public bucket keys (teutonic-mech1)
 STREAM_PRESIGNED_MANIFEST_KEY = "stream/presigned/manifest.json"
@@ -114,7 +117,7 @@ def build_stream_presigned_manifest(
     *,
     slots_per_uid: int = DEFAULT_PRESIGNED_SLOTS_PER_UID,
     ttl_seconds: int = DEFAULT_PRESIGNED_TTL_SECONDS,
-    max_bytes: int = EXPECTED_35B_UPDATE_BYTES,
+    max_bytes: int = DEFAULT_SUBMISSION_MAX_BYTES,
 ) -> dict[str, Any]:
     """Generate a rolling per-UID SealedBox-encrypted manifest of presigned PUT slots."""
     now = _utc_now()
@@ -204,7 +207,7 @@ class StreamR2Publisher:
         *,
         slots_per_uid: int = DEFAULT_PRESIGNED_SLOTS_PER_UID,
         ttl_seconds: int = DEFAULT_PRESIGNED_TTL_SECONDS,
-        max_bytes: int = EXPECTED_35B_UPDATE_BYTES,
+        max_bytes: int = DEFAULT_SUBMISSION_MAX_BYTES,
     ) -> Optional[dict[str, Any]]:
         if self.public_store is None or self.submissions_store is None:
             return None
@@ -227,7 +230,7 @@ class StreamR2Publisher:
         object_key: str,
         dest_path: Union[str, Path],
         *,
-        max_bytes: int = EXPECTED_35B_UPDATE_BYTES,
+        max_bytes: int = DEFAULT_SUBMISSION_MAX_BYTES,
     ) -> Path:
         if self.submissions_store is None:
             raise RuntimeError("No submissions_store configured to download submission")
