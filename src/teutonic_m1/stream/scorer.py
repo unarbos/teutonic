@@ -202,7 +202,7 @@ class StreamScorerWorker:
         if genesis is None:
             raise RuntimeError("No genesis found in state DB; run stream-init-genesis first.")
         # Start from the latest local checkpoint <= (next_unscored_seq - 1) if available
-        nxt = self.db.next_unscored_update_for_gpu(self.gpu_id, self.num_scorers)
+        nxt = self.db.next_unscored_for_gpu(self.gpu_id, self.num_scorers)
         max_ckpt_seq = (int(nxt["seq"]) - 1) if nxt is not None else self.db.get_head_seq()
         last_ckpt_seq = self.db.get_meta_int("last_checkpoint_seq", 0)
         if last_ckpt_seq > 0 and last_ckpt_seq <= max_ckpt_seq:
