@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import fcntl
+import gc
 import hashlib
 import inspect
 import json
@@ -505,6 +506,9 @@ class StreamScorerWorker:
     def _seek_master_to(self, target_seq: int) -> None:
         """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
         target_seq = int(target_seq)
+        if self.master is None:
+            # Previous checkpoint reload failed after the old master was released; retry it.
+            self.master = self._init_master(device=self._master_device, max_seq=target_seq)
         if self.master.head_seq == target_seq:
             return
 
@@ -544,6 +548,14 @@ class StreamScorerWorker:
             self.master.head_seq,
         )
         self._patch_cache.clear()
+        # Drop the live fp32 master BEFORE loading the checkpoint. Evaluating the RHS first
+        # would keep the old ~140 GB fp32 master alive while the new one is materialized,
+        # which OOMs a B300 that also holds the bf16 eval copy (seen after the first
+        # hourly checkpoint, seq 24).
+        self.master = None  # type: ignore[assignment]
+        gc.collect()
+        if str(self._master_device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         self.master = self._init_master(device=self._master_device, max_seq=target_seq)
         if self.master.head_seq < target_seq:
             self._seek_master_to(target_seq)
