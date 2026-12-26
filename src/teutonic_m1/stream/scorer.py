@@ -81,6 +81,15 @@ class _CachedSeqPatch:
     patch: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
+@dataclasses.dataclass
+class _CachedPairPatch:
+    low_seq: int
+    high_seq: int
+    low_hash: str
+    high_hash: str
+    patch: dict[str, tuple[Optional[np.ndarray], np.ndarray, np.ndarray]]
+
+
 class StreamLossEvaluator(Protocol):
     """Protocol for pluggable loss evaluation backends (default: Direct PyTorch)."""
 
@@ -253,6 +262,10 @@ class StreamScorerWorker:
         self._max_patch_cache_bytes = max(0, int(cfg.scorer_patch_cache_max_bytes))
         self._patch_cache_bytes: dict[int, int] = {}
         self._patch_cache_total_bytes: int = 0
+        # Collapsed dense patch for the active (king_seq, target_seq) pair so stepping
+        # back and forth across many stacked dense fragment updates never thrashes cache.
+        self._pair_patch: Optional[_CachedPairPatch] = None
+        self._max_pair_patch_bytes: int = max(self._max_patch_cache_bytes, 128 * 1024 * 1024 * 1024)
 
         # Cached chain head block to keep should_preempt() sub-millisecond
         self._cached_block: Optional[int] = None
@@ -505,7 +518,13 @@ class StreamScorerWorker:
             del self._patch_cache[oldest_seq]
             self._patch_cache_total_bytes -= self._patch_cache_bytes.pop(oldest_seq, 0)
 
-    def _apply_single_update_with_cache(self, entry: Mapping[str, Any]) -> None:
+    def _apply_single_update_with_cache(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        store_in_cache: bool = True,
+        want_patch: bool = False,
+    ) -> Optional[dict[str, tuple[Optional[np.ndarray], np.ndarray, np.ndarray]]]:
         seq = int(entry["seq"])
         if seq != self.master.head_seq + 1:
             raise HashChainError(
@@ -532,7 +551,7 @@ class StreamScorerWorker:
                 new_head_seq=seq,
                 new_head_hash=expected_hash,
             )
-            return
+            return cached.patch if want_patch else None
 
         teu_path = self._resolve_teu_path(entry)
         update_sha = str(entry["update_sha256"]).lower()
@@ -542,9 +561,8 @@ class StreamScorerWorker:
                 f"SHA-256 mismatch for seq={seq} ({teu_path}): {actual_sha} != {update_sha}"
             )
         scales_hex = entry.get("tensor_scales_hex") or {}
-        patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = (
-            {} if (not snap and self._max_patch_cache > 0) else None
-        )
+        need_patch = (not snap) and (want_patch or (store_in_cache and self._max_patch_cache > 0))
+        patch_out: Optional[dict[str, tuple[Any, np.ndarray, np.ndarray]]] = {} if need_patch else None
         _, new_hash = self.master.apply_update(
             teu_path,
             update_sha,
@@ -556,7 +574,7 @@ class StreamScorerWorker:
             raise HashChainError(
                 f"head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
             )
-        if patch_out is not None:
+        if patch_out is not None and store_in_cache:
             self._store_patch(
                 _CachedSeqPatch(
                     seq=seq,
@@ -565,6 +583,7 @@ class StreamScorerWorker:
                     patch=patch_out,
                 )
             )
+        return patch_out if want_patch else None
 
     def _seek_master_to(self, target_seq: int) -> None:
         """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
@@ -580,9 +599,40 @@ class StreamScorerWorker:
         if self.master.head_seq == target_seq:
             return
 
+        # Fast path: single-shot collapsed dense pair patch for (king_seq <-> target_seq)
+        pair = self._pair_patch
+        if pair is not None:
+            if (
+                self.master.head_seq == pair.low_seq
+                and target_seq == pair.high_seq
+                and self.master.head_hash == pair.low_hash
+            ):
+                self.master.step_with_cached_patch(
+                    pair.patch,
+                    direction="forward",
+                    new_head_seq=pair.high_seq,
+                    new_head_hash=pair.high_hash,
+                )
+                return
+            if (
+                self.master.head_seq == pair.high_seq
+                and target_seq == pair.low_seq
+                and self.master.head_hash == pair.high_hash
+            ):
+                self.master.step_with_cached_patch(
+                    pair.patch,
+                    direction="backward",
+                    new_head_seq=pair.low_seq,
+                    new_head_hash=pair.low_hash,
+                )
+                return
+
         if target_seq > self.master.head_seq:
             if last_reset_seq > 0 and self.master.head_seq < last_reset_seq <= target_seq:
                 self._patch_cache.clear()
+                self._patch_cache_bytes.clear()
+                self._patch_cache_total_bytes = 0
+                self._pair_patch = None
                 self.master = None  # type: ignore[assignment]
                 gc.collect()
                 if str(self._master_device).startswith("cuda") and torch.cuda.is_available():
@@ -591,8 +641,55 @@ class StreamScorerWorker:
                 if self.master.head_seq == target_seq:
                     return
             inter = self.db.list_updates(after_seq=self.master.head_seq, up_to_seq=target_seq)
-            for u in inter:
-                self._apply_single_update_with_cache(u)
+            start_seq = self.master.head_seq
+            start_hash = self.master.head_hash
+            if len(inter) >= 2 and self._max_patch_cache > 0:
+                self._pair_patch = None
+                collapsed: dict[str, tuple[Optional[np.ndarray], np.ndarray, np.ndarray]] = {}
+                collapsed_bytes = 0
+                can_collapse = True
+                for u in inter:
+                    if bool(u.get("checkpoint_snap", False)):
+                        can_collapse = False
+                        collapsed.clear()
+                        collapsed_bytes = 0
+                    step_patch = self._apply_single_update_with_cache(
+                        u,
+                        store_in_cache=not can_collapse,
+                        want_patch=can_collapse,
+                    )
+                    if can_collapse:
+                        if step_patch is None:
+                            can_collapse = False
+                            collapsed.clear()
+                            collapsed_bytes = 0
+                        else:
+                            for pname, (ppos, pold, pnew) in step_patch.items():
+                                if ppos is not None:
+                                    can_collapse = False
+                                    collapsed.clear()
+                                    collapsed_bytes = 0
+                                    break
+                                if pname in collapsed:
+                                    collapsed[pname] = (None, collapsed[pname][1], pnew)
+                                else:
+                                    collapsed[pname] = (None, pold, pnew)
+                                    collapsed_bytes += pold.nbytes + pnew.nbytes
+                            if collapsed_bytes > self._max_pair_patch_bytes:
+                                can_collapse = False
+                                collapsed.clear()
+                                collapsed_bytes = 0
+                if can_collapse and collapsed:
+                    self._pair_patch = _CachedPairPatch(
+                        low_seq=start_seq,
+                        high_seq=self.master.head_seq,
+                        low_hash=start_hash,
+                        high_hash=self.master.head_hash,
+                        patch=collapsed,
+                    )
+            else:
+                for u in inter:
+                    self._apply_single_update_with_cache(u)
             if self.master.head_seq != target_seq:
                 raise HashChainError(
                     f"Failed to advance master to seq={target_seq} (reached {self.master.head_seq})"
@@ -627,6 +724,7 @@ class StreamScorerWorker:
         self._patch_cache.clear()
         self._patch_cache_bytes.clear()
         self._patch_cache_total_bytes = 0
+        self._pair_patch = None
         # Drop the live fp32 master BEFORE loading the checkpoint. Evaluating the RHS first
         # would keep the old ~140 GB fp32 master alive while the new one is materialized,
         # which OOMs a B300 that also holds the bf16 eval copy (seen after the first

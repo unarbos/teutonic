@@ -638,3 +638,28 @@ class FP32MasterState:
                         f"reset head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
                     )
                 applied += 1
+                continue
+
+            teu_path = Path(resolve_teu_path(entry))
+            update_sha = str(entry["update_sha256"]).lower()
+            if verify_sha256:
+                actual_sha = sha256_file(teu_path)
+                if actual_sha != update_sha:
+                    raise HashChainError(
+                        f"SHA-256 mismatch for seq={seq} ({teu_path}): {actual_sha} != {update_sha}"
+                    )
+            scales_hex = entry.get("tensor_scales_hex") or {}
+            snap = bool(entry.get("checkpoint_snap", False))
+            _, new_hash = self.apply_update(
+                teu_path,
+                update_sha,
+                recorded_tensor_scales_hex=scales_hex,
+                checkpoint_snap=snap,
+            )
+            expected_hash = str(entry["head_hash"])
+            if new_hash != expected_hash:
+                raise HashChainError(
+                    f"head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
+                )
+            applied += 1
+        return applied
