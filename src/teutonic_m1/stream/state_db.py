@@ -391,7 +391,11 @@ class StreamStateDB:
                 raise
 
     def resolve_king_for_seq(self, seq: int) -> Optional[int]:
-        """Return the fixed comparison model K_seq for update seq, or None if seq-1 has no crown verdict yet."""
+        """Return the latest crowned king K < seq (or last reset/genesis if none crowned yet).
+
+        Resolving directly against the latest crowned king < seq lets all GPUs score
+        unscored heads in parallel instead of serializing behind seq - 1.
+        """
         s = int(seq)
         if s <= 0:
             return 0
@@ -403,13 +407,11 @@ class StreamStateDB:
             last_reset = int(reset_row["seq"]) if reset_row is not None else 0
             if s == last_reset + 1:
                 return last_reset
-            prev = self._conn.execute(
-                "SELECT king_seq, crowned FROM stream_scores WHERE seq = ?",
-                (s - 1,),
+            row = self._conn.execute(
+                "SELECT seq FROM stream_scores WHERE seq > ? AND seq < ? AND crowned = 1 ORDER BY seq DESC LIMIT 1",
+                (last_reset, s),
             ).fetchone()
-            if prev is None or prev["king_seq"] is None or prev["crowned"] is None:
-                return None
-            return (s - 1) if int(prev["crowned"]) else int(prev["king_seq"])
+            return int(row["seq"]) if row is not None else last_reset
 
     def get_current_king_seq(self) -> int:
         """Return the current stream-level king seq (genesis/last_reset if no crowned update after it)."""
@@ -1540,23 +1542,35 @@ class StreamStateDB:
             try:
                 self._ensure_slot_table()
                 last_reset = self.get_last_reset_seq() or 0
-                params: list[Any] = [int(last_reset)]
+                base_params: list[Any] = [int(last_reset)]
                 ready_sql = ""
                 if max_block_number is not None:
                     ready_sql = " AND u.block_number <= ?"
-                    params.append(int(max_block_number))
-                params.append(int(last_reset) + 1)
-                params.append(n)
-                rows = self._conn.execute(
+                    base_params.append(int(max_block_number))
+                # 1. Prioritize unscored ready updates in FIFO order (oldest unscored first)
+                #    so all GPUs clear any first-score backlog in parallel.
+                unscored_rows = self._conn.execute(
                     "SELECT u.seq FROM stream_updates u"
-                    " LEFT JOIN stream_scores prev ON prev.seq = u.seq - 1"
+                    " LEFT JOIN stream_scores s ON s.seq = u.seq"
                     " WHERE COALESCE(u.entry_type, 'update') = 'update'"
                     " AND u.seq > ?" + ready_sql +
-                    " AND (u.seq = ? OR (prev.king_seq IS NOT NULL AND prev.crowned IS NOT NULL))"
-                    " ORDER BY u.seq DESC LIMIT ?",
-                    tuple(params),
+                    " AND s.seq IS NULL"
+                    " ORDER BY u.seq ASC LIMIT ?",
+                    tuple(base_params + [n]),
                 ).fetchall()
-                target = [int(r["seq"]) for r in rows]
+                target = [int(r["seq"]) for r in unscored_rows]
+                # 2. Fill remaining slots with the most recent scored updates (pure FIFO).
+                rem = n - len(target)
+                if rem > 0:
+                    scored_rows = self._conn.execute(
+                        "SELECT u.seq FROM stream_updates u"
+                        " JOIN stream_scores s ON s.seq = u.seq"
+                        " WHERE COALESCE(u.entry_type, 'update') = 'update'"
+                        " AND u.seq > ?" + ready_sql +
+                        " ORDER BY u.seq DESC LIMIT ?",
+                        tuple(base_params + [rem]),
+                    ).fetchall()
+                    target.extend(int(r["seq"]) for r in scored_rows)
                 target_set = set(target)
                 slots = {
                     int(r["gpu_id"]): int(r["seq"])
@@ -2355,3 +2369,4 @@ class StreamStateDB:
                 "SELECT seq, reason, voided_at_utc FROM stream_voids ORDER BY seq ASC"
             ).fetchall()
             return {int(r["seq"]): dict(r) for r in rows}
+
