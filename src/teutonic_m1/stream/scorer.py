@@ -350,6 +350,20 @@ class StreamScorerWorker:
                     max_total_entries=self.cfg.max_total_entries,
                     device=device,
                 )
+        last_reset_seq = self.db.get_last_reset_seq() or 0
+        if last_reset_seq > 0 and last_reset_seq <= max_ckpt_seq:
+            reset_dir = self.cfg.checkpoints_dir / f"seq_{last_reset_seq:08d}"
+            u_reset = self.db.get_update(last_reset_seq)
+            if u_reset is not None and reset_dir.is_dir():
+                return FP32MasterState.from_checkpoint(
+                    reset_dir,
+                    self.model_config,
+                    head_seq=last_reset_seq,
+                    head_hash=str(u_reset["head_hash"]),
+                    chunk_size=self.cfg.chunk_size,
+                    k=self.cfg.k,
+                    device=device,
+                )
         ckpt_dir = self.db.get_meta("genesis_local_dir") or str(
             self.cfg.checkpoints_dir / "seq_00000000"
         )
@@ -536,6 +550,11 @@ class StreamScorerWorker:
     def _seek_master_to(self, target_seq: int) -> None:
         """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
         target_seq = int(target_seq)
+        last_reset_seq = self.db.get_last_reset_seq() or 0
+        if last_reset_seq > 0 and target_seq < last_reset_seq:
+            raise HashChainError(
+                f"Refusing to seek master back across reset seq={last_reset_seq} to target_seq={target_seq}"
+            )
         if self.master is None:
             # Previous checkpoint reload failed after the old master was released; retry it.
             self.master = self._init_master(device=self._master_device, max_seq=target_seq)
@@ -543,6 +562,15 @@ class StreamScorerWorker:
             return
 
         if target_seq > self.master.head_seq:
+            if last_reset_seq > 0 and self.master.head_seq < last_reset_seq <= target_seq:
+                self._patch_cache.clear()
+                self.master = None  # type: ignore[assignment]
+                gc.collect()
+                if str(self._master_device).startswith("cuda") and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.master = self._init_master(device=self._master_device, max_seq=target_seq)
+                if self.master.head_seq == target_seq:
+                    return
             inter = self.db.list_updates(after_seq=self.master.head_seq, up_to_seq=target_seq)
             for u in inter:
                 self._apply_single_update_with_cache(u)
@@ -653,6 +681,17 @@ class StreamScorerWorker:
         prefetch_next: bool = False,
     ) -> Optional[dict[str, Any]]:
         target_seq = int(update["seq"])
+        king_seq: Optional[int] = None
+        if int(batch_idx) > 0:
+            existing = self.db.get_score(target_seq)
+            if existing is not None and existing.get("king_seq") is not None:
+                king_seq = int(existing["king_seq"])
+        if king_seq is None:
+            king_seq = self.db.resolve_king_for_seq(target_seq)
+        if king_seq is None:
+            self.db.release_score_claim(target_seq, batch_idx, gpu_id=self.gpu_id)
+            return None
+
         seed_info = seed_info_override or self._get_seed_block_hash(update, batch_idx=batch_idx)
         if seed_info is None:
             self.db.release_score_claim(target_seq, batch_idx, gpu_id=self.gpu_id)
@@ -662,8 +701,8 @@ class StreamScorerWorker:
         preempt_cb: Optional[Callable[[], bool]] = self._should_preempt if preemptible else None
         t0 = time.monotonic()
 
-        # 1. Position master at head_{seq-1}
-        self._seek_master_to(target_seq - 1)
+        # 1. Position master at king K_i (usually target_seq - 1; backward sparse patches otherwise)
+        self._seek_master_to(king_seq)
         if preempt_cb is not None and preempt_cb():
             raise PreemptedError("Preempted before sampling")
 
@@ -686,14 +725,14 @@ class StreamScorerWorker:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[scorer gpu=%d] prefetch start failed: %s", self.gpu_id, exc)
 
-        # 3. Evaluate head_{seq-1}
+        # 3. Evaluate king K_i
         self.evaluator.sync_from_fp32(self.master.state)
         loss_before, per_seq_before, total_tokens = self._eval_with_optional_preempt(
             token_seqs, preempt_cb
         )
 
-        # 4. Step master forward to head_seq (using cached patch or .teu replay)
-        self._apply_single_update_with_cache(update)
+        # 4. Step master forward from king K_i to head_seq (using cached patches or .teu replay)
+        self._seek_master_to(target_seq)
         if preempt_cb is not None and preempt_cb():
             raise PreemptedError("Preempted before loss_after eval")
 
@@ -710,6 +749,7 @@ class StreamScorerWorker:
             se = float(np.std(np.asarray(diffs, dtype=np.float64), ddof=1) / math.sqrt(len(diffs)))
         else:
             se = 0.0
+        crowned = bool(delta_loss > 0.0)
 
         batch_rec, agg_rec = self.db.record_score_batch(
             seq=target_seq,
@@ -729,6 +769,8 @@ class StreamScorerWorker:
             per_seq_before=per_seq_before,
             per_seq_after=per_seq_after,
             eval_seconds=eval_seconds,
+            king_seq=king_seq,
+            crowned=crowned,
         )
 
         self.last_scored_seq = max(self.last_scored_seq, target_seq)
@@ -741,15 +783,19 @@ class StreamScorerWorker:
         self._publish_logs(batch_rec)
 
         logger.info(
-            "[scorer gpu=%d] seq=%d batch=%d uid=%d batch_delta=%+.6f agg_delta=%+.6f "
-            "(agg_se=%.6f n_seqs=%d batches=%d) in %.1fs",
+            "[scorer gpu=%d] seq=%d vs king=%d batch=%d uid=%d crowned=%s "
+            "batch_delta=%+.6f agg_delta=%+.6f agg_se=%.6f credit=%.6f "
+            "(n_seqs=%d batches=%d) in %.1fs",
             self.gpu_id,
             target_seq,
+            king_seq,
             batch_idx,
             int(update["uid"]),
+            agg_rec["crowned"],
             delta_loss,
             float(agg_rec["delta_loss"]),
             float(agg_rec["se"]),
+            float(agg_rec["credit"]),
             int(agg_rec["n_seqs"]),
             int(agg_rec["eval_batches"]),
             eval_seconds,

@@ -2,6 +2,16 @@
 
 All timestamps in UTC. Miners and autonomous agents should also monitor `https://teutonic.ai/llms.txt` (`llms_version`) before every round.
 
+## 2026-12-26 (continued)
+
+- **King-based scoring & `stream_voids`:**
+  - Replaced parent-only scoring with king-based scoring: every head `i` is evaluated against its fixed comparison model `K_i` (the current king, starting at genesis or `last_reset_seq`), with `delta_i = loss(K_i) - loss(head_i)`.
+  - Crown verdict is decided deterministically on batch 0 (`crowned = delta_0 > 0`), setting `K_{i+1} = i` if crowned else `K_i`. Refinement batches keep evaluating against `K_i` without flipping `crowned`.
+  - FIFO slots admit update `i` as soon as `i - 1` has its batch-0 verdict, keeping all 8 GPUs busy with zero idle wait. Scorers step back to `K_i` via cached sparse undo patches and never step back across a head reset.
+  - Pay credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`, decayed by `2^(-(N - n_i) / H_u)`. Negation and duplicate attacks earn ~0 credit.
+  - Migrated legacy parent-scored rows (seqs 1..34) with `king_seq = seq - 1` and `crowned = (batch0_delta > 0)`, preserving seq 28 in `stream_voids` (`exact negation of seq 27`) as a harmless backstop.
+  - Exposed `stream.king_seq` and per-update `king_seq`, `crowned`, `credit` in `mech1-dashboard.json` and `stream/scores.jsonl`; updated `llms.txt` and `ASYNC_STREAM_SPEC.md`.
+
 ## Pending / Upcoming
 
 - **Head reset (`type: "reset"` log entries) & auto-generated `llms.txt` (ready on `head-reset`, deploying on next validator restart):**

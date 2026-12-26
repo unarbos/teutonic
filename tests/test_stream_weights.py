@@ -10,6 +10,7 @@ import pytest
 
 from teutonic_m1.stream.weights import (
     applied_update_ordinal,
+    compute_update_credit,
     pay_half_life_from_burn,
     resolve_pay_half_life_updates,
     SingleSignerError,
@@ -28,19 +29,19 @@ def _iso(ts: float) -> str:
     )
 
 
-def test_decaying_sum_half_life_in_updates_and_negatives() -> None:
+def test_decaying_sum_half_life_in_updates_and_credit_rule() -> None:
     h_u = 6.0
 
     rows = [
-        # Miner A: +0.10 at the head (seq 12), +0.20 exactly 1 half-life (6 updates) earlier -> 0.10 + 0.10 = 0.20
-        {"seq": 12, "hotkey": "hkA", "delta_loss": 0.10, "commit_timestamp_utc": _iso(1_800_000_000.0)},
-        {"seq": 6, "hotkey": "hkA", "delta_loss": 0.20, "commit_timestamp_utc": _iso(1_700_000_000.0)},
-        # Miner B: +0.10 and -0.05 at the head -> 0.05
-        {"seq": 12, "hotkey": "hkB", "delta_loss": 0.10, "commit_timestamp_utc": _iso(1_800_000_000.0)},
-        {"seq": 11, "hotkey": "hkB", "delta_loss": -0.05, "commit_timestamp_utc": _iso(1_800_000_000.0)},
-        # Miner C: +0.02 and -0.10 -> -0.08 (floored to 0)
-        {"seq": 10, "hotkey": "hkC", "delta_loss": 0.02, "commit_timestamp_utc": _iso(1_800_000_000.0)},
-        {"seq": 9, "hotkey": "hkC", "delta_loss": -0.10, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        # Miner A: +0.10 (se=0.01 -> credit=0.08) at seq 12, +0.20 (se=0 -> credit=0.20) 1 half-life earlier -> 0.08 + 0.10 = 0.18
+        {"seq": 12, "hotkey": "hkA", "delta_loss": 0.10, "se": 0.01, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        {"seq": 6, "hotkey": "hkA", "delta_loss": 0.20, "se": 0.0, "commit_timestamp_utc": _iso(1_700_000_000.0)},
+        # Miner B: +0.10 (se=0 -> credit=0.10) and -0.05 (credit=0) -> 0.10
+        {"seq": 12, "hotkey": "hkB", "delta_loss": 0.10, "se": 0.0, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        {"seq": 11, "hotkey": "hkB", "delta_loss": -0.05, "se": 0.0, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        # Miner C: +0.02 with se=0.015 -> delta - 2*se = -0.01 -> credit=0; and -0.10 -> credit=0
+        {"seq": 10, "hotkey": "hkC", "delta_loss": 0.02, "se": 0.015, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        {"seq": 9, "hotkey": "hkC", "delta_loss": -0.10, "se": 0.0, "commit_timestamp_utc": _iso(1_800_000_000.0)},
     ]
     hk_to_uid = {"hkA": 1, "hkB": 2, "hkC": 3}
 
@@ -48,14 +49,29 @@ def test_decaying_sum_half_life_in_updates_and_negatives() -> None:
         rows, hk_to_uid, head_seq=12, pay_half_life_updates=h_u
     )
 
-    assert math.isclose(decayed["hkA"], 0.20, rel_tol=1e-9)
-    # hkB's -0.05 is one update old: -0.05 * 2^(-1/6)
-    assert math.isclose(decayed["hkB"], 0.10 - 0.05 * 2 ** (-1 / 6), rel_tol=1e-9)
-    assert decayed["hkC"] < 0.0
+    assert math.isclose(compute_update_credit(0.10, 0.01), 0.08, rel_tol=1e-12)
+    assert compute_update_credit(0.02, 0.015) == 0.0
+    assert math.isclose(decayed["hkA"], 0.18, rel_tol=1e-9)
+    assert math.isclose(decayed["hkB"], 0.10, rel_tol=1e-9)
+    assert decayed["hkC"] == 0.0
     assert 3 not in norm
     assert math.isclose(sum(norm.values()), 1.0, rel_tol=1e-12)
     assert set(dests) == {1, 2}
     assert sum(weights_u16) == 65535
+
+
+def test_voided_seqs_excluded_from_pay() -> None:
+    rows = [
+        {"seq": 26, "hotkey": "hkGood", "delta_loss": 0.12, "se": 0.003, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+        {"seq": 28, "hotkey": "hkExploit", "delta_loss": 0.43, "se": 0.01, "commit_timestamp_utc": _iso(1_800_000_000.0)},
+    ]
+    hk_to_uid = {"hkGood": 273, "hkExploit": 1251}
+    decayed, norm, dests, _ = compute_stream_weights(
+        rows, hk_to_uid, head_seq=28, voided_seqs={28}
+    )
+    assert "hkExploit" not in decayed
+    assert 1251 not in norm
+    assert dests == [273]
 
 
 def test_pay_decay_ignores_wall_clock_and_default_is_50() -> None:

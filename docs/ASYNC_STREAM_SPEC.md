@@ -379,6 +379,14 @@ To eliminate idle GPU cycles and drive down evaluation standard error (`se`) on 
 
 ## 8. Scoring Rule & Weight Setting
 
+> **Live protocol update (2026-12-26 — King-Based Scoring):**
+> Each applied update `i` is evaluated against a fixed comparison model `K_i` (the current **king**, starting at genesis `0` or `last_reset_seq`) rather than unconditionally against `head_{i-1}`:
+> - **Paired loss delta:** `delta_i = loss(K_i) - loss(head_i)` on the same block-hash-seeded batch of real tokens.
+> - **Crown rule (batch 0):** On `batch_idx = 0`, if `delta_i > 0`, head `i` is crowned (`crowned = true`) and becomes `K_{i+1} = i`; otherwise `crowned = false` and `K_{i+1} = K_i`. Subsequent refinement batches (`batch_idx >= 1`) continue refining against the same `K_i` and never flip `crowned`.
+> - **FIFO slot eligibility:** Update `i` becomes eligible for a FIFO scorer slot as soon as `i - 1` has its batch-0 crown verdict (or immediately if `i = last_reset_seq + 1`), so GPUs keep refining their current slots with zero idle time. Scorers never step back across a head reset.
+> - **Pay credit & decay:** `credit_i = max(0, mean_delta_i - 2 * SE_i)`. Miner score `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)`, with `H_u` derived live from `Commitments.CommitBurnConfig`. Persisted `stream_voids` exclude voided seqs from pay. Legacy parent-scored rows prior to cutover are backfilled with `king_seq = seq - 1` and `crowned = (batch0_delta > 0)`.
+
+
 Module: `src/teutonic_m1/stream/weights.py`
 
 ### 8.1 Decaying Sum Formula

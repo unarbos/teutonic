@@ -14,7 +14,11 @@ from teutonic_m1.model.config import get_config
 from teutonic_m1.stream.config import StreamConfig
 from teutonic_m1.stream.master import is_reset_entry
 from teutonic_m1.stream.state_db import StreamStateDB
-from teutonic_m1.stream.weights import compute_stream_weights, resolve_pay_half_life_updates
+from teutonic_m1.stream.weights import (
+    compute_stream_weights,
+    compute_update_credit,
+    resolve_pay_half_life_updates,
+)
 from teutonic_m1.stream.wire import build_canonical_schema
 
 STREAM_DASHBOARD_SCHEMA_VERSION = 3
@@ -163,6 +167,9 @@ def build_stream_dashboard(
                     "checkpoint_sha256": u.get("checkpoint_sha256"),
                     "delta_loss": None,
                     "se": None,
+                    "king_seq": seq,
+                    "crowned": True,
+                    "credit": None,
                     "loss_before": None,
                     "loss_after": None,
                     "norm_capped_count": 0,
@@ -186,6 +193,13 @@ def build_stream_dashboard(
                 "void_reason": void_info["reason"] if void_info is not None else None,
                 "delta_loss": float(sc["delta_loss"]) if sc is not None else None,
                 "se": float(sc["se"]) if sc is not None else None,
+                "king_seq": int(sc["king_seq"]) if (sc is not None and sc.get("king_seq") is not None) else None,
+                "crowned": bool(sc["crowned"]) if (sc is not None and sc.get("crowned") is not None) else None,
+                "credit": (
+                    0.0
+                    if void_info is not None
+                    else (compute_update_credit(sc["delta_loss"], sc["se"]) if sc is not None else None)
+                ),
                 "loss_before": float(sc["loss_before"]) if sc is not None else None,
                 "loss_after": float(sc["loss_after"]) if sc is not None else None,
                 "eval_samples": int(sc["n_seqs"]) if sc is not None else 0,
@@ -226,6 +240,7 @@ def build_stream_dashboard(
         "stream": {
             "head_seq": head_seq,
             "head_hash": head_hash,
+            "king_seq": int(db.get_current_king_seq()) if hasattr(db, "get_current_king_seq") else head_seq,
             "updates_applied": head_seq,
             "updates_rejected": updates_rejected,
             "updates_skipped": updates_skipped,

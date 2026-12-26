@@ -282,6 +282,20 @@ def test_mid_batch_preemption_yields_to_incoming_update(tmp_path: Path) -> None:
             eval_dtype=torch.float32,
         )
         assert w0.score_next_once()["seq"] == 1
+        # Score seq 2's batch 0 on gpu 1 so seq 3 will have a resolved king when injected
+        w1 = StreamScorerWorker(
+            cfg,
+            db,
+            gpu_id=1,
+            num_scorers=2,
+            tokenizer=tokenizer,
+            offline=True,
+            offline_texts=offline_texts,
+            device="cpu",
+            eval_dtype=torch.float32,
+        )
+        assert w1.score_next_once()["seq"] == 2
+        w1.close()
         # FIFO slot: gpu 0 keeps evaluating its own slotted update batch after batch
         assert w0.score_next_once()["seq"] == 1
 
@@ -383,9 +397,7 @@ def test_additive_backfill_existing_stream_scores(tmp_path: Path) -> None:
 def test_fifo_slots_evict_oldest_and_dashboard_marks_slots(tmp_path: Path) -> None:
     cfg, db, tokenizer, offline_texts, _ = _setup_tiny_stream(tmp_path, n_updates=3)
     try:
-        # 2 slots and 3 applied updates: the slots hold the 2 most recent (seq 2 and 3).
-        slots = db.sync_scorer_slots(2)
-        assert sorted(slots.values()) == [2, 3]
+        # Under king-based scoring, seq i becomes slot-eligible once seq i-1 has its batch-0 verdict.
         workers = [
             StreamScorerWorker(
                 cfg, db, gpu_id=g, num_scorers=2, tokenizer=tokenizer,
@@ -393,6 +405,12 @@ def test_fifo_slots_evict_oldest_and_dashboard_marks_slots(tmp_path: Path) -> No
             )
             for g in (0, 1)
         ]
+        # Score seq 1 batch 0 -> unlocks seq 2; score seq 2 batch 0 -> unlocks seq 3 (evicts seq 1)
+        assert workers[0].score_next_once()["seq"] == 1
+        assert workers[1].score_next_once()["seq"] == 2
+        # 2 slots and 3 king-eligible updates: the slots hold the 2 most recent (seq 2 and 3).
+        slots = db.sync_scorer_slots(2)
+        assert sorted(slots.values()) == [2, 3]
         seqs: list[tuple[int, int]] = []
         for _ in range(3):
             for w in workers:

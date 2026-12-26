@@ -119,6 +119,15 @@ def resolve_pay_half_life_updates(
     return float(DEFAULT_PAY_HALF_LIFE_UPDATES), "default"
 
 
+def compute_update_credit(delta_loss: float, se: float = 0.0) -> float:
+    """Pay credit for a single update under king-based scoring: max(0, mean_delta - 2 * SE)."""
+    d = float(delta_loss)
+    s = float(se)
+    if not (math.isfinite(d) and math.isfinite(s)):
+        return 0.0
+    return max(0.0, d - 2.0 * max(0.0, s))
+
+
 def applied_update_ordinal(seq: int, reset_seqs: Sequence[int] = ()) -> int:
     """Number of applied updates with log seq <= seq.
 
@@ -140,13 +149,14 @@ def compute_decayed_scores(
     voided_seqs: Optional[Collection[int]] = None,
     now_ts: Optional[float] = None,  # accepted for compatibility; pay no longer depends on wall-clock time
 ) -> dict[str, float]:
-    """Compute decaying-sum score S_m = sum(delta_i * 2^-(N - n_i)/H_u) per hotkey.
+    """Compute decaying-sum score S_m = sum(credit_i * 2^-(N - n_i)/H_u) per hotkey.
 
+    - credit_i = max(0, mean_delta_i - 2 * SE_i) against update i's king K_i.
     - N is the count of applied updates at the current head (head_seq minus
       reset entries at or before it); n_i is the same count at update i's seq.
     - If head_seq is None, the highest scored seq is used as the head.
     - Sum, not average (Sybil-invariant).
-    - Negative delta_i reduce S_m.
+    - Non-improving updates earn 0 credit.
     - Deregistered hotkeys are ignored when registered_hotkeys is provided.
     """
     del now_ts
@@ -168,7 +178,8 @@ def compute_decayed_scores(
         if registered_hotkeys is not None and hk not in registered_hotkeys:
             continue
         delta = float(row["delta_loss"])
-        if not math.isfinite(delta):
+        se = float(row.get("se", 0.0) or 0.0)
+        if not math.isfinite(delta) or not math.isfinite(se):
             continue
         seq_i = int(row["seq"])
         if seq_i in voided_set or seq_i > head:
@@ -176,8 +187,9 @@ def compute_decayed_scores(
         age = float(max(0, n_now - applied_update_ordinal(seq_i, resets)))
         if max_age is not None and age > max_age:
             continue
+        credit = compute_update_credit(delta, se)
         decay = math.pow(2.0, -age / h_u)
-        scores[hk] = scores.get(hk, 0.0) + delta * decay
+        scores[hk] = scores.get(hk, 0.0) + credit * decay
 
     return scores
 

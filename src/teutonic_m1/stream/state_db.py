@@ -16,6 +16,14 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 
+def _compute_credit(delta_loss: float, se: float = 0.0) -> float:
+    d = float(delta_loss)
+    s = float(se)
+    if not (math.isfinite(d) and math.isfinite(s)):
+        return 0.0
+    return max(0.0, d - 2.0 * max(0.0, s))
+
+
 def _utc_now() -> str:
     return (
         _dt.datetime.now(_dt.timezone.utc)
@@ -108,7 +116,9 @@ CREATE TABLE IF NOT EXISTS stream_scores (
     se REAL NOT NULL,
     per_seq_json TEXT NOT NULL,
     eval_seconds REAL NOT NULL,
-    scored_at_utc TEXT NOT NULL
+    scored_at_utc TEXT NOT NULL,
+    king_seq INTEGER,
+    crowned INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_scores_hotkey
@@ -132,6 +142,8 @@ CREATE TABLE IF NOT EXISTS stream_score_batches (
     per_seq_json TEXT NOT NULL,
     eval_seconds REAL NOT NULL,
     scored_at_utc TEXT NOT NULL,
+    king_seq INTEGER,
+    crowned INTEGER,
     PRIMARY KEY (seq, batch_idx)
 );
 
@@ -229,6 +241,87 @@ class StreamStateDB:
                 """
             )
             self._ensure_reset_columns()
+            self._ensure_king_columns()
+
+    def _ensure_king_columns(self) -> None:
+        """Add king_seq/crowned columns on existing DBs and backfill legacy parent-scored rows."""
+        for tbl in ("stream_scores", "stream_score_batches"):
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "king_seq" not in cols:
+                self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN king_seq INTEGER")
+            if "crowned" not in cols:
+                self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN crowned INTEGER")
+
+        # Backfill legacy rows (scored vs parent before king-based scoring launched).
+        # Batch 0 determines crowned; king_seq is seq - 1 (the actual parent they were compared against).
+        legacy_batches = self._conn.execute(
+            "SELECT seq, batch_idx, delta_loss FROM stream_score_batches WHERE king_seq IS NULL OR crowned IS NULL ORDER BY seq ASC, batch_idx ASC"
+        ).fetchall()
+        if legacy_batches:
+            b0_crowned: dict[int, int] = {}
+            for r in legacy_batches:
+                s = int(r["seq"])
+                if int(r["batch_idx"]) == 0:
+                    b0_crowned[s] = 1 if float(r["delta_loss"]) > 0.0 else 0
+            for r in legacy_batches:
+                s = int(r["seq"])
+                bidx = int(r["batch_idx"])
+                cr = b0_crowned.get(s, 1 if float(r["delta_loss"]) > 0.0 else 0)
+                self._conn.execute(
+                    "UPDATE stream_score_batches SET king_seq = COALESCE(king_seq, ?), crowned = COALESCE(crowned, ?) WHERE seq = ? AND batch_idx = ?",
+                    (max(0, s - 1), cr, s, bidx),
+                )
+
+        legacy_scores = self._conn.execute(
+            "SELECT seq, delta_loss FROM stream_scores WHERE king_seq IS NULL OR crowned IS NULL ORDER BY seq ASC"
+        ).fetchall()
+        for r in legacy_scores:
+            s = int(r["seq"])
+            b0 = self._conn.execute(
+                "SELECT king_seq, crowned, delta_loss FROM stream_score_batches WHERE seq = ? ORDER BY batch_idx ASC LIMIT 1",
+                (s,),
+            ).fetchone()
+            if b0 is not None and b0["crowned"] is not None:
+                k_seq = int(b0["king_seq"]) if b0["king_seq"] is not None else max(0, s - 1)
+                cr = int(b0["crowned"])
+            else:
+                k_seq = max(0, s - 1)
+                cr = 1 if float(r["delta_loss"]) > 0.0 else 0
+            self._conn.execute(
+                "UPDATE stream_scores SET king_seq = COALESCE(king_seq, ?), crowned = COALESCE(crowned, ?) WHERE seq = ?",
+                (k_seq, cr, s),
+            )
+
+    def resolve_king_for_seq(self, seq: int) -> Optional[int]:
+        """Return the fixed comparison model K_seq for update seq, or None if seq-1 has no crown verdict yet."""
+        s = int(seq)
+        if s <= 0:
+            return 0
+        with self._lock:
+            reset_row = self._conn.execute(
+                "SELECT seq FROM stream_updates WHERE entry_type = 'reset' AND seq < ? ORDER BY seq DESC LIMIT 1",
+                (s,),
+            ).fetchone()
+            last_reset = int(reset_row["seq"]) if reset_row is not None else 0
+            if s == last_reset + 1:
+                return last_reset
+            prev = self._conn.execute(
+                "SELECT king_seq, crowned FROM stream_scores WHERE seq = ?",
+                (s - 1,),
+            ).fetchone()
+            if prev is None or prev["king_seq"] is None or prev["crowned"] is None:
+                return None
+            return (s - 1) if int(prev["crowned"]) else int(prev["king_seq"])
+
+    def get_current_king_seq(self) -> int:
+        """Return the current stream-level king seq (genesis/last_reset if no crowned update after it)."""
+        with self._lock:
+            last_reset = self.get_last_reset_seq() or 0
+            row = self._conn.execute(
+                "SELECT seq FROM stream_scores WHERE seq > ? AND crowned = 1 ORDER BY seq DESC LIMIT 1",
+                (int(last_reset),),
+            ).fetchone()
+            return int(row["seq"]) if row is not None else int(last_reset)
 
     def close(self) -> None:
         with self._lock:
@@ -1082,9 +1175,15 @@ class StreamStateDB:
         per_seq_before: list[float],
         per_seq_after: list[float],
         eval_seconds: float,
+        king_seq: Optional[int] = None,
+        crowned: Optional[bool] = None,
         scored_at_utc: Optional[str] = None,
     ) -> dict[str, Any]:
         now = scored_at_utc or _utc_now()
+        if king_seq is None:
+            resolved = self.resolve_king_for_seq(int(seq))
+            king_seq = resolved if resolved is not None else max(0, int(seq) - 1)
+        crowned_int = 1 if (crowned if crowned is not None else (float(delta_loss) > 0.0)) else 0
         per_seq_payload = json.dumps(
             {"before": per_seq_before, "after": per_seq_after},
             separators=(",", ":"),
@@ -1095,8 +1194,8 @@ class StreamStateDB:
                 INSERT OR REPLACE INTO stream_scores (
                     seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
                     n_seqs, total_tokens, loss_before, loss_after, delta_loss,
-                    se, per_seq_json, eval_seconds, scored_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    se, per_seq_json, eval_seconds, scored_at_utc, king_seq, crowned
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(seq),
@@ -1115,6 +1214,8 @@ class StreamStateDB:
                     per_seq_payload,
                     float(eval_seconds),
                     now,
+                    int(king_seq),
+                    crowned_int,
                 ),
             )
             self._conn.execute(
@@ -1122,8 +1223,8 @@ class StreamStateDB:
                 INSERT OR REPLACE INTO stream_score_batches (
                     seq, batch_idx, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
                     n_seqs, total_tokens, loss_before, loss_after, delta_loss,
-                    se, per_seq_json, eval_seconds, scored_at_utc
-                ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    se, per_seq_json, eval_seconds, scored_at_utc, king_seq, crowned
+                ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(seq),
@@ -1142,6 +1243,8 @@ class StreamStateDB:
                     per_seq_payload,
                     float(eval_seconds),
                     now,
+                    int(king_seq),
+                    crowned_int,
                 ),
             )
         return {
@@ -1158,6 +1261,9 @@ class StreamStateDB:
             "loss_after": float(loss_after),
             "delta_loss": float(delta_loss),
             "se": float(se),
+            "king_seq": int(king_seq),
+            "crowned": bool(crowned_int),
+            "credit": _compute_credit(delta_loss, se),
             "eval_seconds": float(eval_seconds),
             "scored_at_utc": now,
         }
@@ -1299,14 +1405,17 @@ class StreamStateDB:
                 params: list[Any] = [int(last_reset)]
                 ready_sql = ""
                 if max_block_number is not None:
-                    ready_sql = " AND block_number <= ?"
+                    ready_sql = " AND u.block_number <= ?"
                     params.append(int(max_block_number))
+                params.append(int(last_reset) + 1)
                 params.append(n)
                 rows = self._conn.execute(
-                    "SELECT seq FROM stream_updates"
-                    " WHERE COALESCE(entry_type, 'update') = 'update'"
-                    " AND seq > ?" + ready_sql +
-                    " ORDER BY seq DESC LIMIT ?",
+                    "SELECT u.seq FROM stream_updates u"
+                    " LEFT JOIN stream_scores prev ON prev.seq = u.seq - 1"
+                    " WHERE COALESCE(u.entry_type, 'update') = 'update'"
+                    " AND u.seq > ?" + ready_sql +
+                    " AND (u.seq = ? OR (prev.king_seq IS NOT NULL AND prev.crowned IS NOT NULL))"
+                    " ORDER BY u.seq DESC LIMIT ?",
                     tuple(params),
                 ).fetchall()
                 target = [int(r["seq"]) for r in rows]
@@ -1471,10 +1580,16 @@ class StreamStateDB:
         per_seq_before: list[float],
         per_seq_after: list[float],
         eval_seconds: float,
+        king_seq: Optional[int] = None,
+        crowned: Optional[bool] = None,
         scored_at_utc: Optional[str] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Persist one evaluation batch and atomically update the aggregated stream_scores row."""
         now = scored_at_utc or _utc_now()
+        if king_seq is None:
+            resolved = self.resolve_king_for_seq(int(seq))
+            king_seq = resolved if resolved is not None else max(0, int(seq) - 1)
+        batch_crowned_int = 1 if (crowned if crowned is not None else (float(delta_loss) > 0.0)) else 0
         batch_per_seq_payload = json.dumps(
             {"before": per_seq_before, "after": per_seq_after},
             separators=(",", ":"),
@@ -1487,8 +1602,8 @@ class StreamStateDB:
                     INSERT OR REPLACE INTO stream_score_batches (
                         seq, batch_idx, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
                         n_seqs, total_tokens, loss_before, loss_after, delta_loss,
-                        se, per_seq_json, eval_seconds, scored_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        se, per_seq_json, eval_seconds, scored_at_utc, king_seq, crowned
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(seq),
@@ -1508,6 +1623,8 @@ class StreamStateDB:
                         batch_per_seq_payload,
                         float(eval_seconds),
                         now,
+                        int(king_seq),
+                        batch_crowned_int,
                     ),
                 )
                 self._conn.execute(
@@ -1548,6 +1665,12 @@ class StreamStateDB:
                     agg_se = 0.0
 
                 b0 = batch_rows[0]
+                agg_king_seq = int(b0["king_seq"]) if b0["king_seq"] is not None else int(king_seq)
+                agg_crowned_int = (
+                    int(b0["crowned"])
+                    if b0["crowned"] is not None
+                    else (1 if float(b0["delta_loss"]) > 0.0 else 0)
+                )
                 agg_per_seq_payload = json.dumps(
                     {"before": all_before, "after": all_after},
                     separators=(",", ":"),
@@ -1557,8 +1680,8 @@ class StreamStateDB:
                     INSERT OR REPLACE INTO stream_scores (
                         seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
                         n_seqs, total_tokens, loss_before, loss_after, delta_loss,
-                        se, per_seq_json, eval_seconds, scored_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        se, per_seq_json, eval_seconds, scored_at_utc, king_seq, crowned
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(seq),
@@ -1577,6 +1700,8 @@ class StreamStateDB:
                         agg_per_seq_payload,
                         float(agg_eval_s),
                         now,
+                        agg_king_seq,
+                        agg_crowned_int,
                     ),
                 )
                 self._conn.execute("COMMIT")
@@ -1599,6 +1724,9 @@ class StreamStateDB:
             "loss_after": float(loss_after),
             "delta_loss": float(delta_loss),
             "se": float(se),
+            "king_seq": int(king_seq),
+            "crowned": bool(batch_crowned_int),
+            "credit": _compute_credit(delta_loss, se),
             "eval_seconds": float(eval_seconds),
             "scored_at_utc": now,
         }
@@ -1617,6 +1745,9 @@ class StreamStateDB:
             "loss_after": float(agg_la),
             "delta_loss": float(agg_delta),
             "se": float(agg_se),
+            "king_seq": int(agg_king_seq),
+            "crowned": bool(agg_crowned_int),
+            "credit": _compute_credit(agg_delta, agg_se),
             "eval_seconds": float(agg_eval_s),
             "scored_at_utc": now,
         }
@@ -1650,7 +1781,7 @@ class StreamStateDB:
                 """
                 SELECT seq, uid, hotkey, gpu_id, seed, seed_block, seed_block_hash,
                        n_seqs, total_tokens, loss_before, loss_after, delta_loss,
-                       se, eval_seconds, scored_at_utc
+                       se, eval_seconds, scored_at_utc, king_seq, crowned
                 FROM stream_scores
                 ORDER BY seq ASC
                 """
@@ -1674,6 +1805,9 @@ class StreamStateDB:
                         "loss_after": float(r["loss_after"]),
                         "delta_loss": float(r["delta_loss"]),
                         "se": float(r["se"]),
+                        "king_seq": int(r["king_seq"]) if r["king_seq"] is not None else None,
+                        "crowned": bool(r["crowned"]) if r["crowned"] is not None else None,
+                        "credit": _compute_credit(r["delta_loss"], r["se"]),
                         "eval_seconds": float(r["eval_seconds"]),
                         "scored_at_utc": str(r["scored_at_utc"]),
                     }
