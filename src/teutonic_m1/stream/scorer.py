@@ -862,8 +862,23 @@ class StreamScorerWorker:
             token_seqs, preempt_cb
         )
 
-        # 4. Step master forward from king K_i to head_seq (using cached patches or .teu replay)
-        self._seek_master_to(target_seq)
+        # 4. Step master forward from king K_i to head_seq (using cached patches or .teu replay).
+        # During a first-score backlog (more unscored heads than GPUs), skip building an undo
+        # patch on batch 0 since this slot will immediately roll to the next unscored head.
+        want_pair_patch = True
+        if int(batch_idx) == 0:
+            last_reset = self.db.get_last_reset_seq() or 0
+            with self.db._lock:
+                unscored_cnt = int(
+                    self.db._conn.execute(
+                        "SELECT COUNT(*) FROM stream_updates u LEFT JOIN stream_scores s ON s.seq = u.seq "
+                        "WHERE COALESCE(u.entry_type, 'update') = 'update' AND u.seq > ? AND s.seq IS NULL",
+                        (int(last_reset),),
+                    ).fetchone()[0]
+                )
+            if unscored_cnt > self.num_scorers:
+                want_pair_patch = False
+        self._seek_master_to(target_seq, build_patch=want_pair_patch)
         if preempt_cb is not None and preempt_cb():
             raise PreemptedError("Preempted before loss_after eval")
 
@@ -1024,4 +1039,5 @@ class StreamScorerWorker:
                     time.sleep(max(2.0, poll_interval_seconds))
         finally:
             self.close()
+
 
