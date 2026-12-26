@@ -188,7 +188,15 @@ def blend_loras(
                 is_emb = lora_is_emb[norm_prefix]
                 b_parts: list[Any] = []
                 a_parts: list[Any] = []
-                for idx, a_key, b_key, _entry_emb in entries:
+                # PEFT embedding-style pairs store lora_embedding_A [r, V] and
+                # lora_embedding_B [H, r]. Canonical linear layout is
+                # lora_A [r, H] = emb_B.T and lora_B [V, r] = emb_A.T.
+                # If every contributing adapter uses embedding style, keep that
+                # layout and the embedding output keys. If styles are mixed,
+                # convert embedding-style tensors to the canonical layout so the
+                # stacks can be concatenated, and write canonical linear keys.
+                loaded: list[tuple[Any, Any, bool, float]] = []
+                for idx, a_key, b_key, entry_emb in entries:
                     w = active_inputs[idx][2]
                     scale = active_inputs[idx][3]
                     eff_scale = float(w * scale)
@@ -196,6 +204,16 @@ def blend_loras(
                         continue
                     a_t = handles[idx].get_tensor(a_key).to(device=blend_device, dtype=torch.float32)
                     b_t = handles[idx].get_tensor(b_key).to(device=blend_device, dtype=torch.float32)
+                    loaded.append((a_t, b_t, bool(entry_emb), eff_scale))
+                all_emb = bool(loaded) and all(item[2] for item in loaded)
+                mixed_emb = any(item[2] for item in loaded) and not all_emb
+                if mixed_emb:
+                    is_emb = False
+                for a_t, b_t, entry_emb, eff_scale in loaded:
+                    if mixed_emb and entry_emb:
+                        canon_a = b_t.transpose(0, 1).contiguous()
+                        canon_b = a_t.transpose(0, 1).contiguous()
+                        a_t, b_t = canon_a, canon_b
                     b_parts.append(b_t * eff_scale)
                     a_parts.append(a_t)
                 if not b_parts:
