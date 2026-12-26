@@ -86,6 +86,7 @@ def build_stream_dashboard(
         int(u["seq"]) for u in all_updates
         if u.get("entry_type") == "reset" or u.get("type") == "reset" or u.get("kind") == "reset"
     ]
+    voided_map = db.list_voided_seqs() if hasattr(db, "list_voided_seqs") else {}
     pay_h_u, pay_h_src = resolve_pay_half_life_updates(
         db, chain_client, override=cfg.pay_half_life_updates
     )
@@ -98,6 +99,7 @@ def build_stream_dashboard(
         pay_half_life_updates=pay_h_u,
         lookback_half_lives=cfg.lookback_half_lives,
         burn_uid=cfg.burn_uid,
+        voided_seqs=set(voided_map.keys()),
     )
 
     # Aggregate per-miner stats
@@ -171,6 +173,7 @@ def build_stream_dashboard(
             )
             continue
         sc = score_by_seq.get(seq)
+        void_info = voided_map.get(seq)
         recent_updates.append(
             {
                 "seq": seq,
@@ -178,7 +181,9 @@ def build_stream_dashboard(
                 "hotkey": str(u["hotkey"]),
                 "block": int(u["block_number"]),
                 "extrinsic_index": int(u["extrinsic_index"]),
-                "status": "scored" if sc is not None else "applied",
+                "status": "voided" if void_info is not None else ("scored" if sc is not None else "applied"),
+                "voided": void_info is not None,
+                "void_reason": void_info["reason"] if void_info is not None else None,
                 "delta_loss": float(sc["delta_loss"]) if sc is not None else None,
                 "se": float(sc["se"]) if sc is not None else None,
                 "loss_before": float(sc["loss_before"]) if sc is not None else None,
@@ -248,7 +253,22 @@ def build_stream_dashboard(
         },
         "miners": miners_list,
         "recent_updates": recent_updates,
-        "skipped": db.list_recent_skips(limit=recent_limit),
+        "skipped": list(db.list_recent_skips(limit=recent_limit)) + [
+            {
+                "seq": int(u["seq"]),
+                "block_number": int(u["block_number"]),
+                "extrinsic_index": int(u["extrinsic_index"]),
+                "uid": int(u["uid"]),
+                "hotkey": str(u["hotkey"]),
+                "commit_timestamp_utc": u["commit_timestamp_utc"],
+                "sha256_hex": u["update_sha256"],
+                "reason": f"voided: {voided_map[int(u['seq'])]['reason']}",
+                "skipped_at_utc": voided_map[int(u["seq"])]["voided_at_utc"],
+            }
+            for u in all_updates
+            if int(u["seq"]) in voided_map
+        ],
+        "voided": list(voided_map.values()),
         "weights": weights_obj,
     }
 

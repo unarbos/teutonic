@@ -186,6 +186,12 @@ CREATE TABLE IF NOT EXISTS stream_skips (
 
 CREATE INDEX IF NOT EXISTS idx_skips_hotkey
     ON stream_skips (hotkey, block_number, extrinsic_index);
+
+CREATE TABLE IF NOT EXISTS stream_voids (
+    seq INTEGER PRIMARY KEY,
+    reason TEXT NOT NULL,
+    voided_at_utc TEXT NOT NULL
+);
 """
 
 
@@ -1783,3 +1789,30 @@ class StreamStateDB:
             d["is_success"] = bool(d["is_success"])
             d["dry_run"] = bool(d["dry_run"])
             return d
+
+    # ----------------------------------------------------------------- voids
+    def void_seq(self, seq: int, reason: str, *, voided_at_utc: Optional[str] = None) -> dict[str, Any]:
+        now = voided_at_utc or _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO stream_voids (seq, reason, voided_at_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(seq) DO UPDATE SET
+                    reason = excluded.reason,
+                    voided_at_utc = excluded.voided_at_utc
+                """,
+                (int(seq), str(reason), now),
+            )
+        return {"seq": int(seq), "reason": str(reason), "voided_at_utc": now}
+
+    def unvoid_seq(self, seq: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM stream_voids WHERE seq = ?", (int(seq),))
+
+    def list_voided_seqs(self) -> dict[int, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, reason, voided_at_utc FROM stream_voids ORDER BY seq ASC"
+            ).fetchall()
+            return {int(r["seq"]): dict(r) for r in rows}

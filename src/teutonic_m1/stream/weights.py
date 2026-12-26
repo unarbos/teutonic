@@ -13,7 +13,7 @@ import os
 import socket
 import uuid
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 from teutonic_m1.chain.finney import BURN_UID, weights_to_u16
 from teutonic_m1.stream.config import (
@@ -137,6 +137,7 @@ def compute_decayed_scores(
     pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     registered_hotkeys: Optional[Mapping[str, int]] = None,
+    voided_seqs: Optional[Collection[int]] = None,
     now_ts: Optional[float] = None,  # accepted for compatibility; pay no longer depends on wall-clock time
 ) -> dict[str, float]:
     """Compute decaying-sum score S_m = sum(delta_i * 2^-(N - n_i)/H_u) per hotkey.
@@ -160,6 +161,7 @@ def compute_decayed_scores(
     n_now = applied_update_ordinal(head, resets)
     max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_u
 
+    voided_set = {int(s) for s in voided_seqs} if voided_seqs else set()
     scores: dict[str, float] = {}
     for row in score_rows:
         hk = str(row["hotkey"])
@@ -169,7 +171,7 @@ def compute_decayed_scores(
         if not math.isfinite(delta):
             continue
         seq_i = int(row["seq"])
-        if seq_i > head:
+        if seq_i in voided_set or seq_i > head:
             continue
         age = float(max(0, n_now - applied_update_ordinal(seq_i, resets)))
         if max_age is not None and age > max_age:
@@ -189,6 +191,7 @@ def compute_stream_weights(
     pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     burn_uid: int = BURN_UID,
+    voided_seqs: Optional[Collection[int]] = None,
     now_ts: Optional[float] = None,
 ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
     """Compute (decayed_scores_by_hotkey, normalized_weights_by_uid, dests, weights_u16).
@@ -204,6 +207,7 @@ def compute_stream_weights(
         pay_half_life_updates=pay_half_life_updates,
         lookback_half_lives=lookback_half_lives,
         registered_hotkeys=hotkey_to_uid,
+        voided_seqs=voided_seqs,
         now_ts=now_ts,
     )
 
@@ -400,6 +404,9 @@ class StreamWeightSetter:
         rows = self.db.list_scores_with_timestamps()
         head_seq = int(self.db.get_head_seq())
         reset_seqs = self.db.list_reset_seqs()
+        voided = set(self.db.list_voided_seqs().keys()) if hasattr(self.db, "list_voided_seqs") else set()
+        if voided:
+            logger.info("Excluding voided seqs from pay: %s", sorted(voided))
         h_u, h_src = resolve_pay_half_life_updates(
             self.db, self.chain_client, override=self.cfg.pay_half_life_updates
         )
@@ -412,6 +419,7 @@ class StreamWeightSetter:
             pay_half_life_updates=h_u,
             lookback_half_lives=self.cfg.lookback_half_lives,
             burn_uid=self.cfg.burn_uid,
+            voided_seqs=voided,
             now_ts=now_ts,
         )
 
