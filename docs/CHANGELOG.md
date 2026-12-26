@@ -4,6 +4,8 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
 
 ## 2026-12-26 (continued)
 
+- **TEU2 byte budget raised 10x:** default `max_update_bytes` 384 MiB (402,653,184) -> **3840 MiB (4,026,531,840)** compressed bytes. Decompressed cap scales with it: `min(4 * max_update_bytes, 20 GiB)` = 16,106,127,360 bytes (was capped at 2 GiB). `max_total_entries` 268,435,456 -> 2,684,354,560. Presigned manifest `max_bytes` and validator download limit follow `max_update_bytes`. Norm cap unchanged at 1e-2; TEU1 unchanged.
+
 - **King-based scoring & `stream_voids`:**
   - Replaced parent-only scoring with king-based scoring: every head `i` is evaluated against its fixed comparison model `K_i` (the current king, starting at genesis or `last_reset_seq`), with `delta_i = loss(K_i) - loss(head_i)`.
   - Crown verdict is decided deterministically on batch 0 (`crowned = delta_0 > 0`), setting `K_{i+1} = i` if crowned else `K_i`. Refinement batches keep evaluating against `K_i` without flipping `crowned`.

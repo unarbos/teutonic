@@ -163,9 +163,9 @@ Container & zstd hardening rules:
 | var | `values` | `n_entries ×` (1 byte `int8` including `-128`, or 2 bytes `fp16`/`bf16`). |
 
 #### 3.6.5 Limits
-- `max_update_bytes` (default `384 MiB = 402,653,184` bytes): compressed TEU2 size must be `<= max_update_bytes`. Download and presigned manifest `max_bytes` use `max(TEU1 expected_file_size, max_update_bytes)`.
-- `max_decompressed_bytes` (default `min(4 * max_update_bytes, 2 GiB)`): streaming decompression abort cap.
-- `max_total_entries` (default `268,435,456`): header `total_entries` and actual sum of `n_entries` must be `<= max_total_entries` (and `<= decompressed_body_bytes`).
+- `max_update_bytes` (default `3840 MiB = 4,026,531,840` bytes): compressed TEU2 size must be `<= max_update_bytes`. Download and presigned manifest `max_bytes` use `max(TEU1 expected_file_size, max_update_bytes)`.
+- `max_decompressed_bytes` (default `min(4 * max_update_bytes, 20 GiB)`): streaming decompression abort cap.
+- `max_total_entries` (default `2,684,354,560`): header `total_entries` and actual sum of `n_entries` must be `<= max_total_entries` (and `<= decompressed_body_bytes`).
 - Large sections are validated, normed, and applied in bounded chunks (`8,388,608` entries). Scorer patch cache is additionally bounded by `scorer_patch_cache_max_bytes` (default `8 GiB`, evicting oldest first).
 
 #### 3.6.6 Deterministic Decode & Validation Rules
@@ -228,7 +228,7 @@ Module: `src/teutonic_m1/stream/r2_stream.py` (extends `teutonic_m1.storage.r2`)
 ### 5.2 Key Layout
 | Bucket | Key | Writer | Description |
 |---|---|---|---|
-| `teutonic-mech1` | `stream/presigned/manifest.json` | Validator (every 15m) | Rolling per-UID SealedBox-encrypted pools of 6 presigned PUT URLs (2h TTL, `max_bytes=402653184`) |
+| `teutonic-mech1` | `stream/presigned/manifest.json` | Validator (every 15m) | Rolling per-UID SealedBox-encrypted pools of 6 presigned PUT URLs (2h TTL, `max_bytes=4026531840`) |
 | `teutonic-mech1-submissions` | `submissions/stream/<ts>_u<uid:04d>_s<slot:02d>_<nonce>.teu` | Miner (via PUT) | Raw uploaded `.teu` delta |
 | `teutonic-mech1` | `stream/updates/<seq:08d>_<sha256_16>.teu` | Validator (immediate) | Publicly readable verified `.teu` delta |
 | `teutonic-mech1` | `stream/log.jsonl` | Validator (every apply) | Append-only JSONL ordered update log (one line per `seq >= 1`, plus genesis line `seq == 0`) |
@@ -442,7 +442,7 @@ Published every 15s to `teutonic-site` R2 bucket under key `mech1-dashboard.json
     "chunk_size": 4096,
     "k": 16,
     "update_bytes": 376140288,
-    "max_update_bytes": 402653184
+    "max_update_bytes": 4026531840
   },
   "miners": [
     {

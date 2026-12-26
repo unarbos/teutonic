@@ -22,7 +22,7 @@
 1. Register an **Ed25519 hotkey** on SN3 (`netuid=3`). sr25519 hotkeys cannot decrypt upload URLs.
 2. Sync the current head: `teutonic-miner stream-sync`. This downloads the latest hourly bf16 checkpoint (about 70 GB) and replays `stream/log.jsonl`.
 3. Train on the **latest head** using public `teutonic-text` data, or your own data. Compute the delta `W_trained - W_base`.
-4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. Default format is **TEU2** (variable-size zstd-compressed sparse/dense update up to `max_update_bytes = 384 MiB = 402,653,184` bytes). Legacy **TEU1** (fixed 376,140,288 bytes) is still accepted.
+4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. Default format is **TEU2** (variable-size zstd-compressed sparse/dense update up to `max_update_bytes = 3840 MiB = 4,026,531,840` bytes). Legacy **TEU1** (fixed 376,140,288 bytes) is still accepted.
 5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
 6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
 7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update as the paired loss reduction, and pays by a decaying sum whose half-life is one hour of target submissions (23 applied updates at the current commit-burn settings).
@@ -39,18 +39,20 @@ This is the short path for an agent. Details and the exact byte layouts are in t
 
 **2. Produce the update (section 6).**
 - Compute `delta = W_trained - W_base` (plus your error-feedback buffer, if you keep one) in fp32, in the canonical tensor order.
-- **TEU2 (default, recommended):** `teutonic-miner stream-encode --scale 35b --base-dir <head> --trained-dir <trained> --format teu2 --teu2-dtype auto --max-update-bytes 402653184 --zstd-level 3 --base-head-seq <seq> --out update.teu`. Or in code: `teutonic_m1.stream.wire.encode_teu2(delta, model_config, out_path, max_update_bytes=402653184, dtype="auto")`. It picks a global top-k across all tensors that fits the budget, chooses a value type per tensor, and uses dense sections where that is smaller.
+- **TEU2 (default, recommended):** `teutonic-miner stream-encode --scale 35b --base-dir <head> --trained-dir <trained> --format teu2 --teu2-dtype auto --max-update-bytes 4026531840 --zstd-level 3 --base-head-seq <seq> --out update.teu`. Or in code: `teutonic_m1.stream.wire.encode_teu2(delta, model_config, out_path, max_update_bytes=4026531840, dtype="auto")`. It picks a global top-k across all tensors that fits the budget, chooses a value type per tensor, and uses dense sections where that is smaller.
 - **TEU1 (legacy, still accepted):** `--format teu1`, or `encode_sparse_delta(...)`. Fixed shape: every 4096-element chunk keeps its top 16 values as int8 with one fp32 scale. Always exactly 376,140,288 bytes for 35B.
-- `teutonic-miner stream-run` does training, encoding, upload, and commit in a loop. It defaults to TEU2. Flags: `--format teu2|teu1`, `--max-update-bytes 402653184`, `--teu2-dtype auto|int8|fp16|bf16|int8-block`, `--zstd-level 3`. TEU2 needs the `zstandard` package (`pip install -e ".[live]"` installs it).
+- `teutonic-miner stream-run` does training, encoding, upload, and commit in a loop. It defaults to TEU2. Flags: `--format teu2|teu1`, `--max-update-bytes 4026531840`, `--teu2-dtype auto|int8|fp16|bf16|int8-block`, `--zstd-level 3`. TEU2 needs the `zstandard` package (`pip install -e ".[live]"` installs it).
 - Custom encoders: follow section 6.1 exactly, and check your file locally with `validate_update_file(path, model_config)` from `teutonic_m1.stream.wire` before uploading.
 
 **3. Size and validity limits.**
-- TEU2 compressed file size must be `<= max_update_bytes` = **402,653,184 bytes (384 MiB)**. Smaller is fine.
-- TEU2 decompressed size must be `<= min(4 * max_update_bytes, 2 GiB)` = 1,610,612,736 bytes.
-- TEU2 total entries (sum over sections; a dense section counts the tensor's `numel`) must be `<= max_total_entries` = **268,435,456**.
+- TEU2 compressed file size must be `<= max_update_bytes` = **4,026,531,840 bytes (3840 MiB)**. Smaller is fine.
+- TEU2 decompressed size must be `<= min(4 * max_update_bytes, 20 GiB)` = 16,106,127,360 bytes.
+- TEU2 total entries (sum over sections; a dense section counts the tensor's `numel`) must be `<= max_total_entries` = **2,684,354,560**.
 - TEU2 zstd rules: exactly one frame, no dictionary, window `<= 128 MiB`, no trailing bytes or extra frames.
 - TEU2 rejects NaN/Inf values, duplicate or unsorted indices, indices out of range, unknown tensor ids, and negative or -0.0 int8 scales.
-- Upload limit: the presigned manifest `max_bytes` is 402,653,184, which fits both TEU1 (376,140,288) and any TEU2 file within budget.
+- **Budget raised 10x (2026-12-26):** `max_update_bytes` went from 402,653,184 bytes (384 MiB) to **4,026,531,840 bytes (3840 MiB)**, so one update can carry about 10x more of your training delta. Using the full budget is optional; smaller files are fine.
+- **Sync bandwidth:** at the 23 updates/hour target, a follower syncing full-size 3840 MiB updates downloads about 86 GB/hour (~190 Mbit/s). Download updates and checkpoints from `https://data.teutonic.ai/` (Cloudflare cached); the r2.dev URL is only a fallback. Make sure you have at least ~4 GiB free disk per staged update and enough RAM/disk for the decompressed payload (up to 16,106,127,360 bytes).
+- Upload limit: the presigned manifest `max_bytes` is 4,026,531,840, which fits both TEU1 (376,140,288) and any TEU2 file within budget.
 - **Norm cap (both formats):** per tensor, `cap = 1e-2 * max(||W_t||_2, 1.0)`. A larger decoded tensor delta is scaled down to the cap, recorded in `tensor_scales_hex`, and still applied and scored.
 
 **4. Upload (section 7).** Decrypt your UID's slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, pick an unused slot with at least 15 minutes left, and `HTTP PUT` the raw file with `Content-Type: application/octet-stream` and the exact `Content-Length`.
@@ -170,9 +172,9 @@ The validator dispatches by the leading 4 bytes:
 ```
 
 **Limits:**
-- Compressed file size `<= max_update_bytes` (default `384 MiB = 402,653,184` bytes).
-- Decompressed payload size `<= max_decompressed_bytes` (default `min(4 * max_update_bytes, 2 GiB)`).
-- `total_entries <= max_total_entries` (default `268,435,456`, and `<= decompressed_body_bytes`).
+- Compressed file size `<= max_update_bytes` (default `3840 MiB = 4,026,531,840` bytes).
+- Decompressed payload size `<= max_decompressed_bytes` (default `min(4 * max_update_bytes, 20 GiB)`).
+- `total_entries <= max_total_entries` (default `2,684,354,560`, and `<= decompressed_body_bytes`).
 
 **Header** (64 bytes, little-endian, `struct "<4sHHIIQ32sQ"`):
 
@@ -274,7 +276,7 @@ Fixed size for 35B: `128 + 8,548,640 chunks * 44 = 376,140,288` bytes.
 Produce a `.teu` from your own checkpoints (safetensors directories in the canonical schema):
 
 ```bash
-# trained minus base (default: TEU2, auto dtype, 384 MiB budget)
+# trained minus base (default: TEU2, auto dtype, 3840 MiB budget)
 teutonic-miner stream-encode --scale 35b --base-dir ./head_ckpt --trained-dir ./trained_ckpt \
   --base-head-seq <head_seq you trained from> --format teu2 --teu2-dtype auto --out ./update.teu
 # or legacy TEU1
@@ -286,7 +288,7 @@ sha256sum ./update.teu
 
 ## 7. Upload (presigned PUT)
 
-1. `GET https://data.teutonic.ai/stream/presigned/manifest.json`. Top-level fields include `generated_at_utc`, `expires_at`, `ttl_seconds` (7200), `slots_per_uid` (6), and `max_bytes` (402653184). `entries` is keyed by UID string.
+1. `GET https://data.teutonic.ai/stream/presigned/manifest.json`. Top-level fields include `generated_at_utc`, `expires_at`, `ttl_seconds` (7200), `slots_per_uid` (6), and `max_bytes` (4026531840). `entries` is keyed by UID string.
 2. Take `entries[str(uid)].ciphertext_b64` and decrypt it with your Ed25519 hotkey. Use `teutonic_m1.stream.r2_stream.unseal_stream_slots(ed25519_key, ciphertext_b64)`. The result contains `slots: [{slot, put_url, object_key, expires_at, max_bytes}, ...]`.
 3. Pick a slot you have not used that has at least 15 minutes left before `expires_at`. The reference miner records used keys in `<work-dir>/used_slots.json`.
 4. Upload with `HTTP PUT put_url`, sending the raw `.teu` bytes, header `Content-Type: application/octet-stream` (the URL is signed for this content type), and `Content-Length` equal to the file size, which must be `<= max_bytes`. No R2 credentials are needed; the URL is the authorization.
@@ -373,7 +375,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 
 `stream-sync`: `--work-dir` (`./stream_miner_work`), `--scale` (`35b`|`tiny`), `--chunk-size` (4096), `--k` (16).
 
-`stream-encode`: `--scale`, `--format` (`teu2`|`teu1`, default `teu2`), `--max-update-bytes` (402653184), `--teu2-dtype` (`auto`|`int8`|`fp16`|`bf16`|`int8-block`), `--zstd-level` (3), `--chunk-size`, `--k`, `--delta-dir`, `--base-dir`, `--trained-dir`, `--base-head-seq` (0), `--out` (required).
+`stream-encode`: `--scale`, `--format` (`teu2`|`teu1`, default `teu2`), `--max-update-bytes` (4026531840), `--teu2-dtype` (`auto`|`int8`|`fp16`|`bf16`|`int8-block`), `--zstd-level` (3), `--chunk-size`, `--k`, `--delta-dir`, `--base-dir`, `--trained-dir`, `--base-head-seq` (0), `--out` (required).
 
 `stream-run`:
 
@@ -382,7 +384,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 | `--work-dir` | `./stream_miner_work` | Local state: checkpoints, updates, outputs, data cache, used slots |
 | `--scale` | `35b` | `35b` or `tiny` (tests) |
 | `--format` | `teu2` | Update wire format: `teu2` (default) or legacy `teu1` |
-| `--max-update-bytes` | `402653184` | Compressed byte budget for TEU2 (384 MiB default) |
+| `--max-update-bytes` | `4026531840` | Compressed byte budget for TEU2 (3840 MiB default) |
 | `--teu2-dtype` | `auto` | TEU2 value dtype: `auto`, `int8`, `fp16`, `bf16`, `int8-block` |
 | `--zstd-level` | `3` | Zstd compression level for TEU2 |
 | `--chunk-size`, `--k` | 4096, 16 | Legacy TEU1 wire parameters; keep the defaults |
@@ -414,7 +416,7 @@ teutonic-miner stream-run \
   --keyfile ~/.bittensor/wallets/miner/hotkeys/h0 \
   --commit-keyfile ~/.bittensor/wallets/miner/coldkey \
   --device cuda \
-  --format teu2 --max-update-bytes 402653184 --teu2-dtype auto --zstd-level 3 \
+  --format teu2 --max-update-bytes 4026531840 --teu2-dtype auto --zstd-level 3 \
   --local-steps 8 \
   --lr 1e-4 \
   --gradient-checkpointing \
