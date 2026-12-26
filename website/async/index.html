@@ -874,9 +874,10 @@
           <table class="stream-table">
             <colgroup>
               <col style="width: 6%" />
-              <col style="width: 15%" />
-              <col style="width: 16%" />
-              <col style="width: 21%" />
+              <col style="width: 12%" />
+              <col style="width: 9%" />
+              <col style="width: 14%" />
+              <col style="width: 17%" />
               <col style="width: 10%" />
               <col style="width: 10%" />
               <col style="width: 22%" />
@@ -885,6 +886,7 @@
               <tr>
                 <th>UID</th>
                 <th>Status</th>
+                <th title="Loss after this update, in nats per token">Loss</th>
                 <th>Loss reduction</th>
                 <th class="magnitude" title="Square-root scale to show smaller changes. Exact values are in Loss Reduction.">Magnitude</th>
                 <th>Eval tokens</th>
@@ -1219,6 +1221,8 @@
                   '">' +
                   st +
                   (r.norm_capped_count ? " · capped" : "") +
+                  "</td><td>" +
+                  (r.status === "scored" ? fmt(r.loss_after, 6) : "—") +
                   '</td><td class="' +
                   tone(r.delta_loss) +
                   '">' +
@@ -1233,7 +1237,7 @@
                   "</td></tr>"
                 );
               })
-              .join("") || empty(7, "Waiting for commitments");
+              .join("") || empty(8, "Waiting for commitments");
           parent.scrollTop = pos;
           timestamps();
         }
