@@ -616,6 +616,34 @@
       :root .table-wrap :is(td, th):nth-child(n + 4) {
         text-align: right;
       }
+      :root .table-wrap table.stream-table th.magnitude {
+        text-align: center;
+      }
+      .delta-track {
+        position: relative;
+        display: block;
+        height: 8px;
+        background: var(--wash);
+      }
+      .delta-track::after {
+        content: "";
+        position: absolute;
+        inset: -2px auto -2px 50%;
+        width: 1px;
+        background: var(--muted);
+      }
+      .delta-track > span {
+        position: absolute;
+        height: 100%;
+        left: 50%;
+        background: var(--good);
+      }
+      .delta-track > .negative {
+        left: auto;
+        right: 50%;
+        background: var(--bad);
+      }
+      :root .table-wrap table.stream-table,
       :root .table-wrap table.miner-table {
         min-width: 940px;
       }
@@ -843,20 +871,22 @@
           <span id="stream-counts"></span>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="stream-table">
             <colgroup>
               <col style="width: 6%" />
-              <col style="width: 22%" />
-              <col style="width: 14%" />
-              <col style="width: 14%" />
+              <col style="width: 15%" />
+              <col style="width: 16%" />
               <col style="width: 21%" />
-              <col style="width: 23%" />
+              <col style="width: 10%" />
+              <col style="width: 10%" />
+              <col style="width: 22%" />
             </colgroup>
             <thead>
               <tr>
                 <th>UID</th>
                 <th>Status</th>
                 <th>Loss reduction</th>
+                <th class="magnitude">Magnitude</th>
                 <th>Eval tokens</th>
                 <th>Link</th>
                 <th colspan="1">Time</th>
@@ -1130,6 +1160,21 @@
                 b.extrinsic_index - a.extrinsic_index,
             )
             .slice(0, 128);
+          const delta = (r) =>
+            r.status === "scored" && Number.isFinite(r.delta_loss) ? r.delta_loss : null;
+          const peak = Math.max(0, ...rows.map((r) => Math.abs(delta(r) ?? 0)));
+          function magnitude(value) {
+            if (value == null) return "<td></td>";
+            const width = peak ? (Math.abs(value) / peak) * 50 : 0;
+            const sign = value < 0 ? "negative" : "positive";
+            return (
+              '<td><span class="delta-track" aria-hidden="true"><span class="' +
+              sign +
+              '" style="width:' +
+              width +
+              '%"></span></span></td>'
+            );
+          }
           const bytes = s.update_bytes;
           const table = el("feed"),
             parent = table.closest(".table-wrap"),
@@ -1180,6 +1225,7 @@
                   '">' +
                   signed(r.delta_loss) +
                   "</td>" +
+                  magnitude(delta(r)) +
                   evalCell({ ...r, ...evaluations.get(r.seq) }) +
                   "<td>" +
                   link +
@@ -1188,7 +1234,7 @@
                   "</td></tr>"
                 );
               })
-              .join("") || empty(6, "Waiting for commitments");
+              .join("") || empty(7, "Waiting for commitments");
           parent.scrollTop = pos;
           timestamps();
         }
