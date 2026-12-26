@@ -11,7 +11,7 @@ DATASET_MANIFEST_URL_R2_DEV = (
 )
 # Preferred: custom hostname text.teutonic.ai, a read-only streaming mirror of the same bytes.
 DATASET_MANIFEST_URL_CUSTOM = "https://text.teutonic.ai/teutonic-text/manifest.json"
-DATASET_MANIFEST_URL = DATASET_MANIFEST_URL_R2_DEV
+DATASET_MANIFEST_URL = DATASET_MANIFEST_URL_CUSTOM
 
 DEFAULT_QUORUM_K = 16
 ALLOWED_QUORUM_K = (8, 16, 32)  # any positive K is accepted; these are the planned settings

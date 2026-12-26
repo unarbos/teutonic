@@ -80,7 +80,7 @@ Training can be restarted at any time from genesis or any published checkpoint w
   - Manifest: https://data.teutonic.ai/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
   - Prefix: `checkpoints/mech1/epoch_0000`
   - `checkpoint_sha256`: `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a` (this is also `head_hash` at `seq=0`)
-- Training and eval data: public `teutonic-text`, manifest https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json. Tokenizer: `dendriteholdings/teutonic-II-110B-genesis` at revision `8f971f030f5d801f812540007b396058f69cc08a`.
+- Training and eval data: public `teutonic-text`, manifest https://text.teutonic.ai/teutonic-text/manifest.json (fallback: https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json). Tokenizer: `dendriteholdings/teutonic-II-110B-genesis` at revision `8f971f030f5d801f812540007b396058f69cc08a`.
 - There are no epochs, no LoRA adapters, and no merge step. Every valid update is applied directly to the shared fp32 master weights.
 
 ## 2. Install and hardware
