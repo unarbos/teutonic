@@ -374,16 +374,27 @@ class StreamScorerWorker:
                 )
         last_reset_seq = self.db.get_last_reset_seq() or 0
         if last_reset_seq > 0 and last_reset_seq <= max_ckpt_seq:
-            reset_dir = self.cfg.checkpoints_dir / f"seq_{last_reset_seq:08d}"
             u_reset = self.db.get_update(last_reset_seq)
-            if u_reset is not None and reset_dir.is_dir():
+            cand_reset = (
+                Path(str(u_reset["local_path"]))
+                if (u_reset is not None and u_reset.get("local_path") and Path(str(u_reset["local_path"])).is_dir())
+                else (self.cfg.checkpoints_dir / f"seq_{last_reset_seq:08d}")
+            )
+            if not cand_reset.is_dir():
+                g_dir = self.db.get_meta("genesis_local_dir")
+                if g_dir and Path(g_dir).is_dir():
+                    cand_reset = Path(g_dir)
+            if u_reset is not None and cand_reset.is_dir():
                 return FP32MasterState.from_checkpoint(
-                    reset_dir,
+                    cand_reset,
                     self.model_config,
                     head_seq=last_reset_seq,
                     head_hash=str(u_reset["head_hash"]),
                     chunk_size=self.cfg.chunk_size,
                     k=self.cfg.k,
+                    max_update_bytes=self.cfg.max_update_bytes,
+                    max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+                    max_total_entries=self.cfg.max_total_entries,
                     device=device,
                 )
         ckpt_dir = self.db.get_meta("genesis_local_dir") or str(
