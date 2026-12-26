@@ -886,7 +886,7 @@
                 <th>UID</th>
                 <th>Status</th>
                 <th>Loss reduction</th>
-                <th class="magnitude">Magnitude</th>
+                <th class="magnitude" title="Square-root scale to show smaller changes. Exact values are in Loss Reduction.">Magnitude</th>
                 <th>Eval tokens</th>
                 <th>Link</th>
                 <th colspan="1">Time</th>
@@ -1165,7 +1165,7 @@
           const peak = Math.max(0, ...rows.map((r) => Math.abs(delta(r) ?? 0)));
           function magnitude(value) {
             if (value == null) return "<td></td>";
-            const width = peak ? (Math.abs(value) / peak) * 50 : 0;
+            const width = peak ? Math.sqrt(Math.abs(value) / peak) * 50 : 0;
             const sign = value < 0 ? "negative" : "positive";
             return (
               '<td><span class="delta-track" aria-hidden="true"><span class="' +
