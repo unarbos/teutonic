@@ -517,3 +517,21 @@ All tests must run cleanly on CPU without network or GPU using `scale="tiny"` an
 2. **Parameter-space top-k vs DCT convergence:** We start with `k=16 / 4096` (0.39% density, 376 MB/update) and local miner error feedback. `chunk_size` and `k` are header-encoded and configurable if empirical training curves warrant adjusting density later.
 3. **Scorer memory layout on B300:** Holding `fp32` (140 GB) + `bf16` (70 GB) = 210 GB on a 288 GB B300 leaves ~78 GB for `no_grad()` eval activations (batch size 1–2 × 2048 tokens uses < 8 GB). Provide `--fp32-on-cpu` flag as an escape hatch if VRAM pressure ever arises.
 4. **R2 `log.jsonl` growth:** At 4 updates/min, `log.jsonl` grows by ~5,760 lines/day (~2.5 MB/day). Completely fine for weeks; future log compaction at daily checkpoint boundaries is trivial.
+
+## 11. Head Resets (`type: "reset"`) & Auto-Generated `llms.txt`
+
+The network can restart training from genesis or any published checkpoint at any time without breaking the append-only hash chain:
+
+1. **Reset log entry (`stream/log.jsonl`):** Appends an entry at `seq = prev_seq + 1` with `"type": "reset"`, `"kind": "reset"`, `prev_head_hash`, `head_hash`, `reset_block`, `reason`, `checkpoint_prefix`, `checkpoint_sha256`, `checkpoint_manifest_url`, `checkpoint_base_url`, and `applied_at_utc`.
+2. **Deterministic reset `head_hash`:**
+   ```python
+   head_hash = sha256(
+       bytes.fromhex(prev_head_hash)
+       + b"reset"
+       + bytes.fromhex(checkpoint_sha256)
+       + int(reset_block).to_bytes(8, "big", signed=False)
+   ).hexdigest()
+   ```
+3. **Pointers (`stream/log_head.json` & `stream/checkpoints/latest.json`):** `log_head.json` includes `last_reset_seq`, `last_reset_block`, and `base_checkpoint`. `checkpoints/latest.json` is updated to point to the reset checkpoint at `seq = last_reset_seq` until the next hourly snapshot.
+4. **Commitment filtering:** The validator drops any commitment with `block_number < last_reset_block` (at scan time and as defense-in-depth in the apply loop, recording pre-reset queued commits as `before_reset_block` in `stream/skips.jsonl`). Scorers skip `type: "reset"` entries and reload from the reset checkpoint when replaying across a reset.
+5. **Miner auto-resync:** Before every round, the reference miner re-fetches `https://teutonic.ai/llms.txt` (warning on `llms_version` changes) and reads `stream/log_head.json`. Whenever `last_reset_seq` advances past its synced `head_seq`, it discards local state, clears its error-feedback buffer, loads the reset checkpoint (or a newer hourly checkpoint), and replays subsequent updates.

@@ -66,6 +66,37 @@ def compute_head_hash(
     return h.hexdigest()
 
 
+def compute_reset_head_hash(
+    prev_head_hash: str,
+    checkpoint_sha256: str,
+    reset_block: int,
+) -> str:
+    """Compute canonical SHA-256 head hash for a type='reset' log entry.
+
+    head_hash = SHA256(
+        bytes.fromhex(prev_head_hash)
+        + b"reset"
+        + bytes.fromhex(checkpoint_sha256)
+        + int(reset_block).to_bytes(8, "big", signed=False)
+    ).hexdigest()
+    """
+    h = hashlib.sha256()
+    h.update(bytes.fromhex(prev_head_hash))
+    h.update(b"reset")
+    h.update(bytes.fromhex(checkpoint_sha256))
+    h.update(int(reset_block).to_bytes(8, "big", signed=False))
+    return h.hexdigest()
+
+
+def is_reset_entry(entry: Mapping[str, Any]) -> bool:
+    """Return True if a log entry or DB row represents a type='reset' event."""
+    return (
+        entry.get("type") == "reset"
+        or entry.get("kind") == "reset"
+        or entry.get("entry_type") == "reset"
+    )
+
+
 def _tensor_sq_norm_f64(tensor: torch.Tensor, chunk_elems: int = 8_388_608) -> float:
     """Compute exact squared L2 norm in float64 without materializing a full float64 copy."""
     flat = tensor.detach().reshape(-1)
@@ -451,14 +482,36 @@ class FP32MasterState:
         self.head_hash = str(new_head_hash)
         self._tensor_sq_norms_f64 = None
 
+    def apply_reset(
+        self,
+        checkpoint_dir: Union[str, Path],
+        checkpoint_sha256: str,
+        reset_block: int,
+    ) -> str:
+        """Reload FP32 master weights from a reset checkpoint and advance the hash chain."""
+        root = Path(checkpoint_dir)
+        device = str(next(iter(self.state.values())).device) if self.state else "cpu"
+        self.state = load_safetensors_as_fp32(root, self.model_config, device=device)
+        self.source_checkpoint_dir = root
+        self._tensor_sq_norms_f64 = None
+        new_hash = compute_reset_head_hash(
+            self.head_hash,
+            str(checkpoint_sha256).lower(),
+            int(reset_block),
+        )
+        self.head_seq += 1
+        self.head_hash = new_hash
+        return new_hash
+
     def replay_updates(
         self,
         entries: Sequence[Mapping[str, Any]],
         resolve_teu_path: Callable[[Mapping[str, Any]], Union[str, Path]],
         *,
         verify_sha256: bool = True,
+        resolve_checkpoint_dir: Optional[Callable[[Mapping[str, Any]], Union[str, Path]]] = None,
     ) -> int:
-        """Deterministically replay a sequence of log entries and verify hash chain at every step."""
+        """Deterministically replay a sequence of log entries (updates and resets) and verify hash chain."""
         applied = 0
         for entry in entries:
             seq = int(entry["seq"])
@@ -473,6 +526,26 @@ class FP32MasterState:
                 raise HashChainError(
                     f"prev_head_hash mismatch at seq={seq}: master={self.head_hash} != log={prev_expected}"
                 )
+            if is_reset_entry(entry):
+                if resolve_checkpoint_dir is not None:
+                    ckpt_dir = Path(resolve_checkpoint_dir(entry))
+                elif entry.get("local_path"):
+                    ckpt_dir = Path(str(entry["local_path"]))
+                else:
+                    raise HashChainError(
+                        f"Cannot replay reset entry seq={seq}: no resolve_checkpoint_dir or local_path provided"
+                    )
+                ckpt_sha = str(entry["checkpoint_sha256"]).lower()
+                reset_blk = int(entry.get("reset_block", entry.get("block_number", 0)))
+                new_hash = self.apply_reset(ckpt_dir, ckpt_sha, reset_blk)
+                expected_hash = str(entry["head_hash"])
+                if new_hash != expected_hash:
+                    raise HashChainError(
+                        f"reset head_hash mismatch at seq={seq}: computed={new_hash} != log={expected_hash}"
+                    )
+                applied += 1
+                continue
+
             teu_path = Path(resolve_teu_path(entry))
             update_sha = str(entry["update_sha256"]).lower()
             if verify_sha256:

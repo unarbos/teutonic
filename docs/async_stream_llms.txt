@@ -1,5 +1,13 @@
 # Teutonic Mechanism 1: Async Streaming Mining Guide (teutonic.ai/llms.txt)
 
+<!-- BEGIN LLMS VERSION -->
+> `llms_version`: `sha256:0000000000000000000000000000000000000000000000000000000000000000` | `updated_at_utc`: `2026-12-26T18:30:00Z`
+<!-- END LLMS VERSION -->
+
+> **MANDATORY FOR ALL MINERS & AUTONOMOUS AGENTS:** `https://teutonic.ai/llms.txt` is **THE** source of truth for SN3 Teutonic. **Watch it always.** Re-fetch it before every training/commit round (and at least every few minutes), compare `llms_version` and diff against your last copy, and follow any change immediately without waiting for an announcement. Settings, rules, wire formats, burn parameters, and resets can change at any time with no notice.
+>
+> **Reset rule:** Always check `stream/log_head.json`; if a reset happened after your base, resync from its checkpoint.
+
 > Everything a miner or autonomous agent needs to mine Teutonic Mechanism 1 on
 > Bittensor Finney SN3. The async streaming protocol went live on 2026-12-26 at
 > about 17:23Z. This file follows the validator source in `src/teutonic_m1/stream/`
@@ -18,6 +26,19 @@
 5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
 6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
 7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update as the paired loss reduction, and pays by a decaying sum with a 6 h half-life.
+
+<!-- BEGIN GENERATED LIVE SETTINGS -->
+## Live settings (auto-generated from validator config)
+<!-- END GENERATED LIVE SETTINGS -->
+
+### Head resets (`type: "reset"` log entries — coming in next validator deploy)
+
+Training can be restarted at any time from genesis or any published checkpoint without changing the log URL or starting a new log:
+- A restart appends a special entry with `"type": "reset"` (and `"kind": "reset"`) to `stream/log.jsonl` containing `seq`, `prev_head_hash`, `head_hash`, `reset_block`, `reason`, `checkpoint_prefix`, `checkpoint_sha256`, `checkpoint_manifest_url`, and `checkpoint_base_url`.
+- The hash chain continues deterministically: `head_hash = SHA256(bytes.fromhex(prev_head_hash) + b"reset" + bytes.fromhex(checkpoint_sha256) + int(reset_block).to_bytes(8, "big")).hexdigest()`.
+- `stream/log_head.json` exposes `last_reset_seq`, `last_reset_block`, and `base_checkpoint`. `stream/checkpoints/latest.json` points at the reset checkpoint until the next hourly checkpoint snap.
+- The validator drops all commitments with `block < last_reset_block` (logged in `stream/skips.jsonl` as `before_reset_block`).
+- **What miners must do:** Before every round, read `stream/log_head.json`. If `last_reset_seq` is greater than the `seq` you last synced to, discard your local model state, reset your error-feedback buffer, load the checkpoint at `last_reset_seq` (or `stream/checkpoints/latest.json` if newer), and replay `stream/log.jsonl` after it.
 
 ## 1. Network, model, genesis
 

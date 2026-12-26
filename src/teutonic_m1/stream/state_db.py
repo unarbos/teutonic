@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS stream_updates (
     checkpoint_snap INTEGER NOT NULL DEFAULT 0,
     checkpoint_prefix TEXT,
     checkpoint_sha256 TEXT,
+    entry_type TEXT NOT NULL DEFAULT 'update',
+    reset_reason TEXT,
     applied_at_utc TEXT NOT NULL
 );
 
@@ -220,6 +222,7 @@ class StreamStateDB:
                 FROM stream_scores
                 """
             )
+            self._ensure_reset_columns()
 
     def close(self) -> None:
         with self._lock:
@@ -329,9 +332,67 @@ class StreamStateDB:
                 raise
         return genesis
 
+    def _ensure_reset_columns(self) -> None:
+        """Idempotently add entry_type and reset_reason columns to pre-reset DBs."""
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(stream_updates)").fetchall()
+        }
+        if "entry_type" not in cols:
+            self._conn.execute(
+                "ALTER TABLE stream_updates ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'update'"
+            )
+        if "reset_reason" not in cols:
+            self._conn.execute(
+                "ALTER TABLE stream_updates ADD COLUMN reset_reason TEXT"
+            )
+
     def get_genesis(self) -> Optional[dict[str, Any]]:
         raw = self.get_meta("genesis_json")
         return json.loads(raw) if raw else None
+
+    def get_last_reset_seq(self) -> Optional[int]:
+        raw = self.get_meta("last_reset_seq")
+        return int(raw) if raw is not None else None
+
+    def get_last_reset_block(self) -> Optional[int]:
+        raw = self.get_meta("last_reset_block")
+        return int(raw) if raw is not None else None
+
+    def get_base_checkpoint(self, *, r2_public_url: Optional[str] = None) -> Optional[dict[str, Any]]:
+        prefix = self.get_meta("base_checkpoint_prefix")
+        sha = self.get_meta("base_checkpoint_sha256")
+        if not prefix or not sha:
+            genesis = self.get_genesis()
+            if genesis is None:
+                return None
+            prefix = str(genesis.get("checkpoint_prefix") or "")
+            sha = str(genesis.get("checkpoint_sha256") or "")
+        if not prefix:
+            return None
+        prefix = prefix.rstrip("/")
+        base_url = self.get_meta("base_checkpoint_base_url")
+        manifest_url = self.get_meta("base_checkpoint_manifest_url")
+        if not base_url and r2_public_url:
+            base_url = f"{str(r2_public_url).rstrip('/')}/{prefix}"
+        if not manifest_url and base_url:
+            manifest_url = f"{base_url}/checkpoint_manifest.json"
+        out: dict[str, Any] = {
+            "prefix": prefix,
+            "checkpoint_sha256": sha,
+        }
+        if manifest_url:
+            out["manifest_url"] = manifest_url
+        if base_url:
+            out["base_url"] = base_url
+        return out
+
+    def get_log_head_reset_fields(self, *, r2_public_url: Optional[str] = None) -> dict[str, Any]:
+        return {
+            "last_reset_seq": self.get_last_reset_seq(),
+            "last_reset_block": self.get_last_reset_block(),
+            "base_checkpoint": self.get_base_checkpoint(r2_public_url=r2_public_url),
+        }
 
     # ----------------------------------------------------------- commitments
     def record_block_commitments(
@@ -503,10 +564,26 @@ class StreamStateDB:
 
     def get_last_applied_block_for_hotkey(self, hotkey: str) -> Optional[int]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT MAX(block_number) AS b FROM stream_updates WHERE hotkey = ?",
-                (str(hotkey),),
-            ).fetchone()
+            last_reset_seq = self.get_last_reset_seq()
+            if last_reset_seq is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT MAX(block_number) AS b FROM stream_updates
+                    WHERE hotkey = ?
+                      AND COALESCE(entry_type, 'update') = 'update'
+                      AND seq > ?
+                    """,
+                    (str(hotkey), int(last_reset_seq)),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT MAX(block_number) AS b FROM stream_updates
+                    WHERE hotkey = ?
+                      AND COALESCE(entry_type, 'update') = 'update'
+                    """,
+                    (str(hotkey),),
+                ).fetchone()
             if row is None or row["b"] is None:
                 return None
             return int(row["b"])
@@ -741,6 +818,121 @@ class StreamStateDB:
             "applied_at_utc": now,
         }
 
+    def record_reset(
+        self,
+        *,
+        seq: int,
+        prev_head_hash: str,
+        head_hash: str,
+        reset_block: int,
+        reason: str,
+        checkpoint_prefix: str,
+        checkpoint_sha256: str,
+        local_checkpoint_dir: Optional[str] = None,
+        r2_public_url: Optional[str] = None,
+        applied_at_utc: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Atomically record a type='reset' log entry, update checkpoint/reset meta, and drop pre-reset queued commits."""
+        now = applied_at_utc or _utc_now()
+        prefix = str(checkpoint_prefix).rstrip("/")
+        sha = str(checkpoint_sha256).lower()
+        base_url = f"{str(r2_public_url).rstrip('/')}/{prefix}" if r2_public_url else None
+        manifest_url = f"{base_url}/checkpoint_manifest.json" if base_url else None
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO stream_updates (
+                        seq, prev_head_hash, head_hash, uid, hotkey,
+                        block_number, extrinsic_index, commit_timestamp_utc,
+                        update_sha256, public_key, local_path, base_head_seq,
+                        norm_cap_ratio, tensor_scales_hex_json, norm_capped_count,
+                        checkpoint_snap, checkpoint_prefix, checkpoint_sha256,
+                        entry_type, reset_reason, applied_at_utc
+                    ) VALUES (?, ?, ?, -1, '', ?, -1, ?, '', '', ?, 0, 0.0, '{}', 0, 1, ?, ?, 'reset', ?, ?)
+                    """,
+                    (
+                        int(seq),
+                        str(prev_head_hash),
+                        str(head_hash),
+                        int(reset_block),
+                        now,
+                        str(local_checkpoint_dir) if local_checkpoint_dir is not None else None,
+                        prefix,
+                        sha,
+                        str(reason),
+                        now,
+                    ),
+                )
+                # Drop any still-unapplied commitments with block_number < reset_block
+                self._conn.execute(
+                    """
+                    UPDATE stream_commitments
+                    SET status = 'skipped',
+                        staged_path = NULL,
+                        reject_reason = 'before_reset_block',
+                        updated_at_utc = ?
+                    WHERE block_number < ?
+                      AND status IN ('pending', 'downloading', 'ready')
+                    """,
+                    (now, int(reset_block)),
+                )
+                meta_pairs = [
+                    ("head_seq", str(int(seq))),
+                    ("head_hash", str(head_hash)),
+                    ("last_checkpoint_seq", str(int(seq))),
+                    ("last_checkpoint_prefix", prefix),
+                    ("last_checkpoint_sha256", sha),
+                    ("last_checkpoint_at_utc", now),
+                    ("last_reset_seq", str(int(seq))),
+                    ("last_reset_block", str(int(reset_block))),
+                    ("last_reset_reason", str(reason)),
+                    ("base_checkpoint_prefix", prefix),
+                    ("base_checkpoint_sha256", sha),
+                ]
+                if local_checkpoint_dir is not None:
+                    meta_pairs.append(("last_checkpoint_local_dir", str(local_checkpoint_dir)))
+                if base_url is not None:
+                    meta_pairs.append(("base_checkpoint_base_url", base_url))
+                if manifest_url is not None:
+                    meta_pairs.append(("base_checkpoint_manifest_url", manifest_url))
+                for mk, mv in meta_pairs:
+                    self._conn.execute(
+                        """
+                        INSERT INTO stream_meta (key, value, updated_at_utc)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            value = excluded.value,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (mk, mv, now),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        entry: dict[str, Any] = {
+            "type": "reset",
+            "kind": "reset",
+            "seq": int(seq),
+            "prev_head_hash": str(prev_head_hash),
+            "head_hash": str(head_hash),
+            "reset_block": int(reset_block),
+            "reason": str(reason),
+            "checkpoint_prefix": prefix,
+            "checkpoint_sha256": sha,
+            "checkpoint_snap": True,
+            "applied_at_utc": now,
+        }
+        if manifest_url is not None:
+            entry["checkpoint_manifest_url"] = manifest_url
+        if base_url is not None:
+            entry["checkpoint_base_url"] = base_url
+        return entry
+
     def get_update(self, seq: int) -> Optional[dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
@@ -823,6 +1015,13 @@ class StreamStateDB:
         d = dict(row)
         d["tensor_scales_hex"] = json.loads(d.pop("tensor_scales_hex_json"))
         d["checkpoint_snap"] = bool(d["checkpoint_snap"])
+        entry_type = d.get("entry_type") or "update"
+        d["entry_type"] = entry_type
+        if entry_type == "reset":
+            d["type"] = "reset"
+            d["kind"] = "reset"
+            d["reset_block"] = int(d["block_number"])
+            d["reason"] = d.get("reset_reason") or ""
         return d
 
     # ---------------------------------------------------------------- scores
@@ -836,6 +1035,7 @@ class StreamStateDB:
                 SELECT u.* FROM stream_updates u
                 LEFT JOIN stream_scores s ON s.seq = u.seq
                 WHERE u.seq > ?
+                  AND COALESCE(u.entry_type, 'update') = 'update'
                   AND ((u.seq - 1) % ?) = ?
                   AND s.seq IS NULL
                 ORDER BY u.seq ASC

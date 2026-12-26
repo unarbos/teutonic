@@ -41,7 +41,8 @@ from teutonic_m1.stream.config import (
     DEFAULT_MINER_INTERVAL_SECONDS,
     DEFAULT_TOP_K,
 )
-from teutonic_m1.stream.master import FP32MasterState
+from teutonic_m1.stream.llms import DEFAULT_LLMS_URL, fetch_llms_txt, parse_llms_version
+from teutonic_m1.stream.master import FP32MasterState, is_reset_entry
 from teutonic_m1.stream.r2_stream import (
     StreamR2Client,
     unseal_stream_slots,
@@ -116,6 +117,8 @@ class StreamMiner:
         tokenizer: Any = None,
         offline: bool = False,
         offline_texts: Optional[list[str]] = None,
+        llms_url: Optional[str] = DEFAULT_LLMS_URL,
+        fetch_llms_fn: Optional[Callable[[str], str]] = None,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -152,12 +155,18 @@ class StreamMiner:
         self.tokenizer = tokenizer
         self.offline = bool(offline)
         self.offline_texts = offline_texts
+        self.llms_url = llms_url
+        self._fetch_llms_fn = fetch_llms_fn
 
         self.master: Optional[FP32MasterState] = None
         self._error_feedback_path = self.work_dir / "error_feedback.safetensors"
         self.error_feedback: dict[str, torch.Tensor] = self._load_error_feedback()
         self._used_slots_path = self.work_dir / "used_slots.json"
         self._used_object_keys: set[str] = self._load_used_slots()
+        self._sync_state_path = self.work_dir / "miner_sync_state.json"
+        sync_state = self._load_sync_state()
+        self._last_reset_seq: Optional[int] = sync_state.get("last_reset_seq")
+        self._last_llms_version: Optional[str] = sync_state.get("last_llms_version")
         self._round_idx = 0
 
     def _load_error_feedback(self) -> dict[str, torch.Tensor]:
@@ -188,6 +197,68 @@ class StreamMiner:
         safetensors_save_file(tensors, str(tmp_path))
         os.replace(tmp_path, self._error_feedback_path)
 
+    def reset_error_feedback(self) -> None:
+        """Clear in-memory and on-disk error-feedback buffer (called on stream reset)."""
+        self.error_feedback = {}
+        try:
+            self._error_feedback_path.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[miner] failed removing %s on reset: %s", self._error_feedback_path, exc)
+
+    def _load_sync_state(self) -> dict[str, Any]:
+        if self._sync_state_path.is_file():
+            try:
+                data = json.loads(self._sync_state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:  # noqa: BLE001
+                pass
+        return {}
+
+    def _save_sync_state(self) -> None:
+        payload = {
+            "last_reset_seq": self._last_reset_seq,
+            "last_llms_version": self._last_llms_version,
+        }
+        tmp_path = self._sync_state_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "
+", encoding="utf-8")
+        os.replace(tmp_path, self._sync_state_path)
+
+    def check_llms_version(self) -> Optional[dict[str, Any]]:
+        """Re-fetch llms.txt and warn whenever its llms_version changes."""
+        if self.offline and self._fetch_llms_fn is None:
+            return None
+        if not self.llms_url and self._fetch_llms_fn is None:
+            return None
+        try:
+            fetcher = self._fetch_llms_fn or fetch_llms_txt
+            text = fetcher(self.llms_url or DEFAULT_LLMS_URL)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[miner] failed fetching llms.txt (%s): %s", self.llms_url, exc)
+            return None
+        info = parse_llms_version(text)
+        if info is None or not info.get("sha256"):
+            return None
+        ver = str(info["sha256"])
+        changed = self._last_llms_version is not None and self._last_llms_version != ver
+        if changed:
+            logger.warning(
+                "[miner] teutonic.ai/llms.txt CHANGED: old=%s new=%s (updated_at_utc=%s) — review %s immediately",
+                str(self._last_llms_version)[:16],
+                ver[:16],
+                info.get("updated_at_utc"),
+                self.llms_url or DEFAULT_LLMS_URL,
+            )
+        if self._last_llms_version != ver:
+            self._last_llms_version = ver
+            self._save_sync_state()
+        return {
+            "sha256": ver,
+            "updated_at_utc": info.get("updated_at_utc"),
+            "changed": changed,
+        }
+
     def _load_used_slots(self) -> set[str]:
         if self._used_slots_path.is_file():
             try:
@@ -211,18 +282,60 @@ class StreamMiner:
         checkpoint_head_hash: Optional[str] = None,
         log_entries: Sequence[dict[str, Any]] = (),
         resolve_teu_path: Optional[Callable[[dict[str, Any]], Union[str, Path]]] = None,
+        resolve_checkpoint_dir: Optional[Callable[[dict[str, Any]], Union[str, Path]]] = None,
     ) -> FP32MasterState:
         """Sync local FP32MasterState from a local checkpoint directory + log entries."""
-        if self.master is None or self.master.head_seq < checkpoint_seq:
+        reset_entries = [e for e in log_entries if is_reset_entry(e)]
+        latest_reset = max(reset_entries, key=lambda e: int(e["seq"])) if reset_entries else None
+        last_reset_seq = int(latest_reset["seq"]) if latest_reset is not None else None
+
+        reset_triggered = (
+            last_reset_seq is not None
+            and (
+                (self.master is not None and self.master.head_seq < last_reset_seq)
+                or (
+                    self._last_reset_seq != last_reset_seq
+                    and (self.master is not None or bool(self.error_feedback))
+                )
+            )
+        )
+        if reset_triggered and latest_reset is not None:
+            logger.warning(
+                "[miner] Detected stream reset at seq=%d (block=%s, reason=%s); resetting local state and error feedback",
+                last_reset_seq,
+                latest_reset.get("reset_block"),
+                latest_reset.get("reason", ""),
+            )
+            self.reset_error_feedback()
+            self.master = None
+
+        if last_reset_seq is not None and checkpoint_seq < last_reset_seq and latest_reset is not None:
+            ckpt_dir_use = (
+                Path(resolve_checkpoint_dir(latest_reset))
+                if resolve_checkpoint_dir is not None
+                else Path(checkpoint_dir)
+            )
+            ckpt_seq_use = last_reset_seq
+            ckpt_hash_use = str(latest_reset["head_hash"])
+        else:
+            ckpt_dir_use = Path(checkpoint_dir)
+            ckpt_seq_use = int(checkpoint_seq)
+            ckpt_hash_use = checkpoint_head_hash
+
+        if self.master is None or self.master.head_seq < ckpt_seq_use:
             self.master = FP32MasterState.from_checkpoint(
-                checkpoint_dir,
+                ckpt_dir_use,
                 self.model_config,
-                head_seq=checkpoint_seq,
-                head_hash=checkpoint_head_hash,
+                head_seq=ckpt_seq_use,
+                head_hash=ckpt_hash_use,
                 chunk_size=self.chunk_size,
                 k=self.k,
                 device="cpu",
             )
+        if last_reset_seq is not None and self._last_reset_seq != last_reset_seq:
+            self._last_reset_seq = last_reset_seq
+            self._save_sync_state()
+
         if log_entries and resolve_teu_path is not None:
             pending = [
                 e for e in log_entries
@@ -233,15 +346,57 @@ class StreamMiner:
         return self.master
 
     def sync_from_r2(self) -> FP32MasterState:
-        """Sync from public R2 `stream/checkpoints/latest.json` + `stream/log.jsonl`."""
+        """Sync from public R2 `stream/log_head.json`, `stream/checkpoints/latest.json`, and `stream/log.jsonl`."""
         if self.r2_client is None:
             raise RuntimeError("No r2_client configured for sync_from_r2")
+
+        log_head: dict[str, Any] = {}
+        try:
+            log_head = self.r2_client.fetch_log_head()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[miner] could not fetch log_head.json (falling back to log.jsonl): %s", exc)
 
         entries = self.r2_client.fetch_log_entries()
         if not entries:
             raise RuntimeError("Empty stream/log.jsonl on R2")
 
         genesis = entries[0]
+        reset_entries = [e for e in entries if is_reset_entry(e)]
+        latest_reset_entry = max(reset_entries, key=lambda e: int(e["seq"])) if reset_entries else None
+
+        head_reset_seq_raw = log_head.get("last_reset_seq")
+        last_reset_seq: Optional[int] = (
+            int(head_reset_seq_raw)
+            if head_reset_seq_raw is not None
+            else (int(latest_reset_entry["seq"]) if latest_reset_entry is not None else None)
+        )
+
+        # Detect if a reset occurred after the seq we last synced to
+        reset_triggered = (
+            last_reset_seq is not None
+            and (
+                (self.master is not None and self.master.head_seq < last_reset_seq)
+                or (
+                    self._last_reset_seq != last_reset_seq
+                    and (self.master is not None or bool(self.error_feedback) or self._error_feedback_path.is_file())
+                )
+            )
+        )
+        if reset_triggered:
+            reset_blk = log_head.get("last_reset_block") or (
+                latest_reset_entry.get("reset_block") if latest_reset_entry else None
+            )
+            reset_reason = latest_reset_entry.get("reason", "") if latest_reset_entry else ""
+            logger.warning(
+                "[miner] Detected stream reset at seq=%d (block=%s, reason=%s); "
+                "discarding local state, resetting error-feedback buffer, and resyncing from reset checkpoint.",
+                last_reset_seq,
+                reset_blk,
+                reset_reason,
+            )
+            self.reset_error_feedback()
+            self.master = None
+
         try:
             latest_ckpt = self.r2_client.fetch_latest_checkpoint()
             ckpt_seq = int(latest_ckpt["seq"])
@@ -251,6 +406,22 @@ class StreamMiner:
             ckpt_seq = 0
             ckpt_prefix = str(genesis["checkpoint_prefix"])
             ckpt_head_hash = str(genesis["head_hash"])
+
+        # If a reset happened after latest.json's seq, load directly from the reset checkpoint
+        if last_reset_seq is not None and ckpt_seq < last_reset_seq:
+            if latest_reset_entry is not None and int(latest_reset_entry["seq"]) == last_reset_seq:
+                ckpt_seq = last_reset_seq
+                ckpt_prefix = str(latest_reset_entry["checkpoint_prefix"])
+                ckpt_head_hash = str(latest_reset_entry["head_hash"])
+            elif isinstance(log_head.get("base_checkpoint"), dict):
+                bc = log_head["base_checkpoint"]
+                ckpt_seq = last_reset_seq
+                ckpt_prefix = str(bc["prefix"])
+                ckpt_head_hash = str(
+                    latest_reset_entry["head_hash"]
+                    if latest_reset_entry is not None
+                    else log_head.get("head_hash", "")
+                )
 
         if self.master is None or self.master.head_seq < ckpt_seq:
             local_ckpt = self.checkpoints_dir / f"seq_{ckpt_seq:08d}"
@@ -265,6 +436,10 @@ class StreamMiner:
                 k=self.k,
                 device="cpu",
             )
+
+        if last_reset_seq is not None and self._last_reset_seq != last_reset_seq:
+            self._last_reset_seq = last_reset_seq
+            self._save_sync_state()
 
         update_entries = [
             e for e in entries
@@ -556,7 +731,8 @@ class StreamMiner:
                 if stop_event is not None and stop_event.is_set():
                     break
 
-                # Sync to the latest head right before each training round
+                # Re-fetch llms.txt to detect any rule/setting/format updates, then sync head
+                self.check_llms_version()
                 self.sync_from_r2()
                 teu_path, sha_hex, base_seq, mean_loss = self.train_and_encode()
                 logger.info(

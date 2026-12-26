@@ -24,7 +24,11 @@ from teutonic_m1.model.config import get_config
 from teutonic_m1.model.init_checkpoint import init_checkpoint
 from teutonic_m1.storage.r2 import canonical_checkpoint_sha256, sha256_file
 from teutonic_m1.stream.config import StreamConfig
-from teutonic_m1.stream.master import FP32MasterState, HashChainError
+from teutonic_m1.stream.master import (
+    FP32MasterState,
+    HashChainError,
+    compute_reset_head_hash,
+)
 from teutonic_m1.stream.r2_stream import (
     StreamR2Publisher,
     stream_checkpoint_prefix,
@@ -162,14 +166,112 @@ def init_stream_genesis(
             checkpoint_sha256=actual_sha,
             head_hash=actual_sha,
         )
+        prefix = cfg.genesis_checkpoint_prefix.rstrip("/")
+        base_url = f"{cfg.r2_public_url.rstrip('/')}/{prefix}"
         r2_publisher.publish_log_and_head(
             cfg.log_path,
             head_seq=0,
             head_hash=actual_sha,
             latest_checkpoint_seq=0,
+            last_reset_seq=None,
+            last_reset_block=None,
+            base_checkpoint={
+                "prefix": prefix,
+                "checkpoint_sha256": actual_sha,
+                "manifest_url": f"{base_url}/checkpoint_manifest.json",
+                "base_url": base_url,
+            },
         )
 
     return genesis
+
+
+def perform_stream_reset(
+    cfg: StreamConfig,
+    *,
+    checkpoint_prefix: str,
+    checkpoint_dir: Union[str, Path],
+    reset_block: int,
+    reason: str = "operator reset",
+    expected_checkpoint_sha256: Optional[str] = None,
+    r2_publisher: Optional[StreamR2Publisher] = None,
+) -> dict[str, Any]:
+    """Append a deterministic type='reset' entry to the hash-chained log and update R2 pointers.
+
+    The validator process should be stopped before invoking this so the on-disk DB/log and
+    in-memory FP32MasterState cannot diverge. On restart, recover_master_state() loads
+    the reset checkpoint at the new seq and continues normally, dropping all commitments
+    with block_number < reset_block.
+    """
+    cfg.ensure_dirs()
+    ckpt_dir = Path(checkpoint_dir)
+    if not ckpt_dir.is_dir() or not (
+        (ckpt_dir / "model.safetensors").is_file()
+        or (ckpt_dir / "model.safetensors.index.json").is_file()
+    ):
+        raise FileNotFoundError(
+            f"Reset checkpoint directory missing or incomplete: {ckpt_dir}"
+        )
+
+    actual_sha = _compute_local_checkpoint_sha256(ckpt_dir).lower()
+    if expected_checkpoint_sha256 and actual_sha != str(expected_checkpoint_sha256).lower():
+        raise ValueError(
+            f"Reset checkpoint SHA-256 mismatch: got {actual_sha}, "
+            f"expected {expected_checkpoint_sha256}"
+        )
+
+    with StreamStateDB(cfg.state_db_path) as db:
+        prev_seq = db.get_head_seq()
+        prev_head_hash = db.get_head_hash()
+        if not prev_head_hash:
+            raise RuntimeError(
+                "State DB has no genesis head_hash; run stream-init-genesis first."
+            )
+        new_seq = prev_seq + 1
+        new_head_hash = compute_reset_head_hash(prev_head_hash, actual_sha, int(reset_block))
+        entry = db.record_reset(
+            seq=new_seq,
+            prev_head_hash=prev_head_hash,
+            head_hash=new_head_hash,
+            reset_block=int(reset_block),
+            reason=str(reason),
+            checkpoint_prefix=str(checkpoint_prefix),
+            checkpoint_sha256=actual_sha,
+            local_checkpoint_dir=str(ckpt_dir.resolve()),
+            r2_public_url=cfg.r2_public_url,
+        )
+        reset_fields = db.get_log_head_reset_fields(r2_public_url=cfg.r2_public_url)
+
+    with open(cfg.log_path, "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(entry, separators=(",", ":")) + "
+")
+
+    if r2_publisher is not None:
+        r2_publisher.publish_latest_checkpoint(
+            seq=new_seq,
+            prefix=str(checkpoint_prefix),
+            checkpoint_sha256=actual_sha,
+            head_hash=new_head_hash,
+        )
+        r2_publisher.publish_log_and_head(
+            cfg.log_path,
+            head_seq=new_seq,
+            head_hash=new_head_hash,
+            latest_checkpoint_seq=new_seq,
+            last_reset_seq=reset_fields["last_reset_seq"],
+            last_reset_block=reset_fields["last_reset_block"],
+            base_checkpoint=reset_fields["base_checkpoint"],
+        )
+
+    logger.info(
+        "Recorded stream reset seq=%d reset_block=%d checkpoint=%s head=%s reason=%r",
+        new_seq,
+        int(reset_block),
+        str(checkpoint_prefix).rstrip("/"),
+        new_head_hash[:12],
+        str(reason),
+    )
+    return entry
 
 
 def recover_master_state(
@@ -222,7 +324,18 @@ def recover_master_state(
             fname = f"{int(entry['seq']):08d}_{str(entry['update_sha256'])[:16]}.teu"
             return cfg.updates_dir / fname
 
-        master.replay_updates(updates, _resolve, verify_sha256=True)
+        def _resolve_ckpt(entry: dict[str, Any]) -> Path:
+            lp = entry.get("local_path")
+            if lp and Path(str(lp)).is_dir():
+                return Path(str(lp))
+            return cfg.checkpoints_dir / f"seq_{int(entry['seq']):08d}"
+
+        master.replay_updates(
+            updates,
+            _resolve,
+            verify_sha256=True,
+            resolve_checkpoint_dir=_resolve_ckpt,
+        )
 
     if master.head_seq != head_seq or master.head_hash != expected_head_hash:
         raise HashChainError(
@@ -291,6 +404,9 @@ class StreamApplyEngine:
         head_seq: int,
         head_hash: str,
         latest_checkpoint_seq: int,
+        last_reset_seq: Optional[int] = None,
+        last_reset_block: Optional[int] = None,
+        base_checkpoint: Optional[dict[str, Any]] = None,
     ) -> None:
         try:
             if self.r2_publisher is None:
@@ -302,6 +418,9 @@ class StreamApplyEngine:
                 head_seq=head_seq,
                 head_hash=head_hash,
                 latest_checkpoint_seq=latest_checkpoint_seq,
+                last_reset_seq=last_reset_seq,
+                last_reset_block=last_reset_block,
+                base_checkpoint=base_checkpoint,
             )
             logger.info(
                 "Published seq=%d to R2 in %.2fs", head_seq, time.monotonic() - t0
@@ -330,8 +449,13 @@ class StreamApplyEngine:
         if target_block <= last_scanned:
             return 0
 
+        last_reset_block = self.db.get_last_reset_block()
         total_new = 0
         for blk in range(last_scanned + 1, target_block + 1):
+            if last_reset_block is not None and blk < last_reset_block:
+                # Drop commitments before the last reset_block while advancing scan cursor
+                self.db.record_block_commitments(blk, [])
+                continue
             commits = self.chain_client.scan_block(blk)
             rows = [
                 {
@@ -345,6 +469,7 @@ class StreamApplyEngine:
                     "raw_payload": c.raw_payload,
                 }
                 for c in commits
+                if last_reset_block is None or int(c.block_number) >= last_reset_block
             ]
             total_new += self.db.record_block_commitments(blk, rows)
         return total_new
@@ -435,6 +560,7 @@ class StreamApplyEngine:
         from the same hotkey within min_hotkey_spacing_blocks until that earlier one resolves.
         """
         min_spacing = int(self.cfg.min_hotkey_spacing_blocks)
+        last_reset_block = self.db.get_last_reset_block()
         unapplied = self.db.list_unapplied_commitments(limit=64)
         last_applied_cache: dict[str, Optional[int]] = {}
         earliest_pending_blk: dict[str, int] = {}
@@ -445,6 +571,10 @@ class StreamApplyEngine:
             ext_idx = int(row["extrinsic_index"])
             hk = str(row["hotkey"])
             status = str(row["status"])
+
+            if last_reset_block is not None and blk < last_reset_block:
+                # Guaranteed skip in apply_next_ready(): never download pre-reset commits
+                continue
 
             if min_spacing > 0:
                 if hk not in last_applied_cache:
@@ -510,6 +640,36 @@ class StreamApplyEngine:
             if status == "rejected":
                 # Mark as skipped so cursor advances without incrementing head_seq
                 self.db.update_commitment_status(blk, ext_idx, "skipped")
+                continue
+
+            last_reset_block = self.db.get_last_reset_block()
+            if last_reset_block is not None and blk < last_reset_block:
+                staged_str = nxt.get("staged_path")
+                if staged_str:
+                    Path(str(staged_str)).unlink(missing_ok=True)
+                hotkey = str(nxt["hotkey"])
+                skip_rec = self.db.record_skipped_commitment(
+                    block_number=blk,
+                    extrinsic_index=ext_idx,
+                    uid=int(nxt["uid"]),
+                    hotkey=hotkey,
+                    commit_timestamp_utc=str(nxt["commit_timestamp_utc"]),
+                    sha256_hex=str(nxt["sha256_hex"]).lower(),
+                    reason="before_reset_block",
+                )
+                with open(self.cfg.skips_log_path, "a", encoding="utf-8") as sf:
+                    sf.write(json.dumps(skip_rec, separators=(",", ":")) + "
+")
+                if self.r2_publisher is not None:
+                    self._publish_pool.submit(self._publish_skips_bg, self.cfg.skips_log_path)
+                logger.info(
+                    "Skipped uid=%d hotkey=%s block=%d:%d reason=before_reset_block last_reset_block=%d",
+                    skip_rec["uid"],
+                    hotkey[:8],
+                    blk,
+                    ext_idx,
+                    last_reset_block,
+                )
                 continue
 
             min_spacing = int(self.cfg.min_hotkey_spacing_blocks)
@@ -633,6 +793,9 @@ class StreamApplyEngine:
             # so R2 latency never blocks the next serial apply.
             if self.r2_publisher is not None:
                 log_snapshot = self.cfg.log_path.read_bytes()
+                reset_fields = self.db.get_log_head_reset_fields(
+                    r2_public_url=self.cfg.r2_public_url
+                )
                 self._publish_pool.submit(
                     self._publish_applied_bg,
                     archive_path,
@@ -641,6 +804,9 @@ class StreamApplyEngine:
                     next_seq,
                     new_head_hash,
                     self._last_checkpoint_seq,
+                    reset_fields["last_reset_seq"],
+                    reset_fields["last_reset_block"],
+                    reset_fields["base_checkpoint"],
                 )
 
             total_s = time.monotonic() - t_start

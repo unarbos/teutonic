@@ -12,6 +12,7 @@ from typing import Any, Mapping, Optional
 from teutonic_m1.dashboard.live import SITE_DASHBOARD_KEY, SiteDashboardPublisher
 from teutonic_m1.model.config import get_config
 from teutonic_m1.stream.config import StreamConfig
+from teutonic_m1.stream.master import is_reset_entry
 from teutonic_m1.stream.state_db import StreamStateDB
 from teutonic_m1.stream.weights import compute_stream_weights
 from teutonic_m1.stream.wire import build_canonical_schema
@@ -76,6 +77,8 @@ def build_stream_dashboard(
     hk_to_uid: dict[str, int] = dict(hotkey_to_uid) if hotkey_to_uid is not None else {}
     if not hk_to_uid:
         for u in all_updates:
+            if is_reset_entry(u):
+                continue
             hk_to_uid[str(u["hotkey"])] = int(u["uid"])
 
     decayed_scores, normalized_weights, dests, weights_u16 = compute_stream_weights(
@@ -90,6 +93,8 @@ def build_stream_dashboard(
     # Aggregate per-miner stats
     miner_stats: dict[str, dict[str, Any]] = {}
     for u in all_updates:
+        if is_reset_entry(u):
+            continue
         hk = str(u["hotkey"])
         uid = hk_to_uid.get(hk, int(u["uid"]))
         st = miner_stats.setdefault(
@@ -131,6 +136,30 @@ def build_stream_dashboard(
     recent_updates: list[dict[str, Any]] = []
     for u in recent_updates_raw:
         seq = int(u["seq"])
+        if is_reset_entry(u):
+            recent_updates.append(
+                {
+                    "type": "reset",
+                    "seq": seq,
+                    "uid": None,
+                    "hotkey": "",
+                    "block": int(u["block_number"]),
+                    "extrinsic_index": None,
+                    "status": "reset",
+                    "reason": u.get("reset_reason") or "",
+                    "checkpoint_prefix": u.get("checkpoint_prefix"),
+                    "checkpoint_sha256": u.get("checkpoint_sha256"),
+                    "delta_loss": None,
+                    "se": None,
+                    "loss_before": None,
+                    "loss_after": None,
+                    "norm_capped_count": 0,
+                    "checkpoint_snap": True,
+                    "applied_at_utc": u["applied_at_utc"],
+                    "scored_at_utc": None,
+                }
+            )
+            continue
         sc = score_by_seq.get(seq)
         recent_updates.append(
             {
@@ -188,6 +217,9 @@ def build_stream_dashboard(
             "last_checkpoint_seq": last_ckpt_seq,
             "last_checkpoint_sha256": last_ckpt_sha,
             "last_checkpoint_at_utc": last_ckpt_at,
+            "last_reset_seq": db.get_last_reset_seq(),
+            "last_reset_block": db.get_last_reset_block(),
+            "base_checkpoint": db.get_base_checkpoint(r2_public_url=cfg.r2_public_url),
             "half_life_hours": float(cfg.half_life_hours),
             "norm_cap_ratio": float(cfg.norm_cap_ratio),
             "chunk_size": int(cfg.chunk_size),

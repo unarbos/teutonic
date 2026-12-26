@@ -28,6 +28,7 @@ from teutonic_m1.storage.r2 import (
 from teutonic_m1.stream.apply_loop import (
     StreamApplyEngine,
     init_stream_genesis,
+    perform_stream_reset,
     recover_master_state,
 )
 from teutonic_m1.stream.chain import StreamChainClient
@@ -54,6 +55,7 @@ from teutonic_m1.stream.config import (
     StreamConfig,
 )
 from teutonic_m1.stream.dashboard import StreamDashboardPublisher
+from teutonic_m1.stream.llms import SiteLlmsPublisher, render_llms_txt
 from teutonic_m1.stream.master import load_safetensors_as_fp32
 from teutonic_m1.stream.miner import StreamMiner
 from teutonic_m1.stream.r2_stream import StreamR2Client, StreamR2Publisher
@@ -327,6 +329,55 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_sc.add_argument("--offline", action="store_true")
     p_sc.add_argument("--poll-seconds", type=float, default=2.0)
 
+    p_rst = sub.add_parser(
+        "stream-reset",
+        help="Append a type='reset' entry to the hash-chained log from genesis or any published checkpoint",
+    )
+    p_rst.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_rst.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_rst.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_rst.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_rst.add_argument(
+        "--checkpoint-prefix",
+        default=GENESIS_CHECKPOINT_PREFIX,
+        help="R2 prefix of the reset base checkpoint (default: genesis checkpoints/mech1/epoch_0000)",
+    )
+    p_rst.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Local checkpoint directory (downloaded from R2 if absent)",
+    )
+    p_rst.add_argument("--expected-sha256", default=None, help="Optional expected checkpoint_sha256")
+    p_rst.add_argument(
+        "--reset-block",
+        type=int,
+        default=None,
+        help="Block threshold; commitments with block < reset_block are dropped (default: current_block + --block-margin)",
+    )
+    p_rst.add_argument("--block-margin", type=int, default=5, help="Blocks ahead of current block when --reset-block is omitted")
+    p_rst.add_argument("--reason", default="operator reset", help="Human-readable reset reason recorded in log.jsonl")
+    p_rst.add_argument("--r2-public-url", default=DEFAULT_R2_PUBLIC_URL)
+    p_rst.add_argument("--publish-llms", action=argparse.BooleanOptionalAction, default=True)
+
+    p_llms = sub.add_parser(
+        "stream-publish-llms",
+        help="Render llms.txt from template + live validator config and optionally upload ONLY llms.txt to teutonic-site",
+    )
+    p_llms.add_argument("--work-dir", type=Path, default=Path("runs/stream"))
+    p_llms.add_argument("--scale", default="35b", choices=["35b", "tiny"])
+    p_llms.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    p_llms.add_argument("--k", type=int, default=DEFAULT_TOP_K)
+    p_llms.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
+    p_llms.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
+    p_llms.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
+    p_llms.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
+    p_llms.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS)
+    p_llms.add_argument("--template", type=Path, default=None)
+    p_llms.add_argument("--out", type=Path, default=None, help="Optional path to write rendered llms.txt locally")
+    p_llms.add_argument("--reset-deployed", action=argparse.BooleanOptionalAction, default=True)
+    p_llms.add_argument("--dry-run", action="store_true", help="Render and print hash without uploading to R2")
+
 
 def handle_validator_stream_cmd(
     args: argparse.Namespace,
@@ -458,11 +509,30 @@ def handle_validator_stream_cmd(
             getattr(args, "site_r2_env", None),
             local_copy=cfg.work_dir / "mech1-dashboard.json",
         )
+        llms_pub = SiteLlmsPublisher.from_env(
+            getattr(args, "site_r2_env", None),
+            local_copy=cfg.work_dir / "llms.txt",
+        )
         scorer_procs: list[subprocess.Popen] = []
 
         try:
             with StreamStateDB(cfg.state_db_path) as db:
                 master = recover_master_state(cfg, db, device="cpu")
+                if llms_pub is not None:
+                    try:
+                        now_blk_init = int(chain_client.current_block())
+                        burn_init = chain_client.fetch_commit_burn_config()
+                        llms_text, llms_sha = render_llms_txt(
+                            cfg,
+                            db=db,
+                            burn_config=burn_init,
+                            current_block=now_blk_init,
+                            reset_deployed=True,
+                        )
+                        if llms_pub.publish_text(llms_text):
+                            logger.info("Published llms.txt to teutonic-site (sha256=%s)", llms_sha[:16])
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Startup llms.txt publish failed (continuing): %s", exc)
                 engine = StreamApplyEngine(
                     cfg, db, master, r2_publisher=r2_pub, chain_client=chain_client
                 )
@@ -612,6 +682,129 @@ def handle_validator_stream_cmd(
                     pass
             guard.release()
             chain_client.close()
+        return 0
+
+    if args.cmd == "stream-reset":
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            r2_public_url=args.r2_public_url,
+        )
+        cfg.ensure_dirs()
+        r2_pub = _build_r2_publisher(args)
+        reset_block = args.reset_block
+        chain_client = None
+        burn_cfg = None
+        if reset_block is None:
+            chain_client = StreamChainClient(
+                ws_url=args.ws_url,
+                netuid=args.netuid,
+                mecid=args.mecid,
+                channel=args.channel,
+            )
+            cur_blk = int(chain_client.current_block())
+            reset_block = cur_blk + max(0, int(args.block_margin))
+            try:
+                burn_cfg = chain_client.fetch_commit_burn_config()
+            except Exception:  # noqa: BLE001
+                burn_cfg = None
+        try:
+            prefix = str(args.checkpoint_prefix).rstrip("/")
+            if args.checkpoint_dir is not None:
+                ckpt_dir = Path(args.checkpoint_dir)
+            else:
+                slug = prefix.replace("/", "_")
+                ckpt_dir = cfg.checkpoints_dir / f"reset_{slug}"
+                if not ckpt_dir.is_dir() or not (
+                    (ckpt_dir / "model.safetensors").is_file()
+                    or (ckpt_dir / "model.safetensors.index.json").is_file()
+                ):
+                    r2_cli = StreamR2Client(public_url=cfg.r2_public_url)
+                    r2_cli.download_checkpoint(prefix, ckpt_dir)
+
+            entry = perform_stream_reset(
+                cfg,
+                checkpoint_prefix=prefix,
+                checkpoint_dir=ckpt_dir,
+                reset_block=int(reset_block),
+                reason=str(args.reason),
+                expected_checkpoint_sha256=args.expected_sha256,
+                r2_publisher=r2_pub,
+            )
+
+            if args.publish_llms and getattr(args, "site_r2_env", None):
+                llms_pub = SiteLlmsPublisher.from_env(
+                    args.site_r2_env,
+                    local_copy=cfg.work_dir / "llms.txt",
+                )
+                if llms_pub is not None:
+                    with StreamStateDB(cfg.state_db_path) as db:
+                        llms_text, llms_sha = render_llms_txt(
+                            cfg,
+                            db=db,
+                            burn_config=burn_cfg,
+                            current_block=int(reset_block),
+                            reset_deployed=True,
+                        )
+                    llms_pub.publish_text(llms_text)
+                    logger.info("Published updated llms.txt (sha256=%s)", llms_sha[:16])
+
+            print(json.dumps(entry, indent=2, sort_keys=True))
+            return 0
+        finally:
+            if chain_client is not None:
+                chain_client.close()
+
+    if args.cmd == "stream-publish-llms":
+        cfg = StreamConfig(
+            model_scale=args.scale,
+            chunk_size=args.chunk_size,
+            k=args.k,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+            ws_url=args.ws_url,
+            work_dir=args.work_dir,
+            norm_cap_ratio=args.norm_cap_ratio,
+            norm_cap_floor=args.norm_cap_floor,
+            half_life_hours=args.half_life_hours,
+            num_scorers=args.num_scorers,
+            min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
+        )
+        db_obj: Optional[StreamStateDB] = None
+        if cfg.state_db_path.is_file():
+            db_obj = StreamStateDB(cfg.state_db_path)
+        try:
+            llms_text, llms_sha = render_llms_txt(
+                cfg,
+                template_path=args.template,
+                db=db_obj,
+                reset_deployed=args.reset_deployed,
+            )
+        finally:
+            if db_obj is not None:
+                db_obj.close()
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(llms_text, encoding="utf-8")
+        uploaded = False
+        if not args.dry_run:
+            llms_pub = SiteLlmsPublisher.from_env(
+                getattr(args, "site_r2_env", None),
+                local_copy=cfg.work_dir / "llms.txt" if cfg.work_dir.exists() else None,
+            )
+            if llms_pub is None:
+                raise RuntimeError("SiteLlmsPublisher could not initialize; pass --site-r2-env or --dry-run")
+            uploaded = llms_pub.publish_text(llms_text)
+            if not uploaded:
+                return 1
+        print(json.dumps({"sha256": llms_sha, "bytes": len(llms_text.encode("utf-8")), "uploaded": uploaded}, indent=2))
         return 0
 
     return None

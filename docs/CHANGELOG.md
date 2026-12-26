@@ -1,0 +1,32 @@
+# Teutonic Mechanism 1 (SN3) Async Stream Changelog
+
+All timestamps in UTC. Miners and autonomous agents should also monitor `https://teutonic.ai/llms.txt` (`llms_version`) before every round.
+
+## Pending / Upcoming
+
+- **Head reset (`type: "reset"` log entries) & auto-generated `llms.txt` (ready on `head-reset`, deploying on next validator restart):**
+  - Restarts append a `type: "reset"` entry to `stream/log.jsonl` with deterministic `head_hash = SHA256(prev_head_hash || b"reset" || checkpoint_sha256 || uint64_be(reset_block))`.
+  - `stream/log_head.json` gains `last_reset_seq`, `last_reset_block`, and `base_checkpoint`.
+  - Validator drops commitments with `block < last_reset_block`.
+  - Reference miner checks `llms.txt` (`llms_version`) and `log_head.json` every round, automatically resyncing and resetting error feedback on a reset.
+- **Continuous always-busy GPU scoring (in progress):**
+  - Idle scorer GPUs keep accumulating additional eval batches on recent updates to drive down standard error, preempting immediately whenever a new update arrives.
+  - Dashboard adds `eval_samples`, `eval_batches`, and `eval_tokens` columns.
+- **TEU2 sparse diff wire format (in progress on `teu2`):**
+  - Compressed byte-budgeted sparse/dense per-tensor diffs with selectable `int8`/`fp16`/`bf16` values alongside backward-compatible `TEU1`.
+
+## 2026-12-26
+
+- **18:25Z — `llms.txt` source-of-truth mandate & `llms_version` banner:**
+  - Added machine-checkable `llms_version` (`sha256` + `updated_at_utc`) and explicit requirement that miners/agents re-fetch `https://teutonic.ai/llms.txt` before every round (and at least every few minutes) and follow changes immediately.
+- **18:09Z — 25-block per-hotkey commit spacing & fast apply (`88703c6`):**
+  - Enforced `min_hotkey_spacing_blocks=25` per hotkey; skipped commits are logged publicly to `stream/skips.jsonl` and shown on the dashboard.
+  - Replaced full 35B weight norm rescan with incremental FP32 norm tracking (~3 min -> ~2 s per update) and moved R2 log/dashboard publishing to background workers.
+- **18:10Z — First miner weights set on Finney (`block 9808682`):**
+  - Decayed paired `delta_loss` scoring live on chain.
+- **18:05Z — Live commit-burn decay & `Proxy.proxy` unwrapping (`052ee34`, `790dcfe`):**
+  - Computed live decayed channel-1 burn price from `Commitments.CommitBurnConfig(3, 1)`.
+  - Unwrapped `Proxy.proxy` commitments and updated reference miner to commit immediately after encoding.
+- **17:23Z — Async streaming protocol launch on SN3:**
+  - Went live on Bittensor Finney (`netuid=3, mecid=0, channel=1`, prefix `m1s:1:`).
+  - Genesis checkpoint: `checkpoints/mech1/epoch_0000` (`sha256=51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`), model `teutonic-looped-qwen-35b` (35,015,229,440 params, 381 tensors), wire format `TEU1` (376,140,288 bytes), 8 GPU scorers, 6 h pay half-life.

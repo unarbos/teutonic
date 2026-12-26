@@ -255,6 +255,9 @@ class StreamR2Publisher:
         head_seq: int,
         head_hash: str,
         latest_checkpoint_seq: int,
+        last_reset_seq: Optional[int] = None,
+        last_reset_block: Optional[int] = None,
+        base_checkpoint: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if self.public_store is None:
             return
@@ -264,10 +267,13 @@ class StreamR2Publisher:
             content_type="application/x-ndjson",
             cache_control="no-cache, must-revalidate",
         )
-        head_obj = {
+        head_obj: dict[str, Any] = {
             "head_seq": int(head_seq),
             "head_hash": head_hash,
             "latest_checkpoint_seq": int(latest_checkpoint_seq),
+            "last_reset_seq": int(last_reset_seq) if last_reset_seq is not None else None,
+            "last_reset_block": int(last_reset_block) if last_reset_block is not None else None,
+            "base_checkpoint": dict(base_checkpoint) if base_checkpoint is not None else None,
             "updated_at_utc": _utc_iso(),
         }
         self.public_store.upload_json(
@@ -308,6 +314,9 @@ class StreamR2Publisher:
         head_seq: int,
         head_hash: str,
         latest_checkpoint_seq: int,
+        last_reset_seq: Optional[int] = None,
+        last_reset_block: Optional[int] = None,
+        base_checkpoint: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if self.public_store is None:
             return
@@ -323,6 +332,9 @@ class StreamR2Publisher:
                 head_seq=head_seq,
                 head_hash=head_hash,
                 latest_checkpoint_seq=latest_checkpoint_seq,
+                last_reset_seq=last_reset_seq,
+                last_reset_block=last_reset_block,
+                base_checkpoint=base_checkpoint,
             )
         finally:
             if tmp_path is not None:
