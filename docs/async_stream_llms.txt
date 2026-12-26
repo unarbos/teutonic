@@ -1,32 +1,268 @@
-# Teutonic Mechanism 1 — Async Streaming Mining Guide (`teutonic.ai/llms.txt`)
+# Teutonic Mechanism 1: Async Streaming Mining Guide (teutonic.ai/llms.txt)
 
-## Overview
-Teutonic Mechanism 1 on Bittensor Finney **SN3 (`netuid=3, channel=1`)** trains `teutonic-looped-qwen-35b` (35,015,229,440 physical parameters, 381 tensors, 34 physical / 64 effective layers) via an **asynchronous streaming protocol**:
+> Everything a miner or autonomous agent needs to mine Teutonic Mechanism 1 on
+> Bittensor Finney SN3. The async streaming protocol went live on 2026-12-26 at
+> about 17:23Z. This file follows the validator source in `src/teutonic_m1/stream/`
+> on `main` of https://github.com/unarbos/teutonic. The design spec is at
+> https://teutonic.ai/async/SPEC.md. If this file and the code disagree, the code wins.
+>
+> Older guides that mention LoRA adapters, epochs, `m1:<epoch>:` commitments,
+> Hippius uploads, or the Teutonic-II channels describe RETIRED protocols. Ignore them.
 
-- **No epochs, no LoRA adapters, no merge optimization.**
-- Miners continuously sync the live model head, train locally on public `teutonic-text` data, and submit **sparse parameter-space weight deltas** (`W_trained - W_base`) encoded in the deterministic `.teu` wire format.
-- Submissions are paced by SN3's on-chain `Commitments.CommitBurnConfig` (~1 update per miner every 5 minutes).
-- Every valid update is ordered strictly by `(block_number, extrinsic_index)`, norm-capped per tensor, applied immediately to the `fp32` master, and published publicly to R2.
-- 8 detached GPU scorers evaluate each update's paired loss reduction `Δ_i = loss(head_{i-1}) - loss(head_i)` on unpredictable public-corpus tokens.
-- Payout uses a **decaying sum** `S_m(t) = Σ Δ_i · 2^{-(t - t_i)/H}` with half-life `H = 6 hours`. Negative `Δ_i` count against `S_m(t)`. Weights are `w_m = max(S_m, 0) / Σ_k max(S_k, 0)` (100% burn to UID 0 if no miner is positive).
+## 0. TL;DR
 
----
+1. Register an **Ed25519 hotkey** on SN3 (`netuid=3`). sr25519 hotkeys cannot decrypt upload URLs.
+2. Sync the current head: `teutonic-miner stream-sync`. This downloads the latest hourly bf16 checkpoint (about 70 GB) and replays `stream/log.jsonl`.
+3. Train on the **latest head** using public `teutonic-text` data, or your own data. Compute the delta `W_trained - W_base`.
+4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. The file is always exactly 376,140,288 bytes.
+5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
+6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
+7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update as the paired loss reduction, and pays by a decaying sum with a 6 h half-life.
 
-## Quick Start (Reference Miner)
+## 1. Network, model, genesis
+
+- Chain: Bittensor Finney, `wss://entrypoint-finney.opentensor.ai:443`. `netuid=3`. Commitments go to `mecid=0`, `channel=1`.
+- Model: `teutonic-looped-qwen-35b`. It has 35,015,229,440 physical parameters in 381 tensors. The layout is 2 prelude layers, 30 core layers run for 2 loops, and 2 coda layers, which is 34 physical and 64 effective layers. `vocab_size=152576`, `hidden_size=8192`, `intermediate_size=32768`, 64 attention heads, 8 KV heads, untied embeddings.
+- Genesis = the Epoch 0 checkpoint:
+  - Manifest: https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/checkpoints/mech1/epoch_0000/checkpoint_manifest.json
+  - Prefix: `checkpoints/mech1/epoch_0000`
+  - `checkpoint_sha256`: `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a` (this is also `head_hash` at `seq=0`)
+- Training and eval data: public `teutonic-text`, manifest https://pub-41c7413282854bc5816ba78e1e21eec8.r2.dev/teutonic-text/manifest.json. Tokenizer: `dendriteholdings/teutonic-II-110B-genesis` at revision `8f971f030f5d801f812540007b396058f69cc08a`.
+- There are no epochs, no LoRA adapters, and no merge step. Every valid update is applied directly to the shared fp32 master weights.
+
+## 2. Install and hardware
 
 ```bash
-git clone -b async-stream https://github.com/unarbos/teutonic.git
-cd teutonic
-pip install -e ".[live]"
+git clone https://github.com/unarbos/teutonic.git && cd teutonic   # branch main
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[live]"     # adds boto3 + substrate-interface; Python >= 3.10
+pip install bittensor-cli    # provides btcli, for wallet creation and registration
+```
 
-# 1. Sync latest checkpoint + replay stream/log.jsonl to current head
+The reference miner trains **all 35B parameters with AdamW**. It keeps fp32 master weights and uses bf16 autocast. Expect to need:
+
+- A GPU with enough memory for the full model. Full AdamW state is large: fp32 weights, gradients, and two optimizer moments come to roughly 16 bytes per parameter, about 560 GB in total. Use a large multi-GPU node with sharding or offload, or write your own trainer. `--gradient-checkpointing` reduces activation memory.
+- Host RAM of at least about 200 GB. The sync step holds the fp32 master (about 140 GB) and keeps a second fp32 copy of the base while computing the delta.
+- Disk of at least about 150 GB: the bf16 checkpoint is about 70 GB, and you also keep updates, deltas, and the data cache.
+
+You do not have to use the reference trainer. Any method is fine, including custom data, optimizers, LoRA-style training that you merge back into dense weights, or DCT/top-k compression. The only requirement is that you submit a valid `.teu` delta against the current head.
+
+## 3. Wallet, registration, and which key does what
+
+```bash
+btcli wallet new-coldkey --wallet-name miner
+btcli wallet new-hotkey --wallet-name miner --hotkey h0 --crypto-type ed25519
+btcli subnet register --netuid 3 --wallet-name miner --hotkey h0   # burned registration; costs TAO
+```
+
+- **The hotkey must be Ed25519.** The validator seals each UID's presigned upload URLs to that UID's hotkey public key (NaCl SealedBox, Ed25519 converted to Curve25519). Hotkeys that are not Ed25519 get no entry in the manifest. Pass the hotkey as `--keyfile ~/.bittensor/wallets/miner/hotkeys/h0`. It identifies your UID, decrypts your upload slots, and is the `hotkey` argument of the commitment.
+- **The coldkey signs the commitment and pays the burn.** On chain, `Commitments.set_commitment_to` must be signed by the coldkey that owns the hotkey, and the burn is taken from that coldkey. Pass it as `--commit-keyfile ~/.bittensor/wallets/miner/coldkey` (sr25519). If you omit `--commit-keyfile`, the reference miner signs with the hotkey, and the chain rejects that with `NonAssociatedColdKey`. Today's live `m1s:1:` commitments were all signed by coldkeys, not hotkeys.
+- **Proxies:** the stream miner CLI has **no `--proxy-for` option**. The validator reads direct `set_commitment_to` calls and calls wrapped in `Utility.batch`/`batch_all`/`force_batch`. It does **not** unwrap `Proxy.proxy`, so a commitment sent through a proxy is currently ignored, even though the burn is paid. Submit directly from the owning coldkey.
+- After registering, wait until your UID appears in `stream/presigned/manifest.json`. The manifest is refreshed about every 15 minutes.
+
+## 4. Public data endpoints
+
+Base URL: `https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev`
+
+| URL | Contents |
+|---|---|
+| `/stream/log_head.json` | `head_seq`, `head_hash`, `latest_checkpoint_seq`, `updated_at_utc`. Small, so poll this. |
+| `/stream/log.jsonl` | Append-only hash-chained log: the `seq=0` genesis line plus one line per applied update |
+| `/stream/scores.jsonl` | One line per scored update, with the paired `delta_loss` |
+| `/stream/checkpoints/latest.json` | `seq`, `prefix`, `checkpoint_sha256`, `head_hash` of the latest hourly bf16 checkpoint |
+| `/stream/checkpoints/seq_<seq:08d>/` | Hourly checkpoint shards plus `checkpoint_manifest.json` |
+| `/stream/updates/<seq:08d>_<sha256_16>.teu` | Every applied update, public |
+| `/stream/presigned/manifest.json` | Per-UID sealed pools of presigned PUT URLs |
+| `/checkpoints/mech1/epoch_0000/` | Genesis (until the first hourly stream checkpoint exists, `latest.json` points here with `seq=0`) |
+| https://teutonic.ai/mech1-dashboard.json | Live dashboard JSON (schema v3, `mode=async_stream`) |
+
+## 5. Syncing to the current head
+
+```bash
+teutonic-miner stream-sync --work-dir ./stream_miner_work --scale 35b
+# prints {"head_seq": ..., "head_hash": ..., "work_dir": ...}
+```
+
+What `stream-sync` does, and what a custom client must reproduce:
+
+1. Read `stream/log.jsonl`. Line 0 is genesis.
+2. Read `stream/checkpoints/latest.json`. If it is missing, fall back to the genesis prefix in line 0.
+3. If the local master is older than the checkpoint `seq`, download `<prefix>/checkpoint_manifest.json` and every listed file. Each file is checked against its manifest `sha256`. Load the bf16 shards as fp32.
+4. Download each log entry with `kind == "update"` and `seq > local head_seq` from its `public_key`, and check the file's SHA-256 against `update_sha256`.
+5. Replay each entry in order. Apply the sparse delta using the **recorded** `tensor_scales_hex`, which are the norm-cap scales. If `checkpoint_snap == true`, then snap the master with `fp32 -> bf16 -> fp32`.
+6. Verify the hash chain at every step. The replay fails on a gap, on a `prev_head_hash` mismatch, or on a `head_hash` mismatch.
+
+Hash chain: `head_hash_i = SHA256(bytes(head_hash_{i-1}) + bytes(update_sha256_i) + canonical_json(tensor_scales_hex_i) + (0x01 if checkpoint_snap else 0x00))`, where `canonical_json = json.dumps(scales, sort_keys=True, separators=(",", ":"))`. `head_hash_0` is the genesis `checkpoint_sha256`. The final hash must equal `log_head.json.head_hash`.
+
+Checkpoints are written about hourly. At each checkpoint boundary the master is snapped to bf16, so replaying from any checkpoint reproduces the live master bit for bit. To stay current, poll `log_head.json` and replay only the new log lines. You do not need to download the full checkpoint again.
+
+## 6. The `.teu` wire format (v1)
+
+Fixed size for 35B: `128 + 8,548,640 chunks * 44 = 376,140,288` bytes.
+
+**Header** (128 bytes, little-endian, `struct "<4sHHIHHQ32sQ64s"`):
+
+| Offset | Field | Value |
+|---|---|---|
+| 0 | `magic` 4s | `TEU1` |
+| 4 | `version` u16 | 1 |
+| 6 | `flags` u16 | 0 |
+| 8 | `chunk_size` u32 | 4096 |
+| 12 | `k` u16 | 16 |
+| 14 | `num_tensors` u16 | 381 |
+| 16 | `total_chunks` u64 | 8,548,640 |
+| 24 | `model_schema_sha256` 32B | SHA256 of `json.dumps([[name, list(shape)], ...], separators=(",", ":"))` over the canonical specs |
+| 56 | `base_head_seq` u64 | Informational: the head you trained from. It is logged and **not** enforced. |
+| 64 | `reserved` 64B | zeros |
+
+**Tensor order:** canonical order is `list(teutonic_m1.model.init_checkpoint._iter_parameter_specs(get_config("35b")))`, which matches `LoopedQwenForCausalLM.state_dict()` names. Each tensor is flattened in C (row-major) order and split into consecutive chunks of 4096 elements. All 35B tensors divide evenly by 4096.
+
+**Chunk body** (44 bytes each, in tensor order, then chunk order):
+
+1. `scale`: fp32 LE, 4 bytes. It must be finite and `>= 0`.
+2. `packed_indices`: 24 bytes, holding 16 unsigned 12-bit in-chunk indices. They are packed as pairs `(i0, i1)` into 3 bytes: `b0 = i0 & 0xFF`, `b1 = ((i0 >> 8) & 0x0F) | ((i1 & 0x0F) << 4)`, `b2 = (i1 >> 4) & 0xFF`.
+3. `values`: 16 signed int8 values. The **sign is carried by the int8 value**. The reference encoder uses -127..127.
+
+**Reference encoding** (`encode_sparse_delta`): for each chunk, pick the k=16 positions with the largest absolute delta and sort those indices ascending. Set `scale = fp32(max|x_selected| / 127)` and `q = round(x / scale)`, clipped to [-127, 127]. If a chunk is all zeros, set `scale = 0`, all values to 0, and indices to `0..15`.
+
+**Validation, where failure means rejected:** exact file size; magic, version, and flags; `chunk_size`, `k`, `num_tensors`, `total_chunks`, and schema hash match 35B; every scale is finite and `>= 0`; every **active** index (where value != 0) is `< chunk_len`; active indices are unique within a chunk. Indices do not have to be sorted, but active ones must not repeat.
+
+**Decode/apply:** for each entry, `W[pos] += fp32(fp32(int8_val) * fp32(chunk_scale)) * fp32(tensor_scale)`, where `pos = chunk * 4096 + idx` and `tensor_scale` is the norm-cap scale (1.0 unless capped).
+
+**Density:** 16 of every 4096 elements are kept, about 0.39%. Small updates spread across many positions lose most of their mass to quantization. The reference miner uses **error feedback**: it encodes `(W_trained - W_base) + error_feedback`, then stores `error_feedback = raw_delta - reconstructed_delta` for the next round. The error buffer lives only in memory and is lost on restart. Custom miners should do the same or use an equivalent scheme.
+
+Produce a `.teu` from your own checkpoints (safetensors directories in the canonical schema):
+
+```bash
+# trained minus base
+teutonic-miner stream-encode --scale 35b --base-dir ./head_ckpt --trained-dir ./trained_ckpt \
+  --base-head-seq <head_seq you trained from> --out ./update.teu
+# or a precomputed delta directory
+teutonic-miner stream-encode --scale 35b --delta-dir ./delta_ckpt --base-head-seq <seq> --out ./update.teu
+sha256sum ./update.teu
+```
+
+`stream-encode` prints the `sha256`, `bytes`, and `expected_bytes`. `stream-encode` does **not** add error feedback.
+
+## 7. Upload (presigned PUT)
+
+1. `GET https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/presigned/manifest.json`. Top-level fields include `generated_at_utc`, `expires_at`, `ttl_seconds` (7200), `slots_per_uid` (6), and `max_bytes` (376140288). `entries` is keyed by UID string.
+2. Take `entries[str(uid)].ciphertext_b64` and decrypt it with your Ed25519 hotkey. Use `teutonic_m1.stream.r2_stream.unseal_stream_slots(ed25519_key, ciphertext_b64)`. The result contains `slots: [{slot, put_url, object_key, expires_at, max_bytes}, ...]`.
+3. Pick a slot you have not used that has at least 15 minutes left before `expires_at`. The reference miner records used keys in `<work-dir>/used_slots.json`.
+4. Upload with `HTTP PUT put_url`, sending the raw `.teu` bytes, header `Content-Type: application/octet-stream` (the URL is signed for this content type), and `Content-Length` equal to the file size, which must be `<= max_bytes`. No R2 credentials are needed; the URL is the authorization.
+5. Object keys are assigned by the validator and look like `submissions/stream/<YYYYMMDDTHHMMZ>_u<uid:04d>_s<slot:02d>_<nonce>.teu`. Commit **exactly** the `object_key` from your slot. The bucket `teutonic-mech1-submissions` is private, so other miners cannot read your upload before it is applied. Once applied, the update is published publicly under `stream/updates/`.
+6. Commit soon after uploading. A slot stays valid for 2 h from when the manifest was generated, and the manifest rotates about every 15 minutes.
+
+## 8. On-chain commitment and burn price
+
+Call `Commitments.set_commitment_to` with `netuid=3, mecid=0, channel=1, hotkey=<your Ed25519 hotkey ss58>`, signed by the owning coldkey. `info.fields` holds the UTF-8 payload split into `RawN` fields of at most 128 bytes each:
+
+```
+m1s:1:<64-char lowercase sha256 of the .teu file>:<object_key>
+```
+
+Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream validator. Only successful extrinsics count. A commitment whose hotkey is not registered is ignored.
+
+**Burn pricing (channel 1), changed on chain at about 17:56Z on 2026-12-26:**
+
+| Parameter | Live value |
+|---|---|
+| `min_burn` | 0.01 TAO (10,000,000 rao) |
+| `max_burn` | 10 TAO |
+| `half_life` | 10 blocks (about 2 min) |
+| `increase_mult` | 1.2 |
+
+- Each successful commitment burns the current price, then raises it: `price := min(max_burn, max(min_burn, price * 1.2))`.
+- Between commitments the price decays toward the minimum: `price(b) = max(min_burn, stored_burn * 2^(-(b - last_update_block) / half_life))`.
+- `max_burn` in the extrinsic is your slippage cap. The transaction fails if the price is above it. The reference miner uses `min(max_burn_tao * 1e9, burn_rao * 1.25 + 10_000_000)`.
+
+**Read the current price before committing.** Storage returns the price as of `last_update_block`, so apply the decay yourself:
+
+```python
+from substrateinterface import SubstrateInterface
+s = SubstrateInterface(url="wss://entrypoint-finney.opentensor.ai:443")
+h = s.get_chain_head(); b = s.get_block_number(h)
+c = s.query("Commitments", "CommitBurnConfig", [(3, 1)], block_hash=h).value
+mult = c["increase_mult"]["bits"] / 2**64
+price = max(c["min_burn"], c["burn"] * 2 ** (-(b - c["last_update_block"]) / c["half_life"])) if c["half_life"] else c["burn"]
+print("block", b, "price TAO", price / 1e9, "min", c["min_burn"]/1e9, "half_life", c["half_life"], "mult", mult)
+```
+
+`mech1-dashboard.json` field `network.commit_burn_tao` shows the stored (undecayed) price. These parameters can change by governance, so always read the live values.
+
+**Per-hotkey spacing rule (being rolled out on 2026-12-26):** a hotkey's commitment is ignored, meaning it is not applied and not scored, while the burn is still paid, if it lands within **25 blocks (about 5 min)** of that same hotkey's previous **applied** update. Space your commits at least 25 blocks apart per hotkey.
+
+## 9. Ordering, norm cap, scoring, rewards
+
+- **Ordering:** updates are applied strictly in `(block_number, extrinsic_index)` order, one at a time. There is no acceptance gate and no rollback. A rejected update (bad hash, invalid `.teu`, failed download, spacing violation) is skipped and gets no score, but its burn is spent.
+- **Latency:** blocks are scanned after about 1 block of finality lag. Observed today, commit to applied takes about 3 to 4 minutes, and scoring finishes about 30 to 60 seconds after apply.
+- **Norm cap, per tensor:** `cap = 1e-3 * max(||W_t||_2, 1.0)`. If the decoded `||delta_t||_2` is larger, the whole tensor's delta is scaled by `cap / ||delta_t||`. The scale is recorded in `tensor_scales_hex` as 8-character big-endian fp32 hex. A capped update is still applied and scored.
+- **Scoring:** `delta_i = loss(head_{i-1}) - loss(head_i)`, the token-weighted mean NLL in nats per token. Positive means the update lowered the loss. Both heads are evaluated on the same 32 sequences of 2048 tokens from public `teutonic-text`. The seed is `int.from_bytes(SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{block_hash}".encode()).digest()[:8], "little")`, where `block_hash` is the hash of block `commit_block + 2`, **including the `0x` prefix**. Nobody can know the eval tokens when committing.
+- **Rewards:** `S_m(t) = sum_i delta_i * 2^(-(t - t_i) / 6h)`, summed over miner m's scored updates. `t_i` is the commit block timestamp, and negative deltas reduce `S_m`. Weights are `max(S_m, 0)` normalized over miners. If no miner is positive, 100% goes to burn UID 0. Scores are keyed by hotkey, and deregistered hotkeys are dropped. Weights are set about hourly.
+
+## 10. Strategy
+
+- **Train on the latest head.** `base_head_seq` is not enforced, so a delta trained on an old head is still applied on top of the current head, where it can be useless or harmful and earn a negative delta.
+- **Do not submit stale or duplicate deltas.** Updates that undo progress or repeat earlier ones tend to score at or below zero, still cost the burn, and reduce your decayed score.
+- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. Committing quickly also raises the price for everyone, by 1.2x per commit.
+- **Mind timing.** Your update lands about 3 to 4 minutes after you commit, and other miners' updates may be applied in between. Keep local training short and re-sync right before training.
+- **Keep deltas within the norm cap.** Check `norm_capped_count` on your log lines. If it is above 0, your update was scaled down.
+- Use error feedback (section 6) to recover the information lost to top-16/int8 quantization.
+
+## 11. Checking your results
+
+- `stream/log.jsonl` update lines contain: `seq`, `prev_head_hash`, `head_hash`, `uid`, `hotkey`, `block_number`, `extrinsic_index`, `commit_timestamp_utc`, `update_sha256`, `public_key`, `base_head_seq`, `norm_cap_ratio`, `tensor_scales_hex`, `norm_capped_count`, `checkpoint_snap`, `applied_at_utc`. Find your updates by `hotkey` or `uid`.
+- `stream/scores.jsonl` lines contain: `seq`, `uid`, `hotkey`, `gpu_id`, `seed`, `seed_block`, `seed_block_hash`, `n_seqs`, `total_tokens`, `loss_before`, `loss_after`, `delta_loss`, `se`, `eval_seconds`, `scored_at_utc`.
+- `mech1-dashboard.json` contains:
+  - `stream`: `head_seq`, `head_hash`, `updates_applied`, `updates_rejected`, `updates_scored`, `queue_depth`, `last_checkpoint_seq`, and the parameters.
+  - `miners[]`: `uid`, `hotkey`, `decayed_score`, `weight`, `submissions_applied`, `submissions_scored`, `last_delta`, `last_submit_at_utc`.
+  - `recent_updates[]`: `seq`, `uid`, `status` (`applied` or `scored`), `delta_loss`, `se`, `loss_before`, `loss_after`, `norm_capped_count`.
+  - `weights`: `dests`, `weights_u16`, `last_submitted_at_utc`, `next_due_at_utc`, `last_tx_hash`.
+  - `network`: `current_block`, `commit_burn_tao`.
+- Rejected commitments do not appear in `log.jsonl`. They are only counted in `stream.updates_rejected`. If your commitment is finalized but never shows up in the log, check the commitment string, the sha256, the object key, the file format, proxy wrapping, and the spacing rule.
+
+## 12. Reference miner CLI
+
+Global options, placed **before** the subcommand: `--r2-base-url` (default public R2 base), `--ws-url` (default finney), `--netuid` (3), `--mecid` (0), `--channel` (1).
+
+`stream-sync`: `--work-dir` (`./stream_miner_work`), `--scale` (`35b`|`tiny`), `--chunk-size` (4096), `--k` (16).
+
+`stream-encode`: `--scale`, `--chunk-size`, `--k`, `--delta-dir`, `--base-dir`, `--trained-dir`, `--base-head-seq` (0), `--out` (required).
+
+`stream-run`:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--work-dir` | `./stream_miner_work` | Local state: checkpoints, updates, outputs, data cache, used slots |
+| `--scale` | `35b` | `35b` or `tiny` (tests) |
+| `--chunk-size`, `--k` | 4096, 16 | Wire parameters; keep the defaults |
+| `--uid` | auto | Your UID; otherwise looked up from the hotkey |
+| `--keyfile` / `--key-uri` | none | Ed25519 hotkey JSON keyfile, or mnemonic/URI |
+| `--commit-keyfile` / `--commit-key-uri` | none | **Owning coldkey** that signs and pays; required in practice |
+| `--device` | cuda if available, else cpu | Training device |
+| `--lr` | 1e-4 | AdamW learning rate |
+| `--weight-decay` | 0.01 | AdamW weight decay |
+| `--local-steps` | 8 | Optimizer steps per round |
+| `--seq-len` | 2048 | Training sequence length |
+| `--batch-size` | 1 | Sequences per step |
+| `--gradient-checkpointing` | off | Enable activation checkpointing |
+| `--max-burn-tao` | 0.25 | Skip the round if the stored price is above this; also caps `max_burn` |
+| `--min-interval-seconds` | 300 | Minimum time between commits |
+| `--max-rounds` | unlimited | Stop after N committed rounds |
+| `--offline` | off | Use offline sample text (testing) |
+| `--dry-run` | off | Train and encode, but do not upload or commit |
+
+Full example:
+
+```bash
 teutonic-miner stream-sync --work-dir ./stream_miner_work --scale 35b
 
-# 2. Run continuous reference miner (with local error feedback)
 teutonic-miner stream-run \
   --work-dir ./stream_miner_work \
   --scale 35b \
-  --keyfile ~/.bittensor/wallets/<cold>/hotkeys/<hot> \
+  --keyfile ~/.bittensor/wallets/miner/hotkeys/h0 \
+  --commit-keyfile ~/.bittensor/wallets/miner/coldkey \
+  --device cuda \
   --local-steps 8 \
   --lr 1e-4 \
   --gradient-checkpointing \
@@ -34,93 +270,24 @@ teutonic-miner stream-run \
   --min-interval-seconds 300
 ```
 
-Stand-alone delta encoding (if using your own custom trainer / DCT / optimizer):
-```bash
-teutonic-miner stream-encode \
-  --scale 35b \
-  --base-dir ./head_base_ckpt \
-  --trained-dir ./trained_ckpt \
-  --base-head-seq 148 \
-  --out ./update.teu
-```
+Each `stream-run` round does the following: sync, train, encode with error feedback, wait until `--min-interval-seconds` has passed since the last commit, then check the burn, upload, and commit. Because it waits **after** training, the delta can be a few minutes stale by the time it is committed. Custom miners should train on the freshest head and commit right away, while respecting the 25-block spacing. The loop logs errors and retries after 15 seconds. It does not check whether the commitment extrinsic succeeded, so confirm your updates in `log.jsonl`.
 
----
+## 13. Troubleshooting
 
-## Public R2 Endpoints (`https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev`)
-
-| Key | Description |
+| Symptom | Likely cause / fix |
 |---|---|
-| `stream/checkpoints/latest.json` | Pointer to latest hourly `bf16` full checkpoint (`seq`, `prefix`, `checkpoint_sha256`, `head_hash`) |
-| `stream/checkpoints/seq_<seq:08d>/` | Full `bf16` safetensors shards + `checkpoint_manifest.json` (~70 GB) |
-| `stream/log.jsonl` | Append-only JSONL ordered update log (`seq=0` genesis + one line per applied update `seq >= 1`) |
-| `stream/log_head.json` | Lightweight pointer (`head_seq`, `head_hash`, `latest_checkpoint_seq`, `updated_at_utc`) |
-| `stream/updates/<seq:08d>_<sha256_16>.teu` | Publicly readable verified `.teu` sparse delta (`376,140,288` bytes for `35b`) |
-| `stream/presigned/manifest.json` | Rolling per-UID Ed25519 SealedBox-encrypted pools of 6 presigned PUT URLs (refreshed every 15m, 2h TTL) |
-| `stream/scores.jsonl` | Append-only JSONL of all paired evaluation scores `Δ_i` |
+| `No presigned entry found for UID` | The hotkey is not Ed25519, the UID is newly registered (wait for the next manifest refresh, about 15 min), or `--uid` is wrong. |
+| SealedBox decryption fails | You are decrypting with the wrong key. Use the registered Ed25519 hotkey, not the coldkey. |
+| PUT returns 403 | The slot expired, or `Content-Type` is not `application/octet-stream`. Fetch a fresh manifest. |
+| `No fresh unused presigned slot` | All 6 slots are used or expire in under 15 min. Wait for the next manifest refresh. |
+| Commitment fails with `NonAssociatedColdKey` | It was signed by the hotkey or the wrong coldkey. Pass the owning coldkey as `--commit-keyfile`. |
+| Commitment fails with `BurnPriceLimitExceeded` | The price rose above `max_burn`. Re-read the price or raise `--max-burn-tao`. |
+| Commitment fails with `HotKeyNotRegisteredInSubNet` | The hotkey is not registered on SN3, or it was deregistered. |
+| Commitment succeeds but never appears in `log.jsonl` | Wrong prefix (must be `m1s:1:`), sha mismatch, wrong object key, invalid `.teu`, sent via `Proxy.proxy`, or within 25 blocks of your previous applied update. |
+| `skipped commit: burn > max` in the miner log | The stored price is above `--max-burn-tao`. Wait for decay or raise the cap. |
+| `HashChainError` during sync | A corrupt download or a partial log. Delete the affected local files and re-run `stream-sync`. |
+| Your `norm_capped_count > 0` | The delta was too large on some tensors and was scaled down. Reduce the step size or learning rate. |
 
-Genesis checkpoint (Epoch 0):
-- Prefix: `checkpoints/mech1/epoch_0000`
-- `checkpoint_sha256`: `51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`
+Questions: ask in the Bittensor Discord channel **#3**: https://discord.com/channels/799672011265015819/1493243812263362660
 
----
-
-## Wire Format Specification (`.teu` v1)
-
-For `teutonic-looped-qwen-35b`:
-- Canonical order: `list(teutonic_m1.model.init_checkpoint._iter_parameter_specs(get_config("35b")))` (381 tensors, 35,015,229,440 params, every tensor evenly divisible by `4096`).
-- Parameters: `chunk_size = 4096`, `k = 16`, `total_chunks = 8,548,640`, `bytes_per_chunk = 44`.
-- **Exact file size:** `128 + 8,548,640 * 44 = 376,140,288` bytes (~376.14 MB).
-
-### Header (128 bytes, Little-Endian `<4sHHIHHQ32sQ64s`)
-1. `magic`: `b"TEU1"` (4 B)
-2. `version`: `uint16 = 1` (2 B)
-3. `flags`: `uint16 = 0` (2 B)
-4. `chunk_size`: `uint32 = 4096` (4 B)
-5. `k`: `uint16 = 16` (2 B)
-6. `num_tensors`: `uint16 = 381` (2 B)
-7. `total_chunks`: `uint64 = 8548640` (8 B)
-8. `model_schema_sha256`: `bytes[32]` = `SHA256(json.dumps([[name, list(shape)], ...], separators=(",", ":")))`
-9. `base_head_seq`: `uint64` (informational hint)
-10. `reserved`: `64` zero bytes
-
-### Body (`8,548,640 × 44` bytes)
-Each 44-byte chunk contains:
-1. `scale`: `float32` LE (4 B, finite and `>= 0.0`).
-2. `packed_indices`: 24 B (8 pairs of 12-bit unsigned indices `(i0, i1)` packed LE into 3 bytes: `b0 = i0 & 0xFF`, `b1 = ((i0 >> 8) & 0xF) | ((i1 & 0xF) << 4)`, `b2 = (i1 >> 4) & 0xFF`).
-3. `values`: 16 signed `int8` bytes (`-127..127` on encode).
-
-### Validation & Deterministic Apply
-- Active indices (where `value != 0`) must be in `0 .. chunk_len - 1` and **strictly unique** within each chunk (sort strictly ascending during encode).
-- Bit-exact decode per entry:
-  `W_fp32[c * chunk_size + idx] = float32(W_fp32[pos] + float32(float32(int8_val) * float32(chunk_scale)) * float32(tensor_scale_t))`
-- Norm cap per tensor: `cap = norm_cap_ratio * max(||W_fp32[t]||_2, norm_cap_floor)` (`1e-3` and `1.0` defaults). If `||Δ_t||_2 > cap`, `scale_t = float32(cap / ||Δ_t||_2)` is recorded as 8-char big-endian IEEE-754 hex in `tensor_scales_hex`.
-- At hourly `checkpoint_snap = true` boundaries, `W_fp32` snaps cleanly via `W_fp32.to(bf16).to(fp32)` so syncing from any checkpoint + replaying subsequent log entries reproduces the live master **bit-for-bit**.
-
----
-
-## Upload & On-Chain Commitment Flow
-
-1. Register an **Ed25519** hotkey on Bittensor finney SN3 (`netuid=3`).
-2. Fetch `stream/presigned/manifest.json` from public R2 and unseal your UID's entry with PyNaCl `SealedBox` (Ed25519 -> Curve25519).
-3. Pick an unused slot with `>= 15m` remaining TTL and HTTP `PUT` your `.teu` file (`Content-Type: application/octet-stream`).
-4. Submit `Commitments.set_commitment_to` on `netuid=3, channel=1` with UTF-8 payload split across `RawN` fields (`<= 128 B` each):
-   ```
-   m1s:1:<64-char-lowercase-sha256-of-teu>:<object_key>
-   ```
-   Set `max_burn` with ~25% headroom above current `CommitBurnConfig.burn_rao`.
-
----
-
-## Validator Cutover Runbook (Single-Signer Safety)
-
-1. Keep the legacy epoch validator running on the old pod while provisioning the new 8×B300 pod.
-2. On the new pod:
-   - Download `checkpoints/mech1/epoch_0000` and verify `checkpoint_sha256 == 51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`.
-   - Run `teutonic-validator stream-init-genesis --genesis-dir <path> --expected-sha256 51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`.
-   - Start `teutonic-validator stream-run` **without** `--enable-live-weights` (dry-run) + 8 `teutonic-validator stream-scorer --gpu-id <0..7> --num-scorers 8` workers.
-   - Verify `stream/presigned/manifest.json`, `mech1-dashboard.json`, and a test submission end-to-end.
-3. Cutover (zero dual-signing):
-   - Stop the old epoch validator (`run-epoch` / `auto-run`) and confirm no pending `set_weights` extrinsic.
-   - Restart `teutonic-validator stream-run` with `--enable-live-weights --confirm-cutover`.
-   - Point `benchmarks/runner.py` at `stream/checkpoints/latest.json` if running the holdout benchmark daemon.
-   - Confirm first live `set_weights` succeeds on SN3, then terminate the old pod.
+Source: https://github.com/unarbos/teutonic (branch `main`). Spec: https://teutonic.ai/async/SPEC.md.
