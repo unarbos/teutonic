@@ -45,6 +45,7 @@ from teutonic_m1.config import (
     TOKENIZER_REPO,
     TOKENIZER_REVISION,
 )
+from teutonic_m1.data import text_r2_auth
 from teutonic_m1.data.teutonic_dataset import (
     ShardPair,
     _atomic_write_bytes,
@@ -372,6 +373,11 @@ def _polite_get_bytes(
     timeout: float = 180.0,
 ) -> bytes:
     """Polite HTTP GET with minimum spacing, exponential backoff on 429/5xx, and SHA-256 check."""
+    auth_data = text_r2_auth.try_get_bytes(url)
+    if auth_data is not None:
+        if expected_sha256 and hashlib.sha256(auth_data).hexdigest() != expected_sha256.lower():
+            raise ValueError(f"SHA-256 mismatch for {url} (authenticated S3 read)")
+        return auth_data
     for attempt in range(max_retries):
         now = time.monotonic()
         wait = min_interval_seconds - (now - last_request_time[0])

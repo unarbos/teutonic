@@ -27,6 +27,7 @@ from urllib.parse import urljoin
 import numpy as np
 
 from teutonic_m1 import config
+from teutonic_m1.data import text_r2_auth
 
 DEFAULT_USER_AGENT = "teutonic-m1/0.0.1"
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -280,6 +281,10 @@ class TeutonicR2Client:
             )
         except Exception:
             transient_exc = (ConnectionError, TimeoutError)
+
+        auth_resp = text_r2_auth.try_get(url, headers=headers)
+        if auth_resp is not None:
+            return auth_resp
 
         sess = self._get_session()
         for attempt in range(self.max_retries + 1):
