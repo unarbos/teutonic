@@ -1,0 +1,1490 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="/favicon.png" />
+    <title>Teutonic · SN3</title>
+    <style>
+      @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap");
+      :root {
+        --paper: #fff;
+        --ink: #070707;
+        --muted: #7e7e7e;
+        --faint: rgba(0, 0, 0, 0.13);
+        --wash: #f5f5f2;
+        --detail-bg: #fcfcfc;
+        --good: #16814b;
+        --warn: #b76f00;
+        --bad: #bd3030;
+        --border: 1px dashed var(--ink);
+        --font: Inter, system-ui, sans-serif;
+        --mono: "Space Mono", monospace;
+      }
+      [data-theme="dark"] {
+        --paper: #101010;
+        --ink: #e8e8e3;
+        --muted: #8b8b86;
+        --faint: rgba(255, 255, 255, 0.14);
+        --wash: #181818;
+        --detail-bg: #181818;
+        --good: #50ba7b;
+        --warn: #e8a13b;
+        --bad: #e46868;
+      }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      :root {
+        background: var(--paper);
+        color: var(--ink);
+      }
+      :root {
+        background: var(--paper);
+        color: var(--ink);
+        min-width: 0;
+        font: 13px/1.5 var(--font);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        text-rendering: optimizeLegibility;
+      }
+      button {
+        font: inherit;
+      }
+      .page {
+        width: 100%;
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 32px 48px;
+        display: flex;
+        flex-direction: column;
+        gap: 24px;
+      }
+      .utility-bar {
+        position: relative;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: var(--border);
+        padding: 6px 0;
+        font-size: 12px;
+        text-transform: uppercase;
+      }
+      .utility-bar b {
+        font-weight: 700;
+      }
+      .utility-bar #tao-change {
+        font-size: 10px;
+      }
+      #llms-link {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        background: none;
+        border: var(--border);
+        color: var(--ink);
+        font: 600 11px/1 var(--font);
+        text-transform: uppercase;
+        text-decoration: none;
+        padding: 3px 8px;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      #llms-link:hover {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      #theme-toggle {
+        background: none;
+        border: var(--border);
+        color: var(--ink);
+        font: 600 11px/1 var(--font);
+        text-transform: uppercase;
+        padding: 3px 8px;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      #theme-toggle:hover {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .hero {
+        text-align: center;
+        margin-bottom: 8px;
+      }
+      .logo {
+        width: 80px;
+        height: 80px;
+        object-fit: contain;
+        margin-bottom: 8px;
+      }
+      [data-theme="dark"] .logo {
+        filter: invert(1);
+      }
+      h1 {
+        font: 700 20px/1.15 var(--font);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+      .hero-links {
+        margin-top: 4px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 4px;
+        font-size: 11px;
+        text-transform: uppercase;
+      }
+      .hero-links > span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+      }
+      .hero-links a {
+        color: var(--ink);
+        text-decoration: none;
+        border-bottom: var(--border);
+      }
+      .model-revision {
+        opacity: 0.6;
+      }
+      .section-heading {
+        font-weight: 700;
+        font-size: 11px;
+        padding-bottom: 4px;
+        margin-bottom: 8px;
+        border-bottom: var(--border);
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 16px;
+        text-transform: uppercase;
+      }
+      .section-heading h2 {
+        font-size: 11px;
+      }
+      .section-heading > span {
+        color: var(--muted);
+        font-size: 11px;
+        text-align: right;
+      }
+      .mono {
+        font-family: var(--mono);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      dt {
+        color: var(--muted);
+        font: 9px var(--mono);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+      }
+      dd {
+        margin: 3px 0 0;
+        overflow-wrap: anywhere;
+      }
+      .table-wrap {
+        max-height: 380px;
+        overflow: auto;
+        scrollbar-width: thin;
+      }
+      .reigns-wrap {
+        max-height: 240px;
+      }
+      .history-wrap {
+        max-height: 420px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        font-size: 12px;
+      }
+      th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--paper);
+        font-weight: 600;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        text-align: left;
+        text-transform: uppercase;
+        padding: 4px 0;
+        border-bottom: var(--border);
+        white-space: nowrap;
+      }
+      td {
+        padding: 3px 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      tr {
+        border-bottom: 1px dotted var(--faint);
+      }
+      td a {
+        color: var(--ink);
+        text-decoration: none;
+        border-bottom: var(--border);
+      }
+      tbody tr:hover td {
+        color: var(--paper);
+        background: var(--ink);
+        cursor: crosshair;
+      }
+      tbody tr:where(:not(.history-shards-row)):hover td a {
+        color: var(--paper);
+      }
+      th:last-child,
+      td:last-child {
+        text-align: right;
+      }
+      .empty-cell {
+        padding: 16px;
+        color: var(--muted);
+        text-align: center;
+        font-size: 11px;
+      }
+      .verdict {
+        font-weight: 700;
+        text-transform: uppercase;
+      }
+      .verdict.accepted {
+        color: var(--good);
+      }
+      .verdict.error {
+        color: var(--bad);
+      }
+      .history-filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .history-filters button {
+        border: var(--border);
+        background: var(--paper);
+        color: var(--ink);
+        padding: 3px 8px;
+        font: 600 10px/1 var(--font);
+        letter-spacing: 0.05em;
+        cursor: pointer;
+      }
+      .history-filters button:hover,
+      .history-filters button[aria-pressed="true"] {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .history-filters button:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      table {
+        table-layout: auto;
+        min-width: 700px;
+      }
+      td {
+        font-family: var(--mono);
+      }
+      td.empty-cell {
+        text-align: center;
+        font-family: var(--font);
+      }
+      .verdict {
+        font: 700 11px var(--font);
+      }
+      .good {
+        color: var(--good);
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      .utility-bar {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      #llms-link {
+        position: static;
+        transform: none;
+      }
+      small,
+      .read {
+        font: 10px var(--mono);
+        color: var(--muted);
+      }
+      .read {
+        min-height: 20px;
+        color: var(--ink);
+        margin: 5px 0;
+      }
+      .section-heading {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      svg.plot {
+        display: block;
+        width: 100%;
+        cursor: crosshair;
+        touch-action: pan-y;
+      }
+      table {
+        table-layout: auto;
+        min-width: 650px;
+      }
+      td,
+      th {
+        padding: 6px 4px;
+      }
+      .table-wrap {
+        max-height: 310px;
+      }
+      .twins {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 22px;
+      }
+      .twins > div {
+        min-width: 0;
+      }
+      .summary {
+        display: flex;
+        gap: 6px 16px;
+        align-items: baseline;
+        flex-wrap: wrap;
+        text-transform: uppercase;
+        font: 10px var(--mono);
+      }
+      .summary b {
+        text-transform: none;
+        font: 700 18px var(--mono);
+      }
+      .twins .summary {
+        justify-content: space-between;
+      }
+      .twins b {
+        font-size: 14px;
+      }
+      #now {
+        font-size: 24px;
+      }
+      .network {
+        min-width: 0;
+      }
+      .table-wrap {
+        max-height: 374px;
+      }
+      #global {
+        margin-bottom: 10px;
+      }
+      @media (max-width: 620px) {
+        .twins {
+          grid-template-columns: 1fr;
+        }
+      }
+      .hero {
+        margin: 0;
+      }
+      .logo {
+        width: 62px;
+        height: 62px;
+        margin: 0;
+      }
+      :root .table-wrap :is(table, thead, tbody, tr, th, td) {
+        color: var(--ink) !important;
+        background-color: var(--paper) !important;
+        opacity: 1;
+        -webkit-text-fill-color: currentColor;
+      }
+      :root .table-wrap td.good {
+        color: var(--good) !important;
+      }
+      :root .table-wrap td.bad {
+        color: var(--bad) !important;
+      }
+      :root .table-wrap td.warn {
+        color: var(--warn) !important;
+      }
+      :root .table-wrap td.muted {
+        color: var(--muted) !important;
+      }
+      :root .table-wrap tbody tr:hover td {
+        background: var(--row-hover) !important;
+      }
+      .page {
+        gap: 16px;
+      }
+      .table-wrap {
+        max-height: 386px;
+      }
+      .table-wrap table {
+        min-width: 430px;
+      }
+      .read:empty {
+        visibility: hidden;
+      }
+      .read {
+        margin: 0;
+        min-height: 16px;
+      }
+      .summary {
+        gap: 5px 10px;
+      }
+      .table-wrap td {
+        font-size: 11px;
+      }
+      .meter {
+        width: 48px;
+      }
+      @media (max-width: 550px) {
+        .meter {
+          display: none;
+        }
+        .table-wrap table {
+          min-width: 400px;
+        }
+      }
+      :root[data-theme="light"] {
+        --paper: #fff;
+        --ink: #070707;
+        --muted: #535353;
+        --faint: rgba(0, 0, 0, 0.13);
+        --wash: #f6f6f6;
+        --row-hover: #eee;
+        --good: #346849;
+        --bad: #914343;
+        --warn: #755715;
+        color-scheme: light;
+      }
+      :root[data-theme="dark"] {
+        --paper: #000;
+        --ink: #f5f5f5;
+        --muted: #bcbcbc;
+        --faint: rgba(255, 255, 255, 0.16);
+        --wash: #181818;
+        --row-hover: #222;
+        --good: #dfc8a2;
+        --bad: #dca98c;
+        --warn: #d4b58c;
+        color-scheme: dark;
+      }
+      :root button:focus-visible {
+        outline: 2px solid var(--fee);
+        outline-offset: 2px;
+      }
+      :root ::selection {
+        color: var(--paper);
+        background: var(--ink);
+      }
+      :root .table-wrap {
+        scrollbar-color: var(--bar) var(--wash);
+      }
+      :root[data-theme="light"] {
+        --fee: #31684e;
+        --volume: #42628a;
+        --inflow: #906b1c;
+        --bar: #6682a1;
+        --reward: #984e4e;
+      }
+      :root[data-theme="dark"] {
+        --good: #96bea3;
+        --bad: #d49a97;
+        --warn: #d1ba7c;
+        --positive: #7ca58c;
+        --negative: #be8581;
+        --fee: #8eb69b;
+        --volume: #8ba7c6;
+        --inflow: #cbb174;
+        --bar: #7895b4;
+        --reward: #d19a96;
+      }
+      .network .summary {
+        display: flex;
+        gap: 10px 22px;
+      }
+      .network .summary > span {
+        display: grid;
+        gap: 2px;
+      }
+      .network .summary b {
+        font-size: 16px;
+      }
+      .network .inflow {
+        color: var(--inflow);
+      }
+      .network .reward {
+        color: var(--reward);
+      }
+      .network .summary .muted {
+        font-size: 10px;
+      }
+      @media (max-width: 660px) {
+        .network .summary {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 10px 4px;
+        }
+        .network .summary b {
+          font-size: 13px;
+        }
+      }
+      :root .table-wrap {
+        scrollbar-gutter: stable;
+      }
+      :root .table-wrap table {
+        width: 100%;
+        min-width: 740px;
+        table-layout: fixed;
+      }
+      :root .table-wrap :is(td, th):nth-child(3) {
+        text-align: right;
+        padding-right: 10px;
+      }
+      :root .table-wrap :is(td, th):nth-child(4) {
+        text-align: right;
+      }
+      :root .table-wrap :is(td, th) {
+        font-variant-numeric: tabular-nums;
+      }
+      .timestamps {
+        display: flex;
+        align-items: baseline;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        column-gap: 14px;
+      }
+      .timestamps time {
+        color: var(--muted);
+        font-size: 10px;
+      }
+      .timestamps span {
+        font-family: var(--font);
+        font-weight: 500;
+      }
+      :root .table-wrap td a.teu-file {
+        color: var(--volume);
+        border-bottom: 1px dotted currentColor;
+        font-weight: 700;
+      }
+      #global {
+        user-select: none;
+        touch-action: pan-y;
+      }
+      #reset-zoom[hidden] {
+        display: none;
+      }
+      @media (max-width: 680px) {
+        #top-bar {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 8px 4px;
+        }
+        #top-bar #llms-link {
+          grid-area: 1/1;
+          justify-self: start;
+          margin: 0;
+          order: 0;
+        }
+        #top-bar #theme-toggle {
+          grid-area: 1/3;
+          justify-self: end;
+          width: auto;
+        }
+        #top-bar > span {
+          grid-row: 2;
+          width: auto;
+          text-align: center;
+          font-size: 10px;
+        }
+        #top-bar > span b {
+          display: block;
+        }
+      }
+      :root .table-wrap :is(td, th):nth-child(n + 4) {
+        text-align: right;
+      }
+      .table-wrap .meter {
+        width: 32px;
+        margin-right: 6px;
+      }
+      @media (max-width: 850px) {
+        .table-wrap .meter {
+          display: none;
+        }
+      }
+      :root .table-wrap table {
+        min-width: 808px;
+      }
+      :root .table-wrap #miner-heading button {
+        font: 600 10px var(--font);
+        text-transform: uppercase;
+        letter-spacing: 0;
+        background: transparent;
+        color: inherit;
+        border: none;
+        cursor: pointer;
+        padding: 4px 0;
+      }
+      #miner-heading button:hover {
+        text-decoration: underline;
+      }
+      #miner-heading [aria-sort] button:after {
+        content: " ↓";
+      }
+      #miner-heading [aria-sort="ascending"] button:after {
+        content: " ↑";
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(n + 2) {
+        text-align: right;
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(3) {
+        padding-right: 8px;
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(4) {
+        padding-right: 10px;
+      }
+      :root .table-wrap table.miner-table td:nth-child(6) {
+        font-weight: 700;
+      }
+      @media (max-width: 750px) {
+        .meter {
+          display: none;
+        }
+      }
+      .network .fee {
+        color: var(--fee);
+      }
+      .network .volume {
+        color: var(--volume);
+      }
+      body,
+      .page > * {
+        min-width: 0;
+      }
+      body {
+        width: 100%;
+      }
+      .page {
+        padding: 18px 26px;
+      }
+      @media (max-width: 780px) {
+        .page {
+          padding: 14px 8px;
+        }
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        cursor: default;
+      }
+      #status {
+        font: 11px var(--mono);
+        text-align: center;
+        color: var(--warn);
+      }
+      #status:empty {
+        display: none;
+      }
+      footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        justify-content: space-between;
+        font: 10px var(--mono);
+        color: var(--muted);
+        border-top: var(--border);
+        padding: 10px 0;
+        text-transform: uppercase;
+      }
+      footer a {
+        color: inherit;
+        text-underline-offset: 3px;
+      }
+      #top-bar b {
+        font-variant-numeric: tabular-nums;
+      }
+      .table-wrap td {
+        padding-top: 6px;
+        padding-bottom: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header id="top-bar" class="utility-bar" aria-label="Network summary">
+        <a
+          id="llms-link"
+          href="https://teutonic.ai/llms.txt"
+          title="Agent-readable guide: zero to mining on SN3"
+          >LLMS.TXT</a
+        >
+        <span>TAO <b id="tao-price">—</b> <span id="tao-change"></span></span>
+        <span>SN3 ALPHA <b id="sn3-alpha">—</b></span>
+        <span>SN3 REG <b id="sn3-reg">—</b></span>
+        <button id="theme-toggle" type="button">DARK</button>
+      </header>
+
+      <section class="hero">
+        <img alt="Teuton" class="logo" src="/favicon.png" />
+        <h1>Teutonic</h1>
+        <div id="status" role="status">Loading validator data…</div>
+      </section>
+      <section id="mini-loss">
+        <div class="section-heading">
+          <h2>Global loss</h2>
+          <div class="history-filters">
+            <button id="reset-zoom" hidden>Reset zoom</button>
+          </div>
+        </div>
+        <div class="summary">
+          <b title="Mean of up to 16 most recent scored updates" id="now"></b
+          ><span>nats/token</span>
+        </div>
+        <svg
+          id="global"
+          class="plot"
+          height="282"
+          role="img"
+          aria-label="Sampled global model loss after each update and trailing mean"
+        ></svg>
+        <div class="read" id="detail"></div>
+      </section>
+      <section class="network">
+        <div class="section-heading">
+          <h2>Commitments</h2>
+          <span id="block-time"></span>
+        </div>
+        <div class="summary">
+          <span class="fee"><b id="cost"></b>Commit cost</span>
+          <span class="inflow"><b id="paid"></b>Fees paid / block</span>
+          <span class="reward"
+            ><b id="perblock"></b>Miner emission / block</span
+          >
+          <span class="volume"><b id="rate"></b>Commitments</span>
+        </div>
+        <svg
+          class="plot"
+          id="activity"
+          height="224"
+          role="img"
+          aria-label="Three lines on the left TAO axis show current commitment cost, average fees paid per block and average miner payout per block. Blue shading shows commitments per hour on the right axis."
+        ></svg>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2>Update stream</h2>
+          <span id="stream-counts"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <colgroup>
+              <col style="width: 6%" />
+              <col style="width: 22%" />
+              <col style="width: 14%" />
+              <col style="width: 14%" />
+              <col style="width: 44%" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>UID</th>
+                <th>Status</th>
+                <th>Loss reduction</th>
+                <th>File size</th>
+                <th colspan="1">Time</th>
+              </tr>
+            </thead>
+            <tbody id="feed"></tbody>
+          </table>
+        </div>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2>Miner weights</h2>
+          <span>Projected earnings</span>
+        </div>
+        <div class="table-wrap">
+          <table class="miner-table">
+            <colgroup>
+              <col style="width: 6%" />
+              <col style="width: 11%" />
+              <col style="width: 11%" />
+              <col style="width: 14%" />
+              <col style="width: 14%" />
+              <col style="width: 12%" />
+              <col style="width: 11%" />
+              <col style="width: 11%" />
+              <col style="width: 10%" />
+            </colgroup>
+            <thead>
+              <tr id="miner-heading"></tr>
+            </thead>
+            <tbody id="miners"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer>
+        <span id="updated"></span
+        ><a href="/dashboard-v4/data.html">Public data &amp; source ↗</a>
+      </footer>
+    </main>
+    <script>
+      "use strict";
+      (() => {
+        const site = document.documentElement;
+        const el = (id) => site.querySelector("#" + id);
+        function theme(value) {
+          site.dataset.theme = value;
+          el("theme-toggle").textContent = value === "dark" ? "LIGHT" : "DARK";
+        }
+        theme(
+          localStorage.getItem("teutonic-theme") ||
+            (matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light"),
+        );
+        el("theme-toggle").onclick = () => {
+          const next = site.dataset.theme === "dark" ? "light" : "dark";
+          theme(next);
+          localStorage.setItem("teutonic-theme", next);
+        };
+        const columns = [
+          ["uid", "UID"],
+          ["total", "Commits"],
+          ["win", "Win rate"],
+          ["avg", "Avg Δ loss"],
+          ["d", "Total Δ loss"],
+          ["s", "Score"],
+          ["pct", "Weight"],
+          ["tao", "TAO/hr"],
+          ["usd", "USD/hr"],
+        ];
+        let sortKey = "s",
+          direction = -1;
+        const heading = el("miner-heading");
+        const heads = columns.map(([key, label]) => {
+          const th = document.createElement("th"),
+            btn = document.createElement("button");
+          th.scope = "col";
+          btn.type = "button";
+          btn.textContent = label;
+          btn.onclick = () => {
+            direction = sortKey === key ? -direction : key === "uid" ? 1 : -1;
+            sortKey = key;
+            renderMiners();
+          };
+          th.append(btn);
+          heading.append(th);
+          return th;
+        });
+        function renderMiners() {
+          heads.forEach((th, i) => {
+            const active = columns[i][0] === sortKey;
+            if (active)
+              th.setAttribute(
+                "aria-sort",
+                direction === 1 ? "ascending" : "descending",
+              );
+            else th.removeAttribute("aria-sort");
+          });
+          const ordered = [...miners].sort((a, b) =>
+            a[sortKey] == null
+              ? b[sortKey] == null
+                ? a.uid - b.uid
+                : 1
+              : b[sortKey] == null
+                ? -1
+                : direction * (a[sortKey] - b[sortKey]) || a.uid - b.uid,
+          );
+          const body = el("miners"),
+            parent = body.closest(".table-wrap"),
+            position = parent.scrollTop;
+          body.innerHTML =
+            ordered
+              .map(
+                (r) =>
+                  "<tr><td>" +
+                  r.uid +
+                  "</td><td>" +
+                  r.total +
+                  "</td><td>" +
+                  fmt(r.win, 1, "%") +
+                  "</td><td>" +
+                  signed(r.avg) +
+                  '</td><td class="' +
+                  tone(r.d) +
+                  '">' +
+                  signed(r.d) +
+                  "</td><td>" +
+                  fmt(r.s, 6) +
+                  "</td><td>" +
+                  fmt(r.pct, 2, "%") +
+                  "</td><td>" +
+                  fmt(r.tao, 4) +
+                  "</td><td>" +
+                  (r.usd == null ? "—" : "$" + fmt(r.usd, 2)) +
+                  "</td></tr>",
+              )
+              .join("") || empty(9, "Waiting for submissions");
+          parent.scrollTop = position;
+        }
+        const fmt = (n, k, unit = "") =>
+          Number.isFinite(n) ? n.toFixed(k) + unit : "—";
+        const signed = (n) =>
+          Number.isFinite(n) ? (n > 0 ? "+" : "") + n.toFixed(6) : "—";
+        const tone = (n) => (n > 0 ? "good" : n < 0 ? "bad" : "muted");
+        const empty = (n, text) =>
+          '<tr><td class="empty-cell" colspan="' +
+          n +
+          '">' +
+          text +
+          "</td></tr>";
+        const utc = (t) =>
+          new Date(t).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+        let miners = [],
+          net = [],
+          scores = [],
+          start = 0,
+          end = 0,
+          last = null;
+        function relative(seconds) {
+          if (seconds < 60)
+            return seconds + " second" + (seconds === 1 ? "" : "s") + " ago";
+          if (seconds < 3600) return Math.floor(seconds / 60) + " min ago";
+          const hours = seconds < 86400,
+            amount = hours
+              ? Math.floor(seconds / 360) / 10
+              : Math.floor(seconds / 86400);
+          return (
+            amount +
+            " " +
+            (hours ? "hour" : "day") +
+            (amount === 1 ? "" : "s") +
+            " ago"
+          );
+        }
+        const tables = [el("feed"), el("miners")].map((t) =>
+          t.closest(".table-wrap"),
+        );
+        tables.forEach((t, i) =>
+          t.addEventListener("scroll", () => {
+            if (tables[1 - i].scrollLeft !== t.scrollLeft)
+              tables[1 - i].scrollLeft = t.scrollLeft;
+          }),
+        );
+        const line = (x, y, a, b, c = "faint") =>
+          '<line x1="' +
+          x +
+          '" y1="' +
+          y +
+          '" x2="' +
+          a +
+          '" y2="' +
+          b +
+          '" stroke="var(--' +
+          c +
+          ')"/>';
+        const txt = (x, y, t, anchor = "start") =>
+          '<text x="' +
+          x +
+          '" y="' +
+          y +
+          '" fill="var(--ink)" font-size="10" font-family="var(--mono)" text-anchor="' +
+          anchor +
+          '">' +
+          t +
+          "</text>";
+        const path = (pts, c) =>
+          '<polyline points="' +
+          pts.join(" ") +
+          '" stroke="var(--' +
+          c +
+          ')" stroke-width="1.8" fill="none"/>';
+        function timestamps() {
+          for (const t of el("feed").querySelectorAll("time")) {
+            t.previousElementSibling.textContent = relative(
+              Math.max(
+                0,
+                Math.floor((Date.now() - Date.parse(t.dateTime)) / 1000),
+              ),
+            );
+          }
+        }
+        function feed(data) {
+          const v = data.validator,
+            s = v.stream,
+            q = s.queue_depth,
+            rejected = s.updates_rejected;
+          el("stream-counts").textContent =
+            q +
+            " queued · " +
+            Math.max(0, s.updates_applied - s.updates_scored) +
+            " scoring · " +
+            (s.updates_applied + q + rejected).toLocaleString("en-US") +
+            " total";
+          const rows = [...data.updates.slice(-128), ...data.unmatched]
+            .sort(
+              (a, b) =>
+                b.block_number - a.block_number ||
+                b.extrinsic_index - a.extrinsic_index,
+            )
+            .slice(0, 128);
+          const bytes = s.update_bytes;
+          const table = el("feed"),
+            parent = table.closest(".table-wrap"),
+            pos = parent.scrollTop;
+          table.innerHTML =
+            rows
+              .map((r) => {
+                const st = {
+                  scored: "Scored",
+                  scoring: "Scoring",
+                  queued: "Queued",
+                  observed: "Observed",
+                }[r.status];
+                const link =
+                  r.public_key &&
+                  /^stream[/]updates[/][0-9]+_[0-9a-f]{16}[.]teu$/.test(
+                    r.public_key,
+                  )
+                    ? '<a class="teu-file" rel="noopener" href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/' +
+                      r.public_key +
+                      '" title="' +
+                      bytes.toLocaleString("en-US") +
+                      ' bytes">' +
+                      (bytes / 1e6).toFixed(2) +
+                      " MB ↓</a>"
+                    : "—";
+                const t = Date.parse(r.commit_timestamp_utc);
+                const stamp =
+                  '<span class="timestamps"><span></span><time datetime="' +
+                  new Date(t).toISOString() +
+                  '">' +
+                  utc(t) +
+                  "</time></span>";
+                return (
+                  "<tr><td>" +
+                  (r.uid == null ? "—" : Number(r.uid)) +
+                  '</td><td class="verdict ' +
+                  (st === "Scored"
+                    ? "good"
+                    : st === "Scoring"
+                      ? "warn"
+                      : "muted") +
+                  '">' +
+                  st +
+                  (r.norm_capped_count ? " · capped" : "") +
+                  '</td><td class="' +
+                  tone(r.delta_loss) +
+                  '">' +
+                  signed(r.delta_loss) +
+                  "</td><td>" +
+                  link +
+                  "</td><td>" +
+                  stamp +
+                  "</td></tr>"
+                );
+              })
+              .join("") || empty(5, "Waiting for commitments");
+          parent.scrollTop = pos;
+          timestamps();
+        }
+        function activity() {
+          if (!net.length) return;
+          const svg = el("activity"),
+            w = svg.clientWidth,
+            L = 56,
+            R = w - 38,
+            b = 193,
+            h = 177;
+          const first = net[0].ms,
+            last = net.at(-1).ms,
+            span = Math.max(1, last - first);
+          const ceil = (n) => {
+            let p = 10 ** Math.floor(Math.log10(Math.max(1e-8, n)));
+            return Math.ceil(n / p) * p;
+          };
+          const top = ceil(
+            Math.max(
+              1e-6,
+              ...net.map((r) => Math.max(r.cost, r.paid, r.reward || 0)),
+            ) * 1.04,
+          );
+          const right = Math.max(
+            4,
+            Math.ceil(Math.max(...net.map((r) => r.count)) / 4) * 4,
+          );
+          const x = (i) => L + ((R - L) * (net[i].ms - first)) / span,
+            fee = (v) => b - (h * v) / top,
+            vol = (v) => b - (h * v) / right;
+          let markup =
+            '<defs><linearGradient id="hourShade" x2="0" y2="1"><stop stop-color="var(--volume)" stop-opacity=".35"/><stop offset="1" stop-color="var(--volume)" stop-opacity=".09"/></linearGradient></defs>';
+          for (let j = 0; j <= 4; j++) {
+            const y = b - (h * j) / 4;
+            markup +=
+              line(L, y, R, y) +
+              txt(
+                L - 6,
+                y + 4,
+                ((j * top) / 4).toFixed(top < 0.01 ? 5 : 4),
+                "end",
+              ) +
+              txt(R + 6, y + 4, (right * j) / 4).replace("--ink", "--volume");
+          }
+          const ticks = w < 550 ? 2 : 5;
+          for (let j = 0; j <= ticks; j++) {
+            const t = first + (span * j) / ticks;
+            markup += txt(
+              L + ((R - L) * j) / ticks,
+              215,
+              new Date(t).toISOString().slice(11, 16) +
+                (j === ticks ? " UTC" : ""),
+              j === 0 ? "start" : j === ticks ? "end" : "middle",
+            );
+          }
+          let step = "M" + L + " " + vol(net[0].count);
+          net
+            .slice(1)
+            .forEach((r, i) => (step += " H" + x(i + 1) + " V" + vol(r.count)));
+          markup +=
+            '<path d="' +
+            step +
+            " V" +
+            b +
+            " H" +
+            L +
+            ' Z" fill="url(#hourShade)"/>';
+          const series = [
+            ["fee", "cost"],
+            ["inflow", "paid"],
+            ["reward", "reward"],
+          ];
+          for (const [color, key] of series) {
+            const segments = [];
+            let points = [];
+            net.forEach((r, i) => {
+              if (r[key] != null) points.push(x(i) + "," + fee(r[key]));
+              else if (points.length) {
+                segments.push(points);
+                points = [];
+              }
+            });
+            for (const segment of [...segments, points])
+              if (segment.length) markup += path(segment, color);
+          }
+          svg.innerHTML = markup + "<g></g>";
+          function show(i, active) {
+            const r = net[i];
+            svg.querySelector("g").innerHTML =
+              (active ? line(x(i), 14, x(i), b, "muted") : "") +
+              series
+                .filter(([, k]) => r[k] != null)
+                .map(
+                  ([color, k]) =>
+                    '<circle cx="' +
+                    x(i) +
+                    '" cy="' +
+                    fee(r[k]) +
+                    '" r="4" stroke="var(--paper)" stroke-width="1.5" fill="var(--' +
+                    color +
+                    ')"/>',
+                )
+                .join("");
+            el("perblock").textContent = fmt(r.reward, 6, " τ");
+            el("paid").textContent = fmt(r.paid, 6, " τ");
+            el("cost").textContent = fmt(r.cost, 6, " τ");
+            el("rate").textContent =
+              r.count + (r.complete ? " / hr" : " so far");
+            el("block-time").textContent = active ? utc(r.ms) : "";
+          }
+          svg.onpointermove = (e) => {
+            const target =
+              first +
+              (span * (e.clientX - svg.getBoundingClientRect().left - L)) /
+                (R - L);
+            let i = net.findIndex((r) => r.ms >= target);
+            if (i < 0) i = net.length - 1;
+            if (i > 0 && target - net[i - 1].ms < net[i].ms - target) i--;
+            show(i, true);
+          };
+          svg.onpointerleave = () => show(net.length - 1, false);
+          svg.onpointerleave();
+        }
+        function loss() {
+          if (!scores.length) {
+            el("global").replaceChildren();
+            el("now").textContent = "—";
+            return;
+          }
+          const svg = el("global"),
+            w = svg.clientWidth,
+            L = 55,
+            R = w - 8,
+            a = scores.slice(start, end),
+            size = a.length,
+            dx = (R - L) / Math.max(1, size - 1),
+            x = (i) => (size === 1 ? (L + R) / 2 : L + dx * i);
+          let hi = -Infinity,
+            lo = Infinity;
+          for (const r of a) {
+            hi = Math.max(hi, r.after, r.mean);
+            lo = Math.min(lo, r.after, r.mean);
+          }
+          const pad = Math.max(0.0001, (hi - lo) * 0.08);
+          hi += pad;
+          lo -= pad;
+          const y = (v) => 253 - (240 * (v - lo)) / (hi - lo);
+          el("now").textContent = scores.at(-1).mean.toFixed(5);
+          let h = "";
+          for (let i = 0; i <= 4; i++) {
+            const m = lo + ((hi - lo) * i) / 4;
+            h +=
+              line(L, y(m), R, y(m)) +
+              txt(L - 6, y(m) + 3, m.toFixed(4), "end");
+          }
+          const ticks = Math.min(size - 1, w < 540 ? 2 : 4);
+          for (let j = 0; j <= ticks; j++) {
+            const i = Math.round(((size - 1) * j) / Math.max(1, ticks)),
+              anchor = j === 0 ? "start" : j === ticks ? "end" : "middle";
+            h +=
+              line(x(i), 13, x(i), 253) + txt(x(i), 274, "#" + a[i].n, anchor);
+          }
+          h +=
+            '<g opacity=".35" class="raw">' +
+            path(
+              a.map((r, i) => x(i) + "," + y(r.after)),
+              "muted",
+            ) +
+            "</g>" +
+            path(
+              a.map((r, i) => x(i) + "," + y(r.mean)),
+              "ink",
+            );
+          if (size < 20)
+            h += a
+              .map(
+                (r, i) =>
+                  '<circle cx="' +
+                  x(i) +
+                  '" cy="' +
+                  y(r.mean) +
+                  '" r="3" fill="var(--ink)"/>',
+              )
+              .join("");
+          svg.innerHTML = h + '<g class="cursor"></g>';
+          function show(i) {
+            const r = a[i];
+            svg.querySelector(".cursor").innerHTML =
+              line(x(i), 10, x(i), 253, "muted") +
+              '<circle cx="' +
+              x(i) +
+              '" cy="' +
+              y(r.mean) +
+              '" r="4" fill="var(--ink)"/>';
+            el("detail").textContent =
+              "#" +
+              r.n +
+              " · UID " +
+              r.uid +
+              " · " +
+              r.b.toFixed(6) +
+              " → " +
+              r.after.toFixed(6) +
+              " · Δ " +
+              signed(r.d) +
+              " · Mean " +
+              r.mean.toFixed(5);
+          }
+          let drag = null;
+          const indexAt = (e) =>
+            Math.max(
+              0,
+              Math.min(
+                size - 1,
+                Math.round(
+                  (e.clientX - svg.getBoundingClientRect().left - L) / dx,
+                ),
+              ),
+            );
+          const reset = el("reset-zoom");
+          reset.hidden = start === 0 && end === scores.length;
+          function clear() {
+            drag = null;
+            svg.querySelector(".cursor").replaceChildren();
+            el("detail").textContent = "";
+          }
+          clear();
+          reset.onclick = () => {
+            start = 0;
+            end = scores.length;
+            loss();
+          };
+          svg.onpointerdown = (e) => {
+            if (e.button !== 0 || !e.isPrimary) return;
+            svg.setPointerCapture(e.pointerId);
+            drag = { id: e.pointerId, from: indexAt(e), px: e.clientX };
+            show(drag.from);
+          };
+          svg.onpointermove = (e) => {
+            if (!drag) {
+              show(indexAt(e));
+              return;
+            }
+            if (e.pointerId !== drag.id) return;
+            const i = indexAt(e),
+              l = Math.min(i, drag.from),
+              r = Math.max(i, drag.from);
+            svg.querySelector(".cursor").innerHTML =
+              '<rect x="' +
+              (x(l) - dx / 2) +
+              '" y="10" width="' +
+              (r - l + 1) * dx +
+              '" height="243" fill="var(--volume)" opacity=".22"/>';
+            el("detail").textContent = "#" + a[l].n + " – #" + a[r].n;
+          };
+          svg.onpointerup = (e) => {
+            if (!drag || e.pointerId !== drag.id) return;
+            const i = indexAt(e),
+              l = Math.min(i, drag.from),
+              r = Math.max(i, drag.from),
+              moved = Math.abs(e.clientX - drag.px);
+            clear();
+            if (moved >= 6 && r - l >= 1) {
+              end = start + r + 1;
+              start += l;
+              loss();
+            } else show(i);
+          };
+          svg.onpointercancel = clear;
+          svg.onpointerleave = () => {
+            if (!drag) clear();
+          };
+          svg.ondblclick = () => reset.click();
+        }
+        function render(d) {
+          const s = d.validator.stream,
+            latest = d.network.at(-1);
+          const usd =
+            Date.now() / 1000 - d.market.usd.as_of < 600
+              ? d.market.usd.tao_usd
+              : null;
+          el("tao-price").textContent = usd ? "$" + fmt(usd, 2) : "—";
+          el("sn3-alpha").textContent = fmt(d.market.alpha_tao, 6, " τ");
+          el("sn3-reg").textContent = fmt(d.market.registration_tao, 6, " τ");
+          el("updated").textContent =
+            "Validator · " + utc(d.validator.updated_at_utc);
+          net = d.network.filter((r) => r.ms >= latest.ms - 21600000);
+          const full = !start && end === scores.length;
+          let sum = 0;
+          scores = d.updates
+            .filter((u) => u.status === "scored")
+            .map((u, i) => ({
+              uid: Number(u.uid),
+              n: Number(u.seq),
+              b: u.loss_before,
+              d: u.delta_loss,
+              after: u.loss_after,
+            }));
+          scores.forEach((r, i) => {
+            sum += r.after;
+            if (i >= 16) sum -= scores[i - 16].after;
+            r.mean = sum / Math.min(i + 1, 16);
+          });
+          if (full || end > scores.length) {
+            start = 0;
+            end = scores.length;
+          }
+          const payout = latest.complete ? latest.hourly : null;
+          miners = d.miners.map((m) => {
+            const tao = payout == null ? null : payout * m.weight;
+            return {
+              uid: Number(m.uid),
+              total: m.commits,
+              win: m.scored ? (100 * m.wins) / m.scored : null,
+              avg: m.scored ? m.total_loss / m.scored : null,
+              d: m.scored ? m.total_loss : null,
+              s: m.decayed_score,
+              pct: m.weight * 100,
+              tao,
+              usd: usd && tao != null ? tao * usd : null,
+            };
+          });
+          renderMiners();
+          feed(d);
+          activity();
+          loss();
+        }
+        let offline = false;
+        function health() {
+          const issues = [];
+          if (offline)
+            issues.push(
+              last
+                ? "Refresh delayed · showing last snapshot"
+                : "Data unavailable · retrying",
+            );
+          if (last) {
+            if (Date.now() - Date.parse(last.validator.updated_at_utc) > 300000)
+              issues.push("Validator data delayed");
+            if (Date.now() - last.network.at(-1).ms > 240000)
+              issues.push("Chain data delayed");
+            if (
+              !last.market.usd.as_of ||
+              Date.now() / 1000 - last.market.usd.as_of >= 600
+            )
+              issues.push("USD price unavailable");
+          }
+          el("status").textContent = issues.join(" · ");
+        }
+        async function refresh() {
+          try {
+            const res = await fetch("/dashboard-v4/live.json", {
+              cache: "no-cache",
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw Error(res.status);
+            const d = await res.json();
+            if (
+              d.schema !== 4 ||
+              d.validator.mode !== "async_stream" ||
+              !d.network.length
+            )
+              throw Error("Unsupported snapshot");
+            if (
+              !last ||
+              d.block_tip !== last.block_tip ||
+              d.validator.updated_at_utc !== last.validator.updated_at_utc ||
+              d.market.usd.as_of !== last.market.usd.as_of
+            ) {
+              render(d);
+              last = d;
+            }
+            offline = false;
+          } catch (e) {
+            console.warn("Dashboard refresh", e);
+            offline = true;
+          }
+          health();
+          setTimeout(refresh, 15000);
+        }
+        new ResizeObserver(() => {
+          if (last) {
+            activity();
+            loss();
+          }
+        }).observe(el("activity"));
+        setInterval(() => {
+          timestamps();
+          health();
+        }, 10000);
+        refresh();
+      })();
+    </script>
+  </body>
+</html>

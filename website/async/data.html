@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Teutonic · Public dashboard data</title>
+    <style>
+      body {
+        max-width: 760px;
+        margin: 3rem auto;
+        padding: 0 1.25rem;
+        font: 15px/1.55 system-ui;
+      }
+      h1,
+      h2 {
+        line-height: 1.2;
+      }
+      h2 {
+        margin-top: 2rem;
+        border-top: 1px dashed;
+        padding-top: 0.8rem;
+        font-size: 16px;
+        text-transform: uppercase;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 3px;
+      }
+      code,
+      pre {
+        font: 13px/1.5 monospace;
+        overflow-wrap: anywhere;
+      }
+      pre {
+        border: 1px dashed;
+        padding: 1em;
+        white-space: pre-wrap;
+      }
+      li {
+        margin: 0.5rem 0;
+      }
+    </style>
+  </head>
+  <body>
+    <a href="/">← Teutonic</a>
+    <h1>Public dashboard data</h1>
+    <p>SN3 · Mechanism 1 · Channel 1</p>
+    <p>
+      <a href="/dashboard-v4/live.json">Complete dashboard JSON</a> ·
+      <a href="/dashboard-v4/blocks.json">Finalized block data</a> ·
+      <a href="/dashboard-v4/source.zip">Source and tests</a>
+    </p>
+    <p>
+      Anyone can reproduce the dashboard without an account, API key or
+      validator access. Save one snapshot to keep every chart and table on the
+      same version. Relative times use the browser clock.
+    </p>
+    <h2>Run a copy</h2>
+    <pre>
+curl -fsS https://teutonic.ai/dashboard-v4/source.zip -o teutonic.zip
+unzip teutonic.zip -d teutonic
+cd teutonic
+curl -fsS https://teutonic.ai/dashboard-v4/live.json -o dashboard-v4/live.json
+python3 -m http.server 8080 --bind 127.0.0.1</pre>
+    <p>
+      Open <a href="http://127.0.0.1:8080">localhost:8080</a>. Refresh the JSON
+      file to update the local copy. For a hosted mirror, fetch it server-side
+      and serve it from the same origin. The original page checks for changes
+      every 15 seconds.
+    </p>
+    <h2>Validator sources</h2>
+    <ul>
+      <li>
+        <a href="/mech1-dashboard.json">Validator snapshot</a> contains the
+        head, queue depth, rejected count, model settings, miner scores, weights
+        and most recent weight submission. The snapshot is embedded as
+        <code>validator</code>.
+      </li>
+      <li>
+        <a
+          href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/log.jsonl"
+          >Ordered update log</a
+        >
+        ·
+        <a
+          href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/scores.jsonl"
+          >Paired score log</a
+        >
+        ·
+        <a
+          href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/stream/checkpoints/latest.json"
+          >Latest checkpoint</a
+        >
+        · <a href="/async/SPEC.md">Protocol</a>
+      </li>
+      <li>
+        <code>updates</code> joins the logs by sequence through the validator
+        head. Head links, hotkeys and differences are checked. The validator
+        snapshot resolves races with the scorer. Each verified file URL is the
+        public bucket origin plus a slash and <code>public_key</code>. File size
+        is <code>validator.stream.update_bytes</code>.
+      </li>
+      <li>
+        <code>unmatched</code> lists recent on-chain stream commitments without
+        a published update. Queued rows are inferred when their count matches
+        the validator queue. Otherwise they are marked observed. Rejected
+        identities are not published by the validator. The total counts applied,
+        queued and rejected submissions reported by the validator. The table
+        shows the latest 128 rows.
+      </li>
+    </ul>
+    <h2>Loss and miner weights</h2>
+    <p>
+      Global loss plots sampled post-update loss by sequence in gray and its
+      trailing mean over up to 16 scored updates in black or white. Drag to
+      zoom. Each submission uses a different token sample. Within a submission
+      both passes use identical tokens. Gain equals loss before minus loss
+      after, in nats per token.
+    </p>
+    <p>
+      Per hotkey, commits count applied and matched queued submissions. Win rate
+      counts positive gains divided by scored submissions. Average and total
+      include negative gains. The validator discounts each signed gain by 2
+      raised to the negative age in half-lives from commitment time. Its current
+      configuration uses six hours and a 16-half-life lookback. Positive
+      eligible scores determine the projected weight. If none qualify, the
+      validator assigns weight to the burn UID. Use the published
+      <code>decayed_score</code> and <code>weight</code> for exact agreement.
+    </p>
+    <h2>Network and projected earnings</h2>
+    <p>
+      <code>network</code> contains up to six hours of finalized observations.
+      Each point uses the preceding 3,600 seconds including that block.
+      <code>blocks.json</code> contains the underlying seven-hour window with
+      block hashes, timestamps in milliseconds, prices, emission inputs and paid
+      commitment events. Filter through <code>block_tip</code> to align the
+      files. Integer balances use 10⁹ units per token. The reader uses the
+      public Finney RPC.
+    </p>
+    <ul>
+      <li>
+        Green shows the estimated next fee from CommitBurnConfig with block
+        decay and min/max bounds. Yellow is the sum of actual TAO on
+        <code>CommitmentBurned</code> events divided by blocks in the window.
+        Blue counts those events. Both include every paid submission on SN3
+        mechanism index 0, channel 1, including non-training payloads. Fees are
+        gross payments for alpha recycling, not cash earned by miners.
+      </li>
+      <li>
+        Red is the projected miner emission budget per block. Multiply
+        SubnetAlphaOutEmission by miner slot 4 of SubnetEmissionWeights divided
+        by 2⁶⁴−1, the mechanism share, and the pool ratio SubnetTAO /
+        SubnetAlphaIn. Average these values over the window. This is a spot
+        valuation before validator consensus, burn, trading fees and slippage.
+      </li>
+      <li>
+        TAO/hr equals the trailing hour's emission budget times the miner's
+        current weight. USD/hr uses the
+        <a href="https://api.coinbase.com/v2/prices/TAO-USD/spot"
+          >Coinbase TAO/USD spot quote</a
+        >
+        recorded in <code>market.usd</code>. These are estimates, not transfers.
+        Unavailable values are shown as dashes. Registration cost is the chain's
+        Burn value for SN3.
+      </li>
+    </ul>
+    <p>
+      Dates and times are UTC. The source archive includes the collector,
+      dashboard, tests and instructions for running an independent data reader.
+    </p>
+  </body>
+</html>
