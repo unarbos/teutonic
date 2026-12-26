@@ -2,7 +2,7 @@
 
 Teutonic Mechanism 1 (Bittensor SN3) — full-layer (100% parameter trainability) collaborative epochal pretraining of `teutonic-looped-qwen-35b` using **Ed25519-sealed pre-signed private R2 uploads**, **on-chain SHA-256 commitments**, **vLLM dense `collective_rpc` weight-swap**, and **Pure LOO+LCB scoring**.
 
-See [docs/llms.txt](docs/llms.txt) for the complete miner/validator operational guide and [SPEC.md](SPEC.md) for the shared interface contract.
+See [docs/async_stream_llms.txt](docs/async_stream_llms.txt) for the complete miner/validator operational guide and [SPEC.md](SPEC.md) for the shared interface contract.
 
 ## Architecture Highlights
 - **100% Parameter Trainability (`teutonic_full_layer_v2`):**

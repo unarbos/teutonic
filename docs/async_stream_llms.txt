@@ -57,7 +57,7 @@ btcli subnet register --netuid 3 --wallet-name miner --hotkey h0   # burned regi
 
 - **The hotkey must be Ed25519.** The validator seals each UID's presigned upload URLs to that UID's hotkey public key (NaCl SealedBox, Ed25519 converted to Curve25519). Hotkeys that are not Ed25519 get no entry in the manifest. Pass the hotkey as `--keyfile ~/.bittensor/wallets/miner/hotkeys/h0`. It identifies your UID, decrypts your upload slots, and is the `hotkey` argument of the commitment.
 - **The coldkey signs the commitment and pays the burn.** On chain, `Commitments.set_commitment_to` must be signed by the coldkey that owns the hotkey, and the burn is taken from that coldkey. Pass it as `--commit-keyfile ~/.bittensor/wallets/miner/coldkey` (sr25519). If you omit `--commit-keyfile`, the reference miner signs with the hotkey, and the chain rejects that with `NonAssociatedColdKey`. Today's live `m1s:1:` commitments were all signed by coldkeys, not hotkeys.
-- **Proxies:** the stream miner CLI has **no `--proxy-for` option**. The validator reads direct `set_commitment_to` calls and calls wrapped in `Utility.batch`/`batch_all`/`force_batch`. It does **not** unwrap `Proxy.proxy`, so a commitment sent through a proxy is currently ignored, even though the burn is paid. Submit directly from the owning coldkey.
+- **Proxies:** the validator unwraps direct `Commitments.set_commitment_to` calls as well as calls wrapped in `Utility.batch`/`batch_all`/`force_batch` and `Proxy.proxy`/`Proxy.proxy_announced` (including nested proxy/batch wrappers), attributing them to the target `hotkey` (or the `real` account when omitted) and verifying `Proxy.ProxyExecuted` succeeded. The reference miner CLI has no `--proxy-for` flag and submits directly with `--commit-keyfile`.
 - After registering, wait until your UID appears in `stream/presigned/manifest.json`. The manifest is refreshed about every 15 minutes.
 
 ## 4. Public data endpoints
@@ -69,6 +69,7 @@ Base URL: `https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev`
 | `/stream/log_head.json` | `head_seq`, `head_hash`, `latest_checkpoint_seq`, `updated_at_utc`. Small, so poll this. |
 | `/stream/log.jsonl` | Append-only hash-chained log: the `seq=0` genesis line plus one line per applied update |
 | `/stream/scores.jsonl` | One line per scored update, with the paired `delta_loss` |
+| `/stream/skips.jsonl` | One line per skipped commitment (e.g. 25-block per-hotkey spacing violation) |
 | `/stream/checkpoints/latest.json` | `seq`, `prefix`, `checkpoint_sha256`, `head_hash` of the latest hourly bf16 checkpoint |
 | `/stream/checkpoints/seq_<seq:08d>/` | Hourly checkpoint shards plus `checkpoint_manifest.json` |
 | `/stream/updates/<seq:08d>_<sha256_16>.teu` | Every applied update, public |
@@ -129,7 +130,7 @@ Fixed size for 35B: `128 + 8,548,640 chunks * 44 = 376,140,288` bytes.
 
 **Decode/apply:** for each entry, `W[pos] += fp32(fp32(int8_val) * fp32(chunk_scale)) * fp32(tensor_scale)`, where `pos = chunk * 4096 + idx` and `tensor_scale` is the norm-cap scale (1.0 unless capped).
 
-**Density:** 16 of every 4096 elements are kept, about 0.39%. Small updates spread across many positions lose most of their mass to quantization. The reference miner uses **error feedback**: it encodes `(W_trained - W_base) + error_feedback`, then stores `error_feedback = raw_delta - reconstructed_delta` for the next round. The error buffer lives only in memory and is lost on restart. Custom miners should do the same or use an equivalent scheme.
+**Density:** 16 of every 4096 elements are kept, about 0.39%. Small updates spread across many positions lose most of their mass to quantization. The reference miner uses **error feedback**: it encodes `(W_trained - W_base) + error_feedback`, then stores `error_feedback = raw_delta - reconstructed_delta` for the next round. The buffer is persisted to `<work-dir>/error_feedback.safetensors` across restarts. Custom miners should do the same or use an equivalent scheme.
 
 Produce a `.teu` from your own checkpoints (safetensors directories in the canonical schema):
 
@@ -163,20 +164,21 @@ m1s:1:<64-char lowercase sha256 of the .teu file>:<object_key>
 
 Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream validator. Only successful extrinsics count. A commitment whose hotkey is not registered is ignored.
 
-**Burn pricing (channel 1), changed on chain at about 17:56Z on 2026-12-26:**
+**Burn pricing (channel 1), updated on chain on 2026-12-26:**
 
 | Parameter | Live value |
 |---|---|
-| `min_burn` | 0.01 TAO (10,000,000 rao) |
-| `max_burn` | 10 TAO |
-| `half_life` | 10 blocks (about 2 min) |
-| `increase_mult` | 1.2 |
+| `min_burn` | 0.000001 TAO (1,000 rao) |
+| `max_burn` | 10 TAO (10,000,000,000 rao) |
+| `half_life` | 50 blocks (about 10 min) |
+| `increase_mult` | 1.2 (U64F64 `bits = 22136092888451461120`) |
 
-- Each successful commitment burns the current price, then raises it: `price := min(max_burn, max(min_burn, price * 1.2))`.
-- Between commitments the price decays toward the minimum: `price(b) = max(min_burn, stored_burn * 2^(-(b - last_update_block) / half_life))`.
-- `max_burn` in the extrinsic is your slippage cap. The transaction fails if the price is above it. The reference miner uses `min(max_burn_tao * 1e9, burn_rao * 1.25 + 10_000_000)`.
+- The price floats freely with demand and balances at roughly 23 commits per hour across the subnet.
+- Each successful commitment burns the live price, then raises it: `price := min(max_burn, max(min_burn, price * 1.2))`.
+- Between commitments the price decays exponentially toward `min_burn`: `price(b) = clamp(stored_burn * 2^(-(b - last_update_block) / half_life), min_burn, max_burn)`.
+- `max_burn` in the extrinsic is your slippage cap. The transaction fails if the live price is above it. The reference miner computes the live decayed price and sets `max_burn = min(max_burn_tao * 1e9, live_burn_rao * 1.25 + 10_000_000)`.
 
-**Read the current price before committing.** Storage returns the price as of `last_update_block`, so apply the decay yourself:
+**Read the live price before committing.** Storage (`Commitments.CommitBurnConfig[[3, 1]]`) stores `burn` as of `last_update_block`, which overstates the price after decay. Compute the live price at the current block:
 
 ```python
 from substrateinterface import SubstrateInterface
@@ -184,18 +186,20 @@ s = SubstrateInterface(url="wss://entrypoint-finney.opentensor.ai:443")
 h = s.get_chain_head(); b = s.get_block_number(h)
 c = s.query("Commitments", "CommitBurnConfig", [(3, 1)], block_hash=h).value
 mult = c["increase_mult"]["bits"] / 2**64
-price = max(c["min_burn"], c["burn"] * 2 ** (-(b - c["last_update_block"]) / c["half_life"])) if c["half_life"] else c["burn"]
-print("block", b, "price TAO", price / 1e9, "min", c["min_burn"]/1e9, "half_life", c["half_life"], "mult", mult)
+elapsed = max(0, b - c["last_update_block"])
+decayed = c["burn"] * (2 ** (-elapsed / c["half_life"])) if c["half_life"] else c["burn"]
+price = min(c["max_burn"], max(c["min_burn"], round(decayed)))
+print("block", b, "live_price_tao", price / 1e9, "stored_tao", c["burn"] / 1e9, "min", c["min_burn"] / 1e9, "half_life", c["half_life"], "mult", mult)
 ```
 
-`mech1-dashboard.json` field `network.commit_burn_tao` shows the stored (undecayed) price. These parameters can change by governance, so always read the live values.
+`mech1-dashboard.json` field `network.commit_burn_tao` reports this live decayed price at `network.current_block`. These parameters can change by governance, so always read the live chain values.
 
-**Per-hotkey spacing rule (being rolled out on 2026-12-26):** a hotkey's commitment is ignored, meaning it is not applied and not scored, while the burn is still paid, if it lands within **25 blocks (about 5 min)** of that same hotkey's previous **applied** update. Space your commits at least 25 blocks apart per hotkey.
+**Per-hotkey spacing rule (LIVE):** a hotkey's commitment is skipped (not applied and not scored, while the burn is still paid) if it lands within **25 blocks (about 5 min)** of that same hotkey's last **APPLIED** update. Skipped commitments are published publicly in `mech1-dashboard.json` under `skipped[]` and appended to `stream/skips.jsonl`. Space your commits at least 25 blocks apart per hotkey.
 
 ## 9. Ordering, norm cap, scoring, rewards
 
 - **Ordering:** updates are applied strictly in `(block_number, extrinsic_index)` order, one at a time. There is no acceptance gate and no rollback. A rejected update (bad hash, invalid `.teu`, failed download, spacing violation) is skipped and gets no score, but its burn is spent.
-- **Latency:** blocks are scanned after about 1 block of finality lag. Observed today, commit to applied takes about 3 to 4 minutes, and scoring finishes about 30 to 60 seconds after apply.
+- **Latency:** blocks are scanned after about 1 block of finality lag. Commit-to-applied latency is now **about 10 seconds** (parallel prefetch + incremental fp32 norm tracking), and scoring follows within **about 1 minute**.
 - **Norm cap, per tensor:** `cap = 1e-3 * max(||W_t||_2, 1.0)`. If the decoded `||delta_t||_2` is larger, the whole tensor's delta is scaled by `cap / ||delta_t||`. The scale is recorded in `tensor_scales_hex` as 8-character big-endian fp32 hex. A capped update is still applied and scored.
 - **Scoring:** `delta_i = loss(head_{i-1}) - loss(head_i)`, the token-weighted mean NLL in nats per token. Positive means the update lowered the loss. Both heads are evaluated on the same 32 sequences of 2048 tokens from public `teutonic-text`. The seed is `int.from_bytes(SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{block_hash}".encode()).digest()[:8], "little")`, where `block_hash` is the hash of block `commit_block + 2`, **including the `0x` prefix**. Nobody can know the eval tokens when committing.
 - **Rewards:** `S_m(t) = sum_i delta_i * 2^(-(t - t_i) / 6h)`, summed over miner m's scored updates. `t_i` is the commit block timestamp, and negative deltas reduce `S_m`. Weights are `max(S_m, 0)` normalized over miners. If no miner is positive, 100% goes to burn UID 0. Scores are keyed by hotkey, and deregistered hotkeys are dropped. Weights are set about hourly.
@@ -205,7 +209,7 @@ print("block", b, "price TAO", price / 1e9, "min", c["min_burn"]/1e9, "half_life
 - **Train on the latest head.** `base_head_seq` is not enforced, so a delta trained on an old head is still applied on top of the current head, where it can be useless or harmful and earn a negative delta.
 - **Do not submit stale or duplicate deltas.** Updates that undo progress or repeat earlier ones tend to score at or below zero, still cost the burn, and reduce your decayed score.
 - **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. Committing quickly also raises the price for everyone, by 1.2x per commit.
-- **Mind timing.** Your update lands about 3 to 4 minutes after you commit, and other miners' updates may be applied in between. Keep local training short and re-sync right before training.
+- **Mind timing.** Your update lands in about 10 seconds after you commit, and scoring follows within about 1 minute. Keep local training short, re-sync right before training, and commit immediately after encoding and uploading.
 - **Keep deltas within the norm cap.** Check `norm_capped_count` on your log lines. If it is above 0, your update was scaled down.
 - Use error feedback (section 6) to recover the information lost to top-16/int8 quantization.
 
@@ -218,8 +222,9 @@ print("block", b, "price TAO", price / 1e9, "min", c["min_burn"]/1e9, "half_life
   - `miners[]`: `uid`, `hotkey`, `decayed_score`, `weight`, `submissions_applied`, `submissions_scored`, `last_delta`, `last_submit_at_utc`.
   - `recent_updates[]`: `seq`, `uid`, `status` (`applied` or `scored`), `delta_loss`, `se`, `loss_before`, `loss_after`, `norm_capped_count`.
   - `weights`: `dests`, `weights_u16`, `last_submitted_at_utc`, `next_due_at_utc`, `last_tx_hash`.
-  - `network`: `current_block`, `commit_burn_tao`.
-- Rejected commitments do not appear in `log.jsonl`. They are only counted in `stream.updates_rejected`. If your commitment is finalized but never shows up in the log, check the commitment string, the sha256, the object key, the file format, proxy wrapping, and the spacing rule.
+  - `skipped[]`: recent skipped commitments (including 25-block per-hotkey spacing skips), also logged to `stream/skips.jsonl`.
+  - `network`: `current_block`, `commit_burn_tao` (live decayed price).
+- Rejected or skipped commitments do not appear in `log.jsonl`. Spacing skips appear in `stream/skips.jsonl` and `mech1-dashboard.json` `skipped[]`; other rejections increment `stream.updates_rejected`. If your commitment is finalized but never shows up in `log.jsonl`, check `stream/skips.jsonl`, the commitment string, the sha256, the object key, and the file format.
 
 ## 12. Reference miner CLI
 
@@ -246,8 +251,9 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 | `--seq-len` | 2048 | Training sequence length |
 | `--batch-size` | 1 | Sequences per step |
 | `--gradient-checkpointing` | off | Enable activation checkpointing |
-| `--max-burn-tao` | 0.25 | Skip the round if the stored price is above this; also caps `max_burn` |
-| `--min-interval-seconds` | 300 | Minimum time between commits |
+| `--max-burn-tao` | 0.25 | Skip the round if the live decayed price is above this; also caps `max_burn` |
+| `--min-interval-seconds` | 300 | Minimum wall-clock seconds between commits (waited before syncing/training) |
+| `--min-hotkey-spacing-blocks` | 25 | Minimum chain blocks after your previous commit before starting the next round |
 | `--max-rounds` | unlimited | Stop after N committed rounds |
 | `--offline` | off | Use offline sample text (testing) |
 | `--dry-run` | off | Train and encode, but do not upload or commit |
@@ -270,7 +276,7 @@ teutonic-miner stream-run \
   --min-interval-seconds 300
 ```
 
-Each `stream-run` round does the following: sync, train, encode with error feedback, wait until `--min-interval-seconds` has passed since the last commit, then check the burn, upload, and commit. Because it waits **after** training, the delta can be a few minutes stale by the time it is committed. Custom miners should train on the freshest head and commit right away, while respecting the 25-block spacing. The loop logs errors and retries after 15 seconds. It does not check whether the commitment extrinsic succeeded, so confirm your updates in `log.jsonl`.
+Each `stream-run` round paces **before** training (waiting until both `--min-interval-seconds` and `--min-hotkey-spacing-blocks` have elapsed since the previous commit), then syncs to the latest head right before training, trains and encodes with persistent error feedback (`<work-dir>/error_feedback.safetensors`), checks the live decayed burn price, uploads, and commits **immediately** with no post-training sleep. It verifies that the commit extrinsic succeeded, logs the inclusion block and transaction hash, and retries after 15 seconds on error.
 
 ## 13. Troubleshooting
 
@@ -283,8 +289,8 @@ Each `stream-run` round does the following: sync, train, encode with error feedb
 | Commitment fails with `NonAssociatedColdKey` | It was signed by the hotkey or the wrong coldkey. Pass the owning coldkey as `--commit-keyfile`. |
 | Commitment fails with `BurnPriceLimitExceeded` | The price rose above `max_burn`. Re-read the price or raise `--max-burn-tao`. |
 | Commitment fails with `HotKeyNotRegisteredInSubNet` | The hotkey is not registered on SN3, or it was deregistered. |
-| Commitment succeeds but never appears in `log.jsonl` | Wrong prefix (must be `m1s:1:`), sha mismatch, wrong object key, invalid `.teu`, sent via `Proxy.proxy`, or within 25 blocks of your previous applied update. |
-| `skipped commit: burn > max` in the miner log | The stored price is above `--max-burn-tao`. Wait for decay or raise the cap. |
+| Commitment succeeds but never appears in `log.jsonl` | Wrong prefix (must be `m1s:1:`), sha mismatch, wrong object key, invalid `.teu`, failed inner `Proxy.ProxyExecuted`, or within 25 blocks of your previous applied update (check `stream/skips.jsonl`). |
+| `skipped commit: live_burn > max` in the miner log | The live decayed price is above `--max-burn-tao`. Wait for decay or raise the cap. |
 | `HashChainError` during sync | A corrupt download or a partial log. Delete the affected local files and re-run `stream-sync`. |
 | Your `norm_capped_count > 0` | The delta was too large on some tensors and was scaled down. Reduce the step size or learning rate. |
 
