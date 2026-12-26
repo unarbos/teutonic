@@ -58,6 +58,7 @@ class CommitBurnInfo:
     max_burn_rao: int
     half_life: int
     last_update_block: int
+    increase_mult_bits: int = 0
 
     @property
     def burn_tao(self) -> float:
@@ -66,6 +67,33 @@ class CommitBurnInfo:
     @property
     def min_burn_tao(self) -> float:
         return self.min_burn_rao / 1e9
+
+    @property
+    def max_burn_tao(self) -> float:
+        return self.max_burn_rao / 1e9
+
+    @property
+    def increase_mult(self) -> float:
+        return self.increase_mult_bits / float(1 << 64) if self.increase_mult_bits else 0.0
+
+    def live_burn_rao(self, now_block: int) -> int:
+        """Compute live decayed commit burn in rao at `now_block`, clamped to [min_burn_rao, max_burn_rao]."""
+        burn = float(self.burn_rao)
+        elapsed = max(0, int(now_block) - int(self.last_update_block))
+        if self.half_life > 0 and elapsed > 0:
+            burn = burn * (2.0 ** (-elapsed / float(self.half_life)))
+        val = int(round(burn))
+        lo = int(self.min_burn_rao)
+        hi = int(self.max_burn_rao)
+        if val < lo:
+            val = lo
+        if hi > 0 and val > hi:
+            val = hi
+        return val
+
+    def live_burn_tao(self, now_block: int) -> float:
+        """Compute live decayed commit burn in TAO at `now_block`."""
+        return self.live_burn_rao(now_block) / 1e9
 
 
 @dataclass(frozen=True)
@@ -477,6 +505,8 @@ class FinneyChainLedger:
         raw = self.substrate.query("Commitments", "CommitBurnConfig", [(self.netuid, ch)]).value
         if not raw:
             raise RuntimeError(f"No CommitBurnConfig for netuid={self.netuid}, channel={ch}")
+        inc_raw = raw.get("increase_mult")
+        inc_bits = int(inc_raw.get("bits", 0)) if isinstance(inc_raw, dict) else int(inc_raw or 0)
         return CommitBurnInfo(
             netuid=self.netuid,
             channel=ch,
@@ -486,6 +516,7 @@ class FinneyChainLedger:
             max_burn_rao=int(raw.get("max_burn", 0)),
             half_life=int(raw.get("half_life", 0)),
             last_update_block=int(raw.get("last_update_block", 0)),
+            increase_mult_bits=inc_bits,
         )
 
     def fetch_metagraph(self) -> MetagraphSnapshot:

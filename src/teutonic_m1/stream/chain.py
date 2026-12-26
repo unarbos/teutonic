@@ -146,20 +146,46 @@ def _call_args_map(call_dict: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _extract_set_commitment_calls(call_dict: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract Commitments.set_commitment_to calls (including Utility.batch* wrappers)."""
+def _extract_set_commitment_calls(
+    call_dict: dict[str, Any],
+    *,
+    effective_signer: Optional[str] = None,
+    via_proxy: bool = False,
+) -> list[tuple[dict[str, Any], Optional[str], bool]]:
+    """Extract Commitments.set_commitment_to calls (including Utility.batch* and Proxy.proxy* wrappers).
+
+    Returns a list of `(call_dict, effective_signer, via_proxy)` tuples in deterministic
+    call order. When unwrapped through `Proxy.proxy` or `Proxy.proxy_announced`,
+    `effective_signer` is set to the `real` account SS58 address.
+    """
     module = str(call_dict.get("call_module", ""))
     fn = str(call_dict.get("call_function", ""))
     if module == "Commitments" and fn == "set_commitment_to":
-        return [call_dict]
+        return [(call_dict, effective_signer, via_proxy)]
     if module == "Utility" and fn in ("batch", "batch_all", "force_batch"):
         args = _call_args_map(call_dict)
         sub_calls = args.get("calls") or []
-        found: list[dict[str, Any]] = []
+        found: list[tuple[dict[str, Any], Optional[str], bool]] = []
         for sub in sub_calls:
             if isinstance(sub, dict):
-                found.extend(_extract_set_commitment_calls(sub))
+                found.extend(
+                    _extract_set_commitment_calls(
+                        sub,
+                        effective_signer=effective_signer,
+                        via_proxy=via_proxy,
+                    )
+                )
         return found
+    if module == "Proxy" and fn in ("proxy", "proxy_announced"):
+        args = _call_args_map(call_dict)
+        real_ss58 = _extract_hotkey_ss58(args.get("real"))
+        inner = args.get("call")
+        if isinstance(inner, dict):
+            return _extract_set_commitment_calls(
+                inner,
+                effective_signer=real_ss58 or effective_signer,
+                via_proxy=True,
+            )
     return []
 
 
@@ -189,6 +215,15 @@ def _extract_block_timestamp_utc(extrinsics: list[Any]) -> str:
     )
 
 
+def _event_extrinsic_idx(d: dict[str, Any]) -> Optional[int]:
+    ext_idx = d.get("extrinsic_idx")
+    if ext_idx is None:
+        phase = d.get("phase")
+        if isinstance(phase, dict) and "ApplyExtrinsic" in phase:
+            ext_idx = phase["ApplyExtrinsic"]
+    return int(ext_idx) if ext_idx is not None else None
+
+
 def _successful_extrinsic_indices(events: list[Any]) -> set[int]:
     """Return set of extrinsic indices that emitted System.ExtrinsicSuccess."""
     ok: set[int] = set()
@@ -196,18 +231,48 @@ def _successful_extrinsic_indices(events: list[Any]) -> set[int]:
         d = _as_dict(ev)
         if not isinstance(d, dict):
             continue
-        ext_idx = d.get("extrinsic_idx")
-        if ext_idx is None:
-            phase = d.get("phase")
-            if isinstance(phase, dict) and "ApplyExtrinsic" in phase:
-                ext_idx = phase["ApplyExtrinsic"]
+        ext_idx = _event_extrinsic_idx(d)
         if ext_idx is None:
             continue
         module = d.get("module_id") or (d.get("event") or {}).get("module_id")
         event_id = d.get("event_id") or (d.get("event") or {}).get("event_id")
         if module == "System" and event_id == "ExtrinsicSuccess":
-            ok.add(int(ext_idx))
+            ok.add(ext_idx)
     return ok
+
+
+def _dispatch_result_is_err(val: Any) -> bool:
+    if isinstance(val, dict):
+        if "Err" in val:
+            return True
+        if "result" in val:
+            return _dispatch_result_is_err(val["result"])
+    if isinstance(val, (list, tuple)):
+        return any(_dispatch_result_is_err(item) for item in val)
+    if isinstance(val, str) and val.startswith("Err"):
+        return True
+    return False
+
+
+def _failed_proxy_extrinsic_indices(events: list[Any]) -> set[int]:
+    """Return extrinsic indices where Proxy.ProxyExecuted reported an inner dispatch Err."""
+    failed: set[int] = set()
+    for ev in events:
+        d = _as_dict(ev)
+        if not isinstance(d, dict):
+            continue
+        ext_idx = _event_extrinsic_idx(d)
+        if ext_idx is None:
+            continue
+        module = d.get("module_id") or (d.get("event") or {}).get("module_id")
+        event_id = d.get("event_id") or (d.get("event") or {}).get("event_id")
+        if module == "Proxy" and event_id == "ProxyExecuted":
+            attrs = d.get("attributes")
+            if attrs is None:
+                attrs = (d.get("event") or {}).get("attributes")
+            if _dispatch_result_is_err(attrs):
+                failed.add(ext_idx)
+    return failed
 
 
 def _extrinsic_signer_ss58(ext_dict: dict[str, Any]) -> Optional[str]:
@@ -249,6 +314,7 @@ def parse_block_stream_commitments(
     extrinsics = block_data.get("extrinsics") or []
     ts_utc = _extract_block_timestamp_utc(extrinsics)
     ok_indices = _successful_extrinsic_indices(events)
+    failed_proxy_indices = _failed_proxy_extrinsic_indices(events)
 
     results: list[StreamChainCommitment] = []
     refreshed = False
@@ -270,7 +336,9 @@ def parse_block_stream_commitments(
         if not matching_calls:
             continue
 
-        for cdict in matching_calls:
+        for cdict, effective_signer, via_proxy in matching_calls:
+            if via_proxy and ext_idx in failed_proxy_indices:
+                continue
             args = _call_args_map(cdict)
             try:
                 c_netuid = int(args.get("netuid", -1))
@@ -293,7 +361,7 @@ def parse_block_stream_commitments(
             if payload is None:
                 continue
 
-            target_hotkey = _extract_hotkey_ss58(args.get("hotkey")) or signer
+            target_hotkey = _extract_hotkey_ss58(args.get("hotkey")) or effective_signer or signer
             uid = hotkey_to_uid.get(target_hotkey)
             if uid is None and refresh_metagraph is not None and not refreshed:
                 refreshed = True
@@ -429,8 +497,10 @@ class StreamChainClient:
         """Submit an `m1s:1:<sha256>:<object_key>` commitment to SN3 channel 1."""
         info = encode_stream_commitment_payload(sha256_hex, object_key)
         if max_burn_rao is None:
+            now_blk = self.current_block()
             burn = self.fetch_commit_burn_config()
-            max_burn_rao = int(burn.burn_rao * 1.25) + 10_000_000
+            live_rao = burn.live_burn_rao(now_blk)
+            max_burn_rao = int(live_rao * 1.25) + 10_000_000
         target_hk = (hotkey_ss58 or (keypair.ss58_address if keypair is not None else "")).strip()
         if not target_hk:
             raise ValueError("hotkey_ss58 or keypair with ss58_address is required")
@@ -463,11 +533,18 @@ class StreamChainClient:
             wait_for_inclusion=wait_for_inclusion,
             wait_for_finalization=wait_for_finalization,
         )
+        block_number = getattr(receipt, "block_number", None)
+        if block_number is None and receipt.block_hash:
+            try:
+                block_number = int(self.substrate.get_block_number(receipt.block_hash))
+            except Exception:  # noqa: BLE001
+                block_number = None
         return {
             "dry_run": False,
             "is_success": bool(receipt.is_success),
             "extrinsic_hash": receipt.extrinsic_hash,
             "block_hash": receipt.block_hash,
+            "block_number": block_number,
             "error_message": getattr(receipt, "error_message", None),
             "max_burn_rao": int(max_burn_rao),
         }

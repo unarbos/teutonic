@@ -22,18 +22,22 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Union
 
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file as safetensors_load_file
+from safetensors.torch import save_file as safetensors_save_file
 
 from teutonic_m1.data.teutonic_dataset import EpochSampler
 from teutonic_m1.model.config import get_config
 from teutonic_m1.model.modeling import LoopedQwenForCausalLM
 from teutonic_m1.stream.config import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
     DEFAULT_MINER_INTERVAL_SECONDS,
     DEFAULT_TOP_K,
 )
@@ -107,6 +111,8 @@ class StreamMiner:
         gradient_checkpointing: bool = False,
         max_burn_tao: float = 0.25,
         min_interval_seconds: float = DEFAULT_MINER_INTERVAL_SECONDS,
+        min_hotkey_spacing_blocks: int = DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
+        persist_error_feedback: bool = True,
         tokenizer: Any = None,
         offline: bool = False,
         offline_texts: Optional[list[str]] = None,
@@ -141,15 +147,46 @@ class StreamMiner:
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.max_burn_tao = float(max_burn_tao)
         self.min_interval_seconds = float(min_interval_seconds)
+        self.min_hotkey_spacing_blocks = max(0, int(min_hotkey_spacing_blocks))
+        self.persist_error_feedback = bool(persist_error_feedback)
         self.tokenizer = tokenizer
         self.offline = bool(offline)
         self.offline_texts = offline_texts
 
         self.master: Optional[FP32MasterState] = None
-        self.error_feedback: dict[str, torch.Tensor] = {}
+        self._error_feedback_path = self.work_dir / "error_feedback.safetensors"
+        self.error_feedback: dict[str, torch.Tensor] = self._load_error_feedback()
         self._used_slots_path = self.work_dir / "used_slots.json"
         self._used_object_keys: set[str] = self._load_used_slots()
         self._round_idx = 0
+
+    def _load_error_feedback(self) -> dict[str, torch.Tensor]:
+        if not self.persist_error_feedback or not self._error_feedback_path.is_file():
+            return {}
+        try:
+            loaded = safetensors_load_file(str(self._error_feedback_path), device="cpu")
+            out = {k: v.to(dtype=torch.float32).contiguous() for k, v in loaded.items()}
+            logger.info(
+                "[miner] restored error feedback (%d tensors) from %s",
+                len(out),
+                self._error_feedback_path,
+            )
+            return out
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[miner] failed to load error feedback from %s (starting fresh): %s",
+                self._error_feedback_path,
+                exc,
+            )
+            return {}
+
+    def _save_error_feedback(self) -> None:
+        if not self.persist_error_feedback or not self.error_feedback:
+            return
+        tmp_path = self._error_feedback_path.with_suffix(".safetensors.tmp")
+        tensors = {k: v.detach().to(device="cpu", dtype=torch.float32).contiguous() for k, v in self.error_feedback.items()}
+        safetensors_save_file(tensors, str(tmp_path))
+        os.replace(tmp_path, self._error_feedback_path)
 
     def _load_used_slots(self) -> set[str]:
         if self._used_slots_path.is_file():
@@ -365,6 +402,7 @@ class StreamMiner:
         # Update persistent error feedback: error_feedback = raw_delta - reconstructed_delta
         for name, d in raw_delta.items():
             self.error_feedback[name] = (d - reconstructed[name]).contiguous()
+        self._save_error_feedback()
 
         mean_loss = sum(losses) / max(1, len(losses))
         return teu_path, sha256_hex, base_head_seq, mean_loss
@@ -403,12 +441,17 @@ class StreamMiner:
         if slot is None:
             raise RuntimeError(f"No fresh unused presigned slot available for UID {uid}")
 
+        now_blk = int(self.chain_client.current_block())
         burn = self.chain_client.fetch_commit_burn_config()
-        if burn.enabled and burn.burn_tao > self.max_burn_tao:
+        live_burn_rao = burn.live_burn_rao(now_blk)
+        live_burn_tao = live_burn_rao / 1e9
+        if burn.enabled and live_burn_tao > self.max_burn_tao:
             return {
                 "skipped_burn": True,
-                "burn_tao": burn.burn_tao,
+                "burn_tao": live_burn_tao,
+                "stored_burn_tao": burn.burn_tao,
                 "max_burn_tao": self.max_burn_tao,
+                "current_block": now_blk,
             }
 
         if not dry_run:
@@ -417,7 +460,7 @@ class StreamMiner:
 
         max_burn_rao = min(
             int(self.max_burn_tao * 1e9),
-            int(burn.burn_rao * 1.25) + 10_000_000,
+            int(live_burn_rao * 1.25) + 10_000_000,
         )
         res = self.chain_client.commit_stream_update(
             keypair=self.commit_keypair or self.keypair,
@@ -429,7 +472,66 @@ class StreamMiner:
         )
         res["object_key"] = str(slot["object_key"])
         res["sha256_hex"] = sha256_hex
+        res["live_burn_tao"] = live_burn_tao
+        if not dry_run:
+            if not res.get("is_success"):
+                err = res.get("error_message") or "unknown extrinsic error"
+                logger.error(
+                    "[miner] commit extrinsic FAILED: tx=%s block=%s err=%s",
+                    res.get("extrinsic_hash"),
+                    res.get("block_number"),
+                    err,
+                )
+                raise RuntimeError(
+                    f"Commitment extrinsic failed (tx={res.get('extrinsic_hash')}): {err}"
+                )
+            logger.info(
+                "[miner] committed block=%s tx=%s object_key=%s sha=%s live_burn=%.6f TAO",
+                res.get("block_number"),
+                res.get("extrinsic_hash"),
+                res["object_key"],
+                sha256_hex[:16],
+                live_burn_tao,
+            )
         return res
+
+    def _sleep_interruptible(self, seconds: float, stop_event: Optional[Any]) -> None:
+        if seconds <= 0:
+            return
+        if stop_event is not None:
+            stop_event.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _wait_for_schedule(
+        self,
+        *,
+        last_commit_t: float,
+        last_commit_block: Optional[int],
+        stop_event: Optional[Any],
+    ) -> None:
+        """Pace before syncing/training so commits fire immediately after encode/upload
+        while respecting both min_interval_seconds and the 25-block per-hotkey spacing rule.
+        """
+        while stop_event is None or not stop_event.is_set():
+            wait_s = 0.0
+            if last_commit_t > 0 and self.min_interval_seconds > 0:
+                rem_t = self.min_interval_seconds - (time.monotonic() - last_commit_t)
+                if rem_t > wait_s:
+                    wait_s = rem_t
+            if (
+                last_commit_block is not None
+                and self.min_hotkey_spacing_blocks > 0
+                and self.chain_client is not None
+            ):
+                cur_blk = int(self.chain_client.current_block())
+                blocks_left = (last_commit_block + self.min_hotkey_spacing_blocks) - cur_blk
+                if blocks_left > 0:
+                    # Bittensor blocks are ~12 s; re-check chain before starting sync/train
+                    wait_s = max(wait_s, min(blocks_left * 12.0, 12.0))
+            if wait_s <= 0:
+                return
+            self._sleep_interruptible(min(wait_s, 12.0), stop_event)
 
     def run_loop(
         self,
@@ -438,13 +540,23 @@ class StreamMiner:
         dry_run: bool = False,
         stop_event: Optional[Any] = None,
     ) -> None:
-        """Continuous reference miner loop: sync -> train -> encode -> upload & commit -> pace."""
+        """Continuous reference miner loop: pace -> sync -> train & encode -> immediate upload & commit."""
         rounds = 0
         last_commit_t = 0.0
+        last_commit_block: Optional[int] = None
         while stop_event is None or not stop_event.is_set():
             if max_rounds is not None and rounds >= max_rounds:
                 break
             try:
+                self._wait_for_schedule(
+                    last_commit_t=last_commit_t,
+                    last_commit_block=last_commit_block,
+                    stop_event=stop_event,
+                )
+                if stop_event is not None and stop_event.is_set():
+                    break
+
+                # Sync to the latest head right before each training round
                 self.sync_from_r2()
                 teu_path, sha_hex, base_seq, mean_loss = self.train_and_encode()
                 logger.info(
@@ -454,24 +566,29 @@ class StreamMiner:
                     sha_hex[:16],
                     teu_path.name,
                 )
-                now_m = time.monotonic()
-                wait_s = self.min_interval_seconds - (now_m - last_commit_t)
-                if last_commit_t > 0 and wait_s > 0:
-                    time.sleep(wait_s)
 
+                # Commit immediately after encode and upload (no post-training sleep)
                 res = self.upload_and_commit(teu_path, sha_hex, dry_run=dry_run)
                 if not res.get("skipped_burn"):
                     last_commit_t = time.monotonic()
+                    blk = res.get("block_number")
+                    if blk is not None:
+                        last_commit_block = int(blk)
+                    elif self.chain_client is not None and not dry_run:
+                        try:
+                            last_commit_block = int(self.chain_client.current_block())
+                        except Exception:  # noqa: BLE001
+                            pass
                     rounds += 1
                 else:
                     logger.info(
-                        "[miner] skipped commit: burn=%.4f TAO > max=%.4f TAO",
+                        "[miner] skipped commit: live_burn=%.6f TAO > max=%.4f TAO",
                         res["burn_tao"],
                         res["max_burn_tao"],
                     )
-                    time.sleep(30.0)
+                    self._sleep_interruptible(30.0, stop_event)
             except KeyboardInterrupt:
                 break
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[miner] error in stream-run loop: %s", exc)
-                time.sleep(15.0)
+                self._sleep_interruptible(15.0, stop_event)

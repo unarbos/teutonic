@@ -196,3 +196,214 @@ def test_cli_stream_subparsers_registered_without_breaking_legacy() -> None:
     assert mp.parse_args(["status"]).cmd == "status"
     assert vp.parse_args(["status"]).cmd == "status"
 
+
+def test_live_commit_burn_decay_and_clamping() -> None:
+    import pytest
+    from teutonic_m1.chain.finney import CommitBurnInfo
+
+    # Live chain params: min=1000 rao, max=10 TAO, half_life=50 blocks, increase_mult=1.2
+    info = CommitBurnInfo(
+        netuid=3,
+        channel=1,
+        enabled=True,
+        burn_rao=10_000_000,  # 0.01 TAO
+        min_burn_rao=1_000,
+        max_burn_rao=10_000_000_000,
+        half_life=50,
+        last_update_block=9808600,
+        increase_mult_bits=22136092888451461120,
+    )
+
+    # At last_update_block (elapsed=0): unchanged
+    assert info.live_burn_rao(9808600) == 10_000_000
+    assert info.live_burn_tao(9808600) == pytest.approx(0.01)
+
+    # Earlier block (clamped elapsed=0): unchanged
+    assert info.live_burn_rao(9808590) == 10_000_000
+
+    # After 1 half-life (50 blocks): half
+    assert info.live_burn_rao(9808650) == 5_000_000
+    assert info.live_burn_tao(9808650) == pytest.approx(0.005)
+
+    # After 2 half-lives (100 blocks): quarter
+    assert info.live_burn_rao(9808700) == 2_500_000
+
+    # Far in the future: clamped to min_burn_rao (1000 rao)
+    assert info.live_burn_rao(9808600 + 2000) == 1_000
+    assert info.live_burn_tao(9808600 + 2000) == pytest.approx(1e-6)
+
+    # Above max_burn_rao: clamped to max_burn_rao
+    huge = CommitBurnInfo(
+        netuid=3,
+        channel=1,
+        enabled=True,
+        burn_rao=25_000_000_000,
+        min_burn_rao=1_000,
+        max_burn_rao=10_000_000_000,
+        half_life=50,
+        last_update_block=100,
+    )
+    assert huge.live_burn_rao(100) == 10_000_000_000
+    assert huge.increase_mult == 0.0
+    assert info.increase_mult == pytest.approx(1.2, rel=1e-6)
+
+
+def test_proxied_commitments_unwrapped_and_verified() -> None:
+    sha1 = "aa" * 32
+    sha2 = "bb" * 32
+    sha3 = "cc" * 32
+    sha4 = "dd" * 32
+    sha5 = "ee" * 32
+
+    key1 = "submissions/stream/20261226T1800Z_u0007_s00_1111.teu"
+    key2 = "submissions/stream/20261226T1800Z_u0008_s00_2222.teu"
+    key3 = "submissions/stream/20261226T1800Z_u0009_s00_3333.teu"
+    key4 = "submissions/stream/20261226T1800Z_u0010_s00_4444.teu"
+    key5 = "submissions/stream/20261226T1800Z_u0011_s00_5555.teu"
+
+    def _set_commit_call(sha: str, key: str, hotkey: str | None = None) -> dict:
+        args = [
+            {"name": "netuid", "value": 3},
+            {"name": "mecid", "value": 0},
+            {"name": "channel", "value": 1},
+            {"name": "info", "value": encode_stream_commitment_payload(sha, key)},
+        ]
+        if hotkey is not None:
+            args.append({"name": "hotkey", "value": hotkey})
+        return {
+            "call_module": "Commitments",
+            "call_function": "set_commitment_to",
+            "call_args": args,
+        }
+
+    block_data = {
+        "extrinsics": [
+            # idx 0: Timestamp.set
+            {
+                "call": {
+                    "call_module": "Timestamp",
+                    "call_function": "set",
+                    "call_args": [{"name": "now", "value": 1_798_308_000_000}],
+                }
+            },
+            # idx 1: Proxy.proxy wrapping set_commitment_to with explicit hotkey
+            {
+                "address": "proxy_delegate_1",
+                "call": {
+                    "call_module": "Proxy",
+                    "call_function": "proxy",
+                    "call_args": [
+                        {"name": "real", "value": {"Id": "coldkey_7"}},
+                        {"name": "force_proxy_type", "value": None},
+                        {"name": "call", "value": _set_commit_call(sha1, key1, hotkey="hk7")},
+                    ],
+                },
+            },
+            # idx 2: Proxy.proxy wrapping set_commitment_to without hotkey -> attributed to real
+            {
+                "address": "proxy_delegate_2",
+                "call": {
+                    "call_module": "Proxy",
+                    "call_function": "proxy",
+                    "call_args": [
+                        {"name": "real", "value": "hk8"},
+                        {"name": "force_proxy_type", "value": "Any"},
+                        {"name": "call", "value": _set_commit_call(sha2, key2, hotkey=None)},
+                    ],
+                },
+            },
+            # idx 3: Utility.batch wrapping Proxy.proxy wrapping set_commitment_to
+            {
+                "address": "proxy_delegate_3",
+                "call": {
+                    "call_module": "Utility",
+                    "call_function": "batch_all",
+                    "call_args": [
+                        {
+                            "name": "calls",
+                            "value": [
+                                {
+                                    "call_module": "Proxy",
+                                    "call_function": "proxy",
+                                    "call_args": [
+                                        {"name": "real", "value": {"Id": "coldkey_9"}},
+                                        {"name": "force_proxy_type", "value": None},
+                                        {"name": "call", "value": _set_commit_call(sha3, key3, hotkey="hk9")},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            },
+            # idx 4: Proxy.proxy wrapping Utility.batch wrapping set_commitment_to
+            {
+                "address": "proxy_delegate_4",
+                "call": {
+                    "call_module": "Proxy",
+                    "call_function": "proxy_announced",
+                    "call_args": [
+                        {"name": "delegate", "value": "proxy_delegate_4"},
+                        {"name": "real", "value": {"Id": "hk10"}},
+                        {"name": "force_proxy_type", "value": None},
+                        {
+                            "name": "call",
+                            "value": {
+                                "call_module": "Utility",
+                                "call_function": "batch",
+                                "call_args": [
+                                    {
+                                        "name": "calls",
+                                        "value": [_set_commit_call(sha4, key4, hotkey=None)],
+                                    }
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+            # idx 5: Proxy.proxy whose inner call FAILED (ProxyExecuted Err, even though ExtrinsicSuccess)
+            {
+                "address": "proxy_delegate_5",
+                "call": {
+                    "call_module": "Proxy",
+                    "call_function": "proxy",
+                    "call_args": [
+                        {"name": "real", "value": {"Id": "coldkey_11"}},
+                        {"name": "force_proxy_type", "value": None},
+                        {"name": "call", "value": _set_commit_call(sha5, key5, hotkey="hk11")},
+                    ],
+                },
+            },
+        ]
+    }
+    events = [
+        {"extrinsic_idx": 0, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+        {"extrinsic_idx": 1, "module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": None}}},
+        {"extrinsic_idx": 1, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+        {"extrinsic_idx": 2, "module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": None}}},
+        {"extrinsic_idx": 2, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+        {"extrinsic_idx": 3, "module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": None}}},
+        {"extrinsic_idx": 3, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+        {"extrinsic_idx": 4, "module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": None}}},
+        {"extrinsic_idx": 4, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+        {"extrinsic_idx": 5, "module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Err": {"Module": {"index": 12, "error": "0x01"}}}}},
+        {"extrinsic_idx": 5, "module_id": "System", "event_id": "ExtrinsicSuccess"},
+    ]
+
+    commits = parse_block_stream_commitments(
+        block_number=9808700,
+        block_data=block_data,
+        events=events,
+        netuid=3,
+        channel=1,
+        mecid=0,
+        hotkey_to_uid={"hk7": 7, "hk8": 8, "hk9": 9, "hk10": 10, "hk11": 11},
+    )
+
+    assert [(c.extrinsic_index, c.uid, c.hotkey, c.sha256_hex) for c in commits] == [
+        (1, 7, "hk7", sha1),
+        (2, 8, "hk8", sha2),
+        (3, 9, "hk9", sha3),
+        (4, 10, "hk10", sha4),
+    ]

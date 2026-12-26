@@ -120,6 +120,12 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--gradient-checkpointing", action="store_true")
     p_run.add_argument("--max-burn-tao", type=float, default=0.25)
     p_run.add_argument("--min-interval-seconds", type=float, default=DEFAULT_MINER_INTERVAL_SECONDS)
+    p_run.add_argument(
+        "--min-hotkey-spacing-blocks",
+        type=int,
+        default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
+        help="Minimum blocks to wait after own previous commit before starting the next round (default: 25)",
+    )
     p_run.add_argument("--max-rounds", type=int, default=None)
     p_run.add_argument("--offline", action="store_true")
     p_run.add_argument("--dry-run", action="store_true")
@@ -239,6 +245,7 @@ def handle_miner_stream_cmd(
             gradient_checkpointing=args.gradient_checkpointing,
             max_burn_tao=args.max_burn_tao,
             min_interval_seconds=args.min_interval_seconds,
+            min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
             offline=args.offline,
         )
         try:
@@ -571,15 +578,17 @@ def handle_validator_stream_cmd(
                         ):
                             try:
                                 mg = chain_client.fetch_metagraph()
+                                now_blk = int(chain_client.current_block())
                                 burn = chain_client.fetch_commit_burn_config()
+                                live_burn_tao = float(burn.live_burn_tao(now_blk))
                                 next_due_dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(
                                     seconds=max(0.0, cfg.weights_interval_seconds - (now_m - last_weights_t))
                                 )
                                 dash_future = dash_pool.submit(
                                     _publish_dash_bg,
                                     dict(mg.hotkey_to_uid),
-                                    int(mg.block),
-                                    float(burn.burn_tao),
+                                    now_blk,
+                                    live_burn_tao,
                                     next_due_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                                 )
                                 last_dash_t = now_m
