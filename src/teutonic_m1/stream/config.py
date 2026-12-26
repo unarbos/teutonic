@@ -54,7 +54,7 @@ TEU2_DTYPE_INT8_BLOCK = 3
 TEU2_DTYPE_INT4_BLOCK = 4
 DEFAULT_TEU2_INT4_SCALE_BLOCK = 64
 FRAGMENTS_VERSION = "fragments_v1"
-DEFAULT_FRAGMENT_NORM_CAP_RATIO = 0.25
+DEFAULT_FRAGMENT_NORM_CAP_RATIO = 0.05
 
 TEU2_INDEX_DENSE = 0
 TEU2_INDEX_SPARSE_U16 = 1
@@ -244,3 +244,4 @@ class StreamConfig:
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.updates_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+
