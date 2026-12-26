@@ -190,7 +190,7 @@ def build_live_settings_markdown(
         f"- **Per-hotkey spacing:** `min_hotkey_spacing_blocks={int(cfg.min_hotkey_spacing_blocks)}` blocks (skipped commits logged to `stream/skips.jsonl`).",
         f"- **Commit burn:** {burn_line}",
         f"- **Eval:** `eval_seqs={int(cfg.eval_seqs)}`, `eval_seq_len={int(cfg.eval_seq_len)}`, `seed_delay_blocks={int(cfg.seed_delay_blocks)}`, `num_scorers={int(cfg.num_scorers)}`, corpus: {DEFAULT_DATA_MANIFEST_URL}, tokenizer: `{DEFAULT_TOKENIZER_ID}` @ `{DEFAULT_TOKENIZER_REV}`.",
-        f"- **Pay & weights:** Decaying sum of paired `delta_loss = loss_before - loss_after` with `half_life_hours={cfg.half_life_hours:g}`, `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if no positive scores).",
+        f"- **Pay & weights:** Decaying sum of paired `delta_loss = loss_before - loss_after` with half-life `pay_half_life_updates={cfg.pay_half_life_updates:g}` applied updates (`S_m = sum delta_i * 2^(-(N - n_i) / H_u)`; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if no positive scores).",
         "- **Machine-readable public endpoints:**",
         f"  - Head & reset pointer: {r2_base}/stream/log_head.json",
         f"  - Append-only log: {r2_base}/stream/log.jsonl",

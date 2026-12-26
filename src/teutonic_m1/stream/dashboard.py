@@ -81,11 +81,17 @@ def build_stream_dashboard(
                 continue
             hk_to_uid[str(u["hotkey"])] = int(u["uid"])
 
+    reset_seqs = [
+        int(u["seq"]) for u in all_updates
+        if u.get("entry_type") == "reset" or u.get("type") == "reset" or u.get("kind") == "reset"
+    ]
     decayed_scores, normalized_weights, dests, weights_u16 = compute_stream_weights(
         score_rows,
         hk_to_uid,
+        head_seq=int(head_seq),
+        reset_seqs=reset_seqs,
         now_ts=now_ts,
-        half_life_hours=cfg.half_life_hours,
+        pay_half_life_updates=cfg.pay_half_life_updates,
         lookback_half_lives=cfg.lookback_half_lives,
         burn_uid=cfg.burn_uid,
     )
@@ -226,6 +232,8 @@ def build_stream_dashboard(
             "last_reset_block": db.get_last_reset_block(),
             "base_checkpoint": db.get_base_checkpoint(r2_public_url=cfg.r2_public_url),
             "half_life_hours": float(cfg.half_life_hours),
+            "pay_half_life_updates": float(cfg.pay_half_life_updates),
+            "pay_decay": "updates",
             "norm_cap_ratio": float(cfg.norm_cap_ratio),
             "chunk_size": int(cfg.chunk_size),
             "k": int(cfg.k),

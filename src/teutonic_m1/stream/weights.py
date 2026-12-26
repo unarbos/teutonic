@@ -18,7 +18,7 @@ from typing import Any, Mapping, Optional, Sequence
 from teutonic_m1.chain.finney import BURN_UID, weights_to_u16
 from teutonic_m1.stream.config import (
     DEFAULT_CUTOVER_GUARD_BLOCKS,
-    DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_PAY_HALF_LIFE_UPDATES,
     DEFAULT_LOOKBACK_HALF_LIVES,
     DEFAULT_SIGNER_LEASE_TTL_SECONDS,
     StreamConfig,
@@ -54,25 +54,46 @@ def _utc_now_iso() -> str:
     )
 
 
+def applied_update_ordinal(seq: int, reset_seqs: Sequence[int] = ()) -> int:
+    """Number of applied updates with log seq <= seq.
+
+    Log seqs are contiguous from genesis (seq 0). type: reset entries take a
+    seq but are not updates, so they are subtracted and never advance the pay clock.
+    """
+    s = int(seq)
+    return s - sum(1 for r in reset_seqs if int(r) <= s)
+
+
 def compute_decayed_scores(
     score_rows: Sequence[Mapping[str, Any]],
     *,
-    now_ts: Optional[float] = None,
-    half_life_hours: float = DEFAULT_HALF_LIFE_HOURS,
+    head_seq: Optional[int] = None,
+    reset_seqs: Sequence[int] = (),
+    pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     registered_hotkeys: Optional[Mapping[str, int]] = None,
+    now_ts: Optional[float] = None,  # accepted for compatibility; pay no longer depends on wall-clock time
 ) -> dict[str, float]:
-    """Compute decaying-sum score S_m(t) = sum(delta_i * 2^{-(t - t_i)/H}) per hotkey.
+    """Compute decaying-sum score S_m = sum(delta_i * 2^-(N - n_i)/H_u) per hotkey.
 
+    - N is the count of applied updates at the current head (head_seq minus
+      reset entries at or before it); n_i is the same count at update i's seq.
+    - If head_seq is None, the highest scored seq is used as the head.
     - Sum, not average (Sybil-invariant).
-    - Negative delta_i reduce S_m(t).
+    - Negative delta_i reduce S_m.
     - Deregistered hotkeys are ignored when registered_hotkeys is provided.
     """
-    if half_life_hours <= 0.0:
-        raise ValueError(f"half_life_hours must be > 0, got {half_life_hours}")
-    h_sec = float(half_life_hours) * 3600.0
-    t_now = float(now_ts) if now_ts is not None else _dt.datetime.now(_dt.timezone.utc).timestamp()
-    max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_sec
+    del now_ts
+    if pay_half_life_updates <= 0.0:
+        raise ValueError(f"pay_half_life_updates must be > 0, got {pay_half_life_updates}")
+    h_u = float(pay_half_life_updates)
+    resets = [int(r) for r in reset_seqs]
+    if head_seq is None:
+        head = max((int(row["seq"]) for row in score_rows), default=0)
+    else:
+        head = int(head_seq)
+    n_now = applied_update_ordinal(head, resets)
+    max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_u
 
     scores: dict[str, float] = {}
     for row in score_rows:
@@ -82,11 +103,13 @@ def compute_decayed_scores(
         delta = float(row["delta_loss"])
         if not math.isfinite(delta):
             continue
-        t_i = _parse_utc_ts(row["commit_timestamp_utc"])
-        age = max(0.0, t_now - t_i)
+        seq_i = int(row["seq"])
+        if seq_i > head:
+            continue
+        age = float(max(0, n_now - applied_update_ordinal(seq_i, resets)))
         if max_age is not None and age > max_age:
             continue
-        decay = math.pow(2.0, -age / h_sec)
+        decay = math.pow(2.0, -age / h_u)
         scores[hk] = scores.get(hk, 0.0) + delta * decay
 
     return scores
@@ -96,23 +119,27 @@ def compute_stream_weights(
     score_rows: Sequence[Mapping[str, Any]],
     hotkey_to_uid: Mapping[str, int],
     *,
-    now_ts: Optional[float] = None,
-    half_life_hours: float = DEFAULT_HALF_LIFE_HOURS,
+    head_seq: Optional[int] = None,
+    reset_seqs: Sequence[int] = (),
+    pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     burn_uid: int = BURN_UID,
+    now_ts: Optional[float] = None,
 ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
     """Compute (decayed_scores_by_hotkey, normalized_weights_by_uid, dests, weights_u16).
 
-    - P_m = max(S_m(t), 0.0)
+    - P_m = max(S_m, 0.0)
     - If sum(P_k) > 0: w_m = P_m / sum(P_k)
     - Else: normalized_weights={}, dests=[burn_uid], weights_u16=[65535] (100% burn).
     """
     decayed = compute_decayed_scores(
         score_rows,
-        now_ts=now_ts,
-        half_life_hours=half_life_hours,
+        head_seq=head_seq,
+        reset_seqs=reset_seqs,
+        pay_half_life_updates=pay_half_life_updates,
         lookback_half_lives=lookback_half_lives,
         registered_hotkeys=hotkey_to_uid,
+        now_ts=now_ts,
     )
 
     positives_by_uid: dict[int, float] = {}
@@ -305,22 +332,18 @@ class StreamWeightSetter:
         *,
         now_ts: Optional[float] = None,
     ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
-        t_now = float(now_ts) if now_ts is not None else _dt.datetime.now(_dt.timezone.utc).timestamp()
-        cutoff_ts = t_now - float(self.cfg.lookback_half_lives) * float(self.cfg.half_life_hours) * 3600.0
-        cutoff_iso = (
-            _dt.datetime.fromtimestamp(cutoff_ts, tz=_dt.timezone.utc)
-            .replace(microsecond=0)
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
-        rows = self.db.list_scores_with_timestamps(since_commit_utc=cutoff_iso)
+        rows = self.db.list_scores_with_timestamps()
+        head_seq = int(self.db.get_head_seq())
+        reset_seqs = self.db.list_reset_seqs()
         return compute_stream_weights(
             rows,
             hotkey_to_uid,
-            now_ts=t_now,
-            half_life_hours=self.cfg.half_life_hours,
+            head_seq=head_seq,
+            reset_seqs=reset_seqs,
+            pay_half_life_updates=self.cfg.pay_half_life_updates,
             lookback_half_lives=self.cfg.lookback_half_lives,
             burn_uid=self.cfg.burn_uid,
+            now_ts=now_ts,
         )
 
     def submit_once(

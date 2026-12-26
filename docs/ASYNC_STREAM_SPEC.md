@@ -18,7 +18,7 @@ This specification replaces Mechanism 1's batched 30-minute epochs, LoRA submiss
 4. **Fast serial apply loop, no pre-apply gate, no rollback:** Updates are ordered strictly by `(block_number, extrinsic_index)`, prefetched in parallel, norm-capped per tensor (with the exact scale factors recorded in the log), applied immediately to an `fp32` master copy (`W += scale * Δ`), and published to the ordered log. Bad updates simply cost the miner their commitment fee and negative score.
 5. **Hourly bf16 checkpoints + exact replay:** Every ~1 hour, the master snaps cleanly to `bf16` (`W_bf16 = W_fp32.to(bf16); W_fp32 = W_bf16.to(fp32)`), publishes the full checkpoint to R2 in the background, and marks the checkpoint boundary in the log. Any miner or crashed validator syncing from `checkpoint_C + replay(C+1..N)` reproduces the live `fp32` master **bit-for-bit**.
 6. **Detached 8-GPU scoring:** 8 independent GPU workers (8×B300, 288 GB VRAM each) trail behind the apply loop without ever blocking training. Worker `g` scores updates `(seq - 1) % 8 == g` using paired loss difference `Δ_i = loss(head_{i-1}) - loss(head_i)` on the exact same unpredictable public-corpus tokens (seed derived from commitment + a later block hash).
-7. **Decaying-sum payout:** Each miner's score is `S_m(t) = Σ Δ_i · 2^{-(t - t_i)/H}` with half-life `H = 6 hours`. Negative `Δ_i` count against `S_m`. Tempo weights are `w_m = max(S_m, 0) / Σ_k max(S_k, 0)`, burning 100% to UID 0 if no miner is positive. Existing on-chain miner emission share / burn split is preserved unchanged.
+7. **Decaying-sum payout:** Each miner's score is `S_m = Σ Δ_i · 2^{-(N - n_i)/H_u}` with half-life `H_u = 50 applied updates` (`N` = applied-update count at the current head, `n_i` = applied-update count at update `i`; `type: reset` entries do not count). Negative `Δ_i` count against `S_m`. Tempo weights are `w_m = max(S_m, 0) / Σ_k max(S_k, 0)`, burning 100% to UID 0 if no miner is positive. Existing on-chain miner emission share / burn split is preserved unchanged.
 8. **Fresh genesis start:** Training reinitializes from the original Epoch 0 initialization of `teutonic-looped-qwen-35b` (`checkpoints/mech1/epoch_0000`, `checkpoint_sha256 = 51228ee73f3fad345d00e1e8d29fe71bd1afe0863f421e9520527089c2c9103a`).
 
 ---
@@ -317,16 +317,16 @@ To eliminate idle GPU cycles and drive down evaluation standard error (`se`) on 
 Module: `src/teutonic_m1/stream/weights.py`
 
 ### 8.1 Decaying Sum Formula
-Given all scored updates `i` with `delta_i = delta_loss_i` and commit timestamp `t_i` (UTC epoch seconds), evaluated at current time `t` with half-life `H` (default `6.0 hours = 21600.0 s`, configurable `--half-life-hours`):
+Given all scored updates `i` with `delta_i = delta_loss_i` and log seq `seq_i`, evaluated at the current head with half-life `H_u` measured in **applied updates** (default `H_u = 50`, config `pay_half_life_updates`, CLI `--pay-half-life-updates`). Let `N` be the number of applied updates at the current head seq and `n_i` the number of applied updates with seq `<= seq_i`. Log seqs are contiguous, and `type: reset` entries occupy a seq without being updates, so both counts subtract the reset entries at or before that seq. Wall-clock time does not enter the formula: credit fades as later updates are applied, so it turns over faster when the stream is busy and lasts longer when it is quiet. (Before this change pay used a 6-hour wall-clock half-life.)
 - For each miner `m` (keyed by `hotkey`, mapped to current metagraph `uid`; contributions from deregistered hotkeys are ignored):
-  $$S_m(t) = \sum_{i \in m} \Delta_i \cdot 2^{-(t - t_i) / H}$$
+  $$S_m = \sum_{i \in m} \Delta_i \cdot 2^{-(N - n_i) / H_u}$$
 - **Sum, not average:** More positive updates always increase `S_m`; splitting across Sybil hotkeys preserves `Σ S_m`.
 - **Negative updates count:** If `Δ_i < 0`, it reduces `S_m(t)`.
 - **Floor & normalization:**
   - `P_m = max(S_m(t), 0.0)`
   - If `Σ_k P_k > 0`: `w_m = P_m / Σ_k P_k`
   - Else: empty map (100% burn to `BURN_UID = 0`).
-- Optional lookback cutoff for SQL efficiency: ignore updates older than `16 * H` (decay factor `< 2^{-16} ≈ 1.5e-5`).
+- Lookback cutoff: ignore updates older than `lookback_half_lives * H_u` applied updates (default `16 * H_u = 800` updates; decay factor `< 2^{-16} ≈ 1.5e-5`).
 
 ### 8.2 On-Chain Weight Submission
 - Reuses `FinneyChainLedger.set_normalized_weights` and `weights_to_u16(..., burn_uid=BURN_UID)` from `teutonic_m1.chain.finney`.
@@ -362,6 +362,8 @@ Published every 15s to `teutonic-site` R2 bucket under key `mech1-dashboard.json
     "last_checkpoint_sha256": "...",
     "last_checkpoint_at_utc": "...",
     "half_life_hours": 6.0,
+    "pay_half_life_updates": 50.0,
+    "pay_decay": "updates",
     "norm_cap_ratio": 0.001,
     "chunk_size": 4096,
     "k": 16,
@@ -498,8 +500,9 @@ All tests must run cleanly on CPU without network or GPU using `scale="tiny"` an
      - Loading `checkpoint_C` (bf16 -> fp32) + replaying `C+1..N` matches live master bit-for-bit.
    - Tampering with any update hash, scale, or `checkpoint_snap` flag breaks hash chain verification.
 4. **Scoring math (`test_stream_weights.py`):**
-   - Decaying sum `S_m = Σ Δ_i · 2^{-(t - t_i)/H}` matches hand-calculated values.
-   - Half-life decay: contribution from `H` ago has exact weight `0.5`.
+   - Decaying sum `S_m = Σ Δ_i · 2^{-(N - n_i)/H_u}` matches hand-calculated values.
+   - Half-life decay: contribution from `H_u` applied updates ago has exact weight `0.5`; wall-clock time does not change it.
+   - `type: reset` entries do not count as applied updates.
    - Negative `Δ_i` reduces miner's score; floored at 0 before normalization.
    - Sybil invariance: splitting a miner's updates across 3 hotkeys yields the exact same combined weight share.
    - All scores `<= 0` produces `dests=[0], weights=[65535]` (100% burn to UID 0).

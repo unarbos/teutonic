@@ -41,6 +41,7 @@ from teutonic_m1.stream.config import (
     DEFAULT_EVAL_SEQS,
     DEFAULT_FINALITY_LAG_BLOCKS,
     DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_PAY_HALF_LIFE_UPDATES,
     DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
     DEFAULT_MINER_INTERVAL_SECONDS,
     DEFAULT_NORM_CAP_FLOOR,
@@ -291,7 +292,8 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
     p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
     p_run.add_argument("--checkpoint-max-updates", type=int, default=None)
-    p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
+    p_run.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS, help="Legacy wall-clock half-life (no longer used for pay)")
+    p_run.add_argument("--pay-half-life-updates", type=float, default=DEFAULT_PAY_HALF_LIFE_UPDATES, help="Pay decay half-life in applied updates (reset entries do not count)")
     p_run.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
     p_run.add_argument("--finality-lag-blocks", type=int, default=DEFAULT_FINALITY_LAG_BLOCKS)
     p_run.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS, help="Minimum blocks between applied updates from the same hotkey (0 disables)")
@@ -371,6 +373,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_llms.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
     p_llms.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
     p_llms.add_argument("--half-life-hours", type=float, default=DEFAULT_HALF_LIFE_HOURS)
+    p_llms.add_argument("--pay-half-life-updates", type=float, default=DEFAULT_PAY_HALF_LIFE_UPDATES)
     p_llms.add_argument("--num-scorers", type=int, default=DEFAULT_NUM_SCORERS)
     p_llms.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS)
     p_llms.add_argument("--template", type=Path, default=None)
@@ -467,6 +470,7 @@ def handle_validator_stream_cmd(
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
             checkpoint_max_updates=args.checkpoint_max_updates,
             half_life_hours=args.half_life_hours,
+            pay_half_life_updates=args.pay_half_life_updates,
             num_scorers=args.num_scorers,
             finality_lag_blocks=args.finality_lag_blocks,
             min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
@@ -774,6 +778,7 @@ def handle_validator_stream_cmd(
             norm_cap_ratio=args.norm_cap_ratio,
             norm_cap_floor=args.norm_cap_floor,
             half_life_hours=args.half_life_hours,
+            pay_half_life_updates=args.pay_half_life_updates,
             num_scorers=args.num_scorers,
             min_hotkey_spacing_blocks=args.min_hotkey_spacing_blocks,
         )

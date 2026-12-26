@@ -956,6 +956,14 @@ class StreamStateDB:
                 ).fetchall()
             return [self._decode_update_row(r) for r in rows]
 
+    def list_reset_seqs(self) -> list[int]:
+        """Seqs of type: reset log entries (they are not applied updates)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq FROM stream_updates WHERE COALESCE(entry_type, 'update') = 'reset' ORDER BY seq ASC"
+            ).fetchall()
+            return [int(r["seq"]) for r in rows]
+
     def list_recent_updates(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
