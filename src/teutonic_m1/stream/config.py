@@ -39,10 +39,10 @@ TEU2_VERSION = 2
 TEU2_HEADER_SIZE = 64
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 TEU2_MAX_WINDOW_BYTES = 128 * 1024 * 1024  # 128 MiB (windowLog <= 27)
-DEFAULT_MAX_UPDATE_BYTES = 3840 * 1024 * 1024  # 3840 MiB = 4,026,531,840 bytes (10x the original 384 MiB)
+DEFAULT_MAX_UPDATE_BYTES = 4800 * 1024 * 1024  # 4800 MiB = 5,033,164,800 bytes (fits safely under R2 5 GiB single-PUT limit)
 DEFAULT_MAX_DECOMPRESSED_BYTES_CAP = 20 * 1024 * 1024 * 1024  # 20 GiB (10x the original 2 GiB)
 DEFAULT_MAX_TOTAL_ENTRIES = 8_053_063_680  # 2 * 3840 MiB (supports dense int4 5B-param fragments)
-DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 32 * 1024 * 1024 * 1024  # 32 GiB: fits one dense fragment undo patch per scorer (<=256 GiB across 8 GPUs)
+DEFAULT_SCORER_PATCH_CACHE_MAX_BYTES = 48 * 1024 * 1024 * 1024  # 48 GiB: fits one 10%-sparse 35B undo patch (~39.1 GiB) per scorer
 DEFAULT_TEU2_DTYPE = "auto"
 DEFAULT_ZSTD_LEVEL = 3
 DEFAULT_TEU2_SCALE_BLOCK = 4096
@@ -59,6 +59,13 @@ DEFAULT_FRAGMENT_NORM_CAP_RATIO = 0.01
 TEU2_INDEX_DENSE = 0
 TEU2_INDEX_SPARSE_U16 = 1
 TEU2_INDEX_SPARSE_U32 = 2
+TEU2_INDEX_CHUNK_BITMAP = 3
+
+# Run 5 full-model 10% sparse update policy defaults
+SPARSE_FULL_MODEL_VERSION = "sparse_10pct_v1"
+DEFAULT_SPARSE_CHUNK_SIZE = 4096
+DEFAULT_SPARSE_MAX_K_PER_CHUNK = 408
+DEFAULT_SPARSE_MIN_TENSOR_COVERAGE = 0.95
 
 
 def default_max_decompressed_bytes(max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES) -> int:
@@ -76,7 +83,7 @@ EXPECTED_35B_UPDATE_BYTES = 376_140_288
 STREAM_COMMIT_PREFIX = "m1s:1:"
 
 # Scoring & norm-cap defaults
-DEFAULT_NORM_CAP_RATIO = 1e-2
+DEFAULT_NORM_CAP_RATIO = 0.03
 DEFAULT_NORM_CAP_FLOOR = 1.0
 DEFAULT_HALF_LIFE_HOURS = 6.0  # legacy wall-clock half-life; no longer used for pay
 # Fallback pay half-life (applied updates), used only when the chain burn config
@@ -84,7 +91,7 @@ DEFAULT_HALF_LIFE_HOURS = 6.0  # legacy wall-clock half-life; no longer used for
 DEFAULT_PAY_HALF_LIFE_UPDATES = 23.0
 DEFAULT_LOOKBACK_HALF_LIVES = 16.0
 DEFAULT_SEED_DELAY_BLOCKS = 2
-DEFAULT_EVAL_SEQS = 32
+DEFAULT_EVAL_SEQS = 64
 DEFAULT_EVAL_SEQ_LEN = 2048
 DEFAULT_NUM_SCORERS = 8
 
@@ -148,6 +155,10 @@ class StreamConfig:
     fragment_norm_cap_ratio: float = DEFAULT_FRAGMENT_NORM_CAP_RATIO
     fragment_enforce_block: Optional[int] = None
     fragments_version: str = FRAGMENTS_VERSION
+    sparse_enforce_block: Optional[int] = None
+    sparse_chunk_size: int = DEFAULT_SPARSE_CHUNK_SIZE
+    sparse_max_k_per_chunk: int = DEFAULT_SPARSE_MAX_K_PER_CHUNK
+    sparse_min_tensor_coverage: float = DEFAULT_SPARSE_MIN_TENSOR_COVERAGE
     active_run_id: str = "run-0002"
     breaking_change_at: Optional[str] = None
     checkpoint_interval_seconds: float = DEFAULT_CHECKPOINT_INTERVAL_SECONDS

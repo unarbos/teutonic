@@ -42,6 +42,7 @@ from teutonic_m1.stream.wire import (
     TEUValidationError,
     build_canonical_schema,
     detect_teu2_fragment,
+    validate_teu2_sparse_full_model,
     read_update_header,
     validate_update_file,
 )
@@ -460,6 +461,22 @@ class StreamApplyEngine:
             logger.warning("Failed publishing fragments_stats.json: %s", exc)
 
     def _validate_fragment_policy(self, path: Path, block_number: int) -> tuple[Optional[Any], Optional[str]]:
+        sparse_blk = self.cfg.sparse_enforce_block
+        if sparse_blk is not None and int(block_number) >= int(sparse_blk):
+            ok, reason, _stats = validate_teu2_sparse_full_model(
+                path,
+                self.model_config,
+                chunk_size=self.cfg.sparse_chunk_size,
+                max_k_per_chunk=self.cfg.sparse_max_k_per_chunk,
+                min_tensor_coverage=self.cfg.sparse_min_tensor_coverage,
+                max_update_bytes=self.cfg.max_update_bytes,
+                max_decompressed_bytes=self.cfg.effective_max_decompressed_bytes,
+                max_total_entries=self.cfg.max_total_entries,
+            )
+            if not ok:
+                return None, reason or "sparse_full_model_required_invalid_layout"
+            return None, None
+
         frag = None
         try:
             frag = detect_teu2_fragment(

@@ -32,10 +32,15 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from teutonic_m1.stream.config import (
+    DEFAULT_EVAL_SEQS,
     DEFAULT_FRAGMENT_NORM_CAP_RATIO,
     DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_NORM_CAP_RATIO,
+    DEFAULT_SPARSE_CHUNK_SIZE,
+    DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
     FRAGMENTS_VERSION,
+    SPARSE_FULL_MODEL_VERSION,
 )
 
 
@@ -188,8 +193,17 @@ def load_run_config(path: Path) -> dict[str, Any]:
         "checkpoint_prefix": str(raw.get("checkpoint_prefix", "checkpoints/mech1/epoch_0000")),
         "checkpoint_dir": raw.get("checkpoint_dir"),
         "reason": str(raw.get("reason", f"Start {raw['run_id']}")),
+        "format": str(raw.get("format") or "teu2-sparse-10pct"),
+        "update_policy": str(raw.get("update_policy") or SPARSE_FULL_MODEL_VERSION),
         "fragments_version": raw.get("fragments_version", FRAGMENTS_VERSION),
         "fragment_enforce_block": raw.get("fragment_enforce_block"),
+        "sparse_enforce_block": raw.get("sparse_enforce_block"),
+        "sparse_chunk_size": int(raw.get("sparse_chunk_size", DEFAULT_SPARSE_CHUNK_SIZE)),
+        "sparse_max_k_per_chunk": int(raw.get("sparse_max_k_per_chunk", DEFAULT_SPARSE_MAX_K_PER_CHUNK)),
+        "sparse_min_tensor_coverage": float(
+            raw.get("sparse_min_tensor_coverage", DEFAULT_SPARSE_MIN_TENSOR_COVERAGE)
+        ),
+        "eval_seqs": int(raw.get("eval_seqs", DEFAULT_EVAL_SEQS)),
         "fragment_norm_cap_ratio": float(
             raw.get("fragment_norm_cap_ratio", DEFAULT_FRAGMENT_NORM_CAP_RATIO)
         ),

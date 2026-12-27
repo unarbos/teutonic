@@ -155,7 +155,8 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_enc.add_argument("--scale", default="35b", choices=["35b", "tiny"])
     p_enc.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p_enc.add_argument("--k", type=int, default=DEFAULT_TOP_K)
-    p_enc.add_argument("--format", dest="update_format", default="teu2", choices=["teu2", "teu1"])
+    p_enc.add_argument("--format", dest="update_format", default="sparse-10pct", choices=["sparse-10pct", "teu2", "teu1"])
+    p_enc.add_argument("--max-k-per-chunk", type=int, default=408, help="Max active entries per 4096-element chunk for sparse-10pct")
     p_enc.add_argument("--max-update-bytes", type=int, default=DEFAULT_MAX_UPDATE_BYTES)
     p_enc.add_argument(
         "--teu2-dtype",
@@ -345,7 +346,25 @@ def handle_miner_stream_cmd(
         else:
             raise SystemExit("Provide either --delta-dir OR both --base-dir and --trained-dir")
 
-        if args.update_format == "teu2" and getattr(args, "fragment", None) is not None:
+        if args.update_format == "sparse-10pct":
+            from teutonic_m1.stream.teu2 import encode_sparse_bitmap_teu2
+            sha_hex, _, stats = encode_sparse_bitmap_teu2(
+                delta_state,
+                model_cfg,
+                args.out,
+                chunk_size=args.chunk_size,
+                max_k_per_chunk=getattr(args, "max_k_per_chunk", 408),
+                zstd_level=min(args.zstd_level, 3),
+                base_head_seq=args.base_head_seq,
+                max_update_bytes=args.max_update_bytes,
+                return_reconstructed=False,
+            )
+            out_info = dict(stats)
+            out_info["out"] = str(args.out.resolve())
+            out_info["sha256"] = sha_hex
+            out_info["bytes"] = args.out.stat().st_size
+            out_info["base_head_seq"] = args.base_head_seq
+        elif args.update_format == "teu2" and getattr(args, "fragment", None) is not None:
             from teutonic_m1.stream.teu2 import encode_fragment_teu2
             out_info = encode_fragment_teu2(
                 delta_state,
@@ -488,6 +507,7 @@ def register_validator_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--norm-cap-ratio", type=float, default=DEFAULT_NORM_CAP_RATIO)
     p_run.add_argument("--norm-cap-floor", type=float, default=DEFAULT_NORM_CAP_FLOOR)
     p_run.add_argument("--fragment-enforce-block", type=int, default=None, help="Block at/after which only dense single-fragment TEU2 updates are accepted (defaults to DB meta if set)")
+    p_run.add_argument("--sparse-enforce-block", type=int, default=None, help="Block at/after which only Run 5 full-model 10% sparse chunk-bitmap TEU2 updates are accepted (defaults to DB meta if set)")
     p_run.add_argument("--active-run-id", default=None, help="Active run id (defaults to DB meta or run-0002)")
     p_run.add_argument("--checkpoint-interval-seconds", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_SECONDS)
     p_run.add_argument("--checkpoint-max-updates", type=int, default=None)
@@ -699,6 +719,7 @@ def handle_validator_stream_cmd(
             norm_cap_ratio=args.norm_cap_ratio,
             norm_cap_floor=args.norm_cap_floor,
             fragment_enforce_block=getattr(args, "fragment_enforce_block", None),
+            sparse_enforce_block=getattr(args, "sparse_enforce_block", None),
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
             checkpoint_max_updates=args.checkpoint_max_updates,
             half_life_hours=args.half_life_hours,
@@ -755,6 +776,20 @@ def handle_validator_stream_cmd(
 
         try:
             with StreamStateDB(cfg.state_db_path) as db:
+                if cfg.sparse_enforce_block is None:
+                    meta_seb = db.get_meta("sparse_enforce_block")
+                    if meta_seb is not None and str(meta_seb).strip().isdigit():
+                        cfg.sparse_enforce_block = int(str(meta_seb).strip())
+                else:
+                    db.set_meta("sparse_enforce_block", str(int(cfg.sparse_enforce_block)))
+                if cfg.fragment_enforce_block is None:
+                    meta_feb = db.get_meta("fragment_enforce_block")
+                    if meta_feb is not None and str(meta_feb).strip().isdigit():
+                        cfg.fragment_enforce_block = int(str(meta_feb).strip())
+                else:
+                    db.set_meta("fragment_enforce_block", str(int(cfg.fragment_enforce_block)))
+                if db.get_meta("active_run_id"):
+                    cfg.active_run_id = str(db.get_meta("active_run_id"))
                 master = recover_master_state(cfg, db, device="cpu")
                 if llms_pub is not None:
                     try:
@@ -1004,12 +1039,30 @@ def handle_validator_stream_cmd(
                 burn_cfg = chain_client.fetch_commit_burn_config()
             except Exception:  # noqa: BLE001
                 burn_cfg = None
-        enforce_block = (
-            int(run_cfg["fragment_enforce_block"])
-            if run_cfg.get("fragment_enforce_block") is not None
-            else int(reset_block)
+        is_sparse_run = str(run_cfg.get("format", "")).startswith("teu2-sparse") or (
+            run_cfg.get("sparse_enforce_block") is not None
         )
-        cfg.fragment_enforce_block = enforce_block
+        sparse_enforce_block: Optional[int] = None
+        enforce_block: Optional[int] = None
+        if is_sparse_run:
+            sparse_enforce_block = (
+                int(run_cfg["sparse_enforce_block"])
+                if run_cfg.get("sparse_enforce_block") is not None
+                else int(reset_block)
+            )
+            cfg.sparse_enforce_block = sparse_enforce_block
+            cfg.fragment_enforce_block = None
+            cfg.sparse_chunk_size = int(run_cfg.get("sparse_chunk_size", cfg.sparse_chunk_size))
+            cfg.sparse_max_k_per_chunk = int(run_cfg.get("sparse_max_k_per_chunk", cfg.sparse_max_k_per_chunk))
+            cfg.sparse_min_tensor_coverage = float(run_cfg.get("sparse_min_tensor_coverage", cfg.sparse_min_tensor_coverage))
+            cfg.eval_seqs = int(run_cfg.get("eval_seqs", cfg.eval_seqs))
+        else:
+            enforce_block = (
+                int(run_cfg["fragment_enforce_block"])
+                if run_cfg.get("fragment_enforce_block") is not None
+                else int(reset_block)
+            )
+            cfg.fragment_enforce_block = enforce_block
         try:
             now_utc = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             prefix = str(run_cfg["checkpoint_prefix"]).rstrip("/")
@@ -1053,7 +1106,8 @@ def handle_validator_stream_cmd(
                     "archive_updates": len(prev_updates),
                     "new_run_id": run_cfg["run_id"],
                     "reset_block": int(reset_block),
-                    "fragment_enforce_block": int(enforce_block),
+                    "fragment_enforce_block": int(enforce_block) if enforce_block is not None else None,
+                    "sparse_enforce_block": int(sparse_enforce_block) if sparse_enforce_block is not None else None,
                     "checkpoint_prefix": prefix,
                     "checkpoint_dir": str(ckpt_dir),
                     "breaking_change_at": cfg.breaking_change_at,
@@ -1112,15 +1166,32 @@ def handle_validator_stream_cmd(
                 "end_block": None,
                 "start_time": now_utc,
                 "end_time": None,
-                "config": {
-                    "format": "teu2-fragment-only",
-                    "fragments_version": run_cfg["fragments_version"],
-                    "fragment_enforce_block": int(enforce_block),
-                    "fragment_norm_cap_ratio": float(run_cfg["fragment_norm_cap_ratio"]),
-                    "max_update_bytes": int(run_cfg["max_update_bytes"]),
-                    "checkpoint_prefix": prefix,
-                    "scoring": run_cfg.get("scoring") or {"rule": "king", "crown": "batch0_delta>0", "credit": "max(0,mean-2*SE)", "pay_carryover": True},
-                },
+                "config": (
+                    {
+                        "format": "teu2-sparse-10pct",
+                        "update_policy": run_cfg.get("update_policy", "sparse_10pct_v1"),
+                        "sparse_enforce_block": int(sparse_enforce_block) if sparse_enforce_block is not None else int(reset_block),
+                        "chunk_size": int(cfg.sparse_chunk_size),
+                        "max_k_per_chunk": int(cfg.sparse_max_k_per_chunk),
+                        "min_tensor_coverage": float(cfg.sparse_min_tensor_coverage),
+                        "norm_cap_ratio": float(run_cfg["norm_cap_ratio"]),
+                        "eval_seqs": int(cfg.eval_seqs),
+                        "eval_seq_len": int(cfg.eval_seq_len),
+                        "max_update_bytes": int(run_cfg["max_update_bytes"]),
+                        "checkpoint_prefix": prefix,
+                        "scoring": run_cfg.get("scoring") or {"rule": "king", "crown": "batch0_delta>0", "credit": "max(0,mean-2*SE)", "pay_carryover": True},
+                    }
+                    if is_sparse_run
+                    else {
+                        "format": "teu2-fragment-only",
+                        "fragments_version": run_cfg["fragments_version"],
+                        "fragment_enforce_block": int(enforce_block) if enforce_block is not None else int(reset_block),
+                        "fragment_norm_cap_ratio": float(run_cfg["fragment_norm_cap_ratio"]),
+                        "max_update_bytes": int(run_cfg["max_update_bytes"]),
+                        "checkpoint_prefix": prefix,
+                        "scoring": run_cfg.get("scoring") or {"rule": "king", "crown": "batch0_delta>0", "credit": "max(0,mean-2*SE)", "pay_carryover": True},
+                    }
+                ),
                 "data_prefix": run_data_prefix(run_cfg["run_id"]),
             })
             runs_index = build_runs_index(runs_list, current_run_id=run_cfg["run_id"])
@@ -1138,7 +1209,12 @@ def handle_validator_stream_cmd(
             llms_sha = None
             with StreamStateDB(cfg.state_db_path) as db:
                 db.set_meta("active_run_id", run_cfg["run_id"])
-                db.set_meta("fragment_enforce_block", str(int(enforce_block)))
+                if is_sparse_run:
+                    db.set_meta("sparse_enforce_block", str(int(sparse_enforce_block) if sparse_enforce_block is not None else int(reset_block)))
+                    db.set_meta("fragment_enforce_block", "")
+                else:
+                    db.set_meta("fragment_enforce_block", str(int(enforce_block) if enforce_block is not None else int(reset_block)))
+                    db.set_meta("sparse_enforce_block", "")
                 db.set_meta("breaking_change_at", str(cfg.breaking_change_at))
                 db.set_meta("runs_history_json", json.dumps(runs_list, separators=(",", ":")))
                 if args.publish_llms and getattr(args, "site_r2_env", None):
@@ -1175,7 +1251,8 @@ def handle_validator_stream_cmd(
             print(json.dumps({
                 "reset_entry": entry,
                 "runs_index": runs_index,
-                "fragment_enforce_block": int(enforce_block),
+                "fragment_enforce_block": int(enforce_block) if enforce_block is not None else None,
+                "sparse_enforce_block": int(sparse_enforce_block) if sparse_enforce_block is not None else None,
                 "llms_version": f"sha256:{llms_sha}" if llms_sha else None,
             }, indent=2, sort_keys=True))
             return 0

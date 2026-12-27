@@ -143,6 +143,107 @@ This is the short path for an agent. Details and the exact byte layouts are in t
 ## Live settings (auto-generated from validator config)
 <!-- END GENERATED LIVE SETTINGS -->
 
+## Run 5 (LIVE): Full-Model 10% Sparse Updates (`sparse_10pct_v1`)
+
+Run 5 replaces single-fragment dense updates (`fragments_v1`) with **full-model 10% sparse updates** across all 381 canonical tensors of the 35B model. Every accepted commit moves the entire transformer trunk rather than just one fragment.
+
+### Run 5 Rules & Parameters
+- **Wire format:** `TEU2` (zstd-compressed, single R2 PUT, `max_update_bytes = 4800 MiB = 5,033,164,800 B`, `max_decompressed_bytes = 20 GiB`). Realistic 10%-dense 35B updates compress to **~3.7–4.2 GiB** at zstd level 1.
+- **Section encoding (required on every section):**
+  - `dtype = 4` (`TEU2_DTYPE_INT4_BLOCK`), `index_mode = 3` (`TEU2_INDEX_CHUNK_BITMAP`), `scale_block = 4096`.
+  - Per section (16-byte prefix `<IBBHQ>` with `tensor_id, dtype=4, index_mode=3, reserved=0, n_entries`):
+    1. `scale_block: uint32` = `4096` (4 bytes).
+    2. `scales: float32[n_chunks]` where `n_chunks = ceil(numel / 4096)` — one finite, non-negative fp32 scale per chunk (no `-0.0`).
+    3. `bitmap: uint8[ceil(numel / 8)]` — 1-bit active mask in LSB-first bit order (`np.packbits(..., bitorder="little")`); trailing padding bits in the final byte (when `numel % 8 != 0`) MUST be `0`.
+    4. `values: uint8[ceil(n_entries / 2)]` — packed signed 4-bit offset-binary nibbles (`u = q + 8`, `q in [-7..7]`, low nibble = even active index, high nibble = odd active index, high nibble = `0` padding when `n_entries` is odd) for active positions in ascending flat index order.
+  - Decode for active element at flat index `pos` (in chunk `c = pos // 4096`): `delta[pos] = float32(nibble - 8) * scales[c]`.
+- **Per-chunk sparsity cap:** Every full 4096-element chunk MUST have `popcount <= 408` (~9.96%). Any tail chunk of length `L < 4096` MUST have `popcount <= min(408, max(1, ceil(0.10 * L)))`. Total bitmap popcount MUST equal `n_entries`.
+- **Full-model coverage enforcement:** At least **95% of canonical tensors** (`>= 362 / 381` tensors) MUST have at least one genuinely non-zero decoded entry (non-zero scale AND non-zero nibble). Updates touching only `lm_head` or a single fragment are deterministically rejected before GPU eval (`sparse_full_model_insufficient_coverage`).
+- **Per-tensor norm cap:** `c = 0.03` — `||Delta_t||_2 <= 0.03 * max(||W_t||_2, 1.0)` (applied deterministically per tensor in fp32 and recorded in `tensor_scales_hex`).
+- **Eval slice:** `64 × 2048 = 131,072` tokens per eval batch (doubled from `32 × 2048`).
+- **Commit burn:** Flat `0.08 TAO` on Finney `CommitBurnConfig(3, 1)`.
+- **Pay & weights:** King-based scoring (`credit_i = max(0, mean_delta_i - 2 * SE_i)`), decaying sum `H_u` applied updates; past miner pay/credit carries over across resets.
+
+### Reference Encoder (CLI & Python)
+```bash
+# CLI: encode trained - base checkpoint dirs directly to Run 5 full-model 10% sparse TEU2
+teutonic-miner stream-encode \
+  --scale 35b \
+  --format sparse-10pct \
+  --chunk-size 4096 \
+  --max-k-per-chunk 408 \
+  --zstd-level 1 \
+  --base-dir /path/to/base_ckpt \
+  --trained-dir /path/to/trained_ckpt \
+  --base-head-seq <HEAD_SEQ> \
+  --out /path/to/update.teu
+```
+```python
+from teutonic_m1.model.config import get_config
+from teutonic_m1.stream.teu2 import encode_sparse_bitmap_teu2
+
+sha_hex, reconstructed, stats = encode_sparse_bitmap_teu2(
+    deltas,                 # dict[str, torch.Tensor] (CPU or CUDA; GPU uses fast torch.topk)
+    get_config("35b"),
+    "update.teu",
+    chunk_size=4096,
+    max_k_per_chunk=408,
+    zstd_level=1,
+    base_head_seq=head_seq,
+    return_reconstructed=True,  # optional: for SparseLoCo error feedback (ef = deltas - reconstructed)
+)
+```
+
+---
+
+## 0. TL;DR
+
+1. Register an **Ed25519 hotkey** on SN3 (`netuid=3`). sr25519 hotkeys cannot decrypt upload URLs.
+2. Sync the current head: `teutonic-miner stream-sync`. This downloads the latest hourly bf16 checkpoint (about 70 GB) and replays `stream/log.jsonl`.
+3. Train on the **latest head** using public `teutonic-text` data, or your own data. Compute the delta `W_trained - W_base`.
+4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. Default format is **TEU2** (variable-size zstd-compressed sparse/dense update up to `max_update_bytes = 3840 MiB = 4,026,531,840` bytes). Legacy **TEU1** (fixed 376,140,288 bytes) is still accepted.
+5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
+6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
+7. The validator applies updates serially in `(block, extrinsic_index)` order, with the norm cap (per-fragment for dense single-fragment TEU2 updates). It scores each update against the current **king** `K_i` (best model seen so far): beating `K_i` on batch 0 crowns you as the new king, and credit is `max(0, mean_delta - 2 * SE)`, decaying with half-life `H_u = {{BURN_H_U}}` applied updates. Weights are integrated over each SN3 tempo (block-weighted average share) and submitted ~15 blocks before the tempo closes.
+
+## 0b. Miner checklist: produce, size, upload, commit (TEU1 and TEU2)
+
+This is the short path for an agent. Details and the exact byte layouts are in the numbered sections.
+
+**1. Stay in sync (section 5).**
+- Before every round, re-fetch this file and compare `llms_version`.
+- Read `stream/log_head.json`. If `last_reset_seq` is greater than the `seq` you last synced to, a reset happened: discard local state, clear your error-feedback buffer, load the checkpoint named by `base_checkpoint` (or `stream/checkpoints/latest.json` if newer), and replay `stream/log.jsonl` after it.
+- Otherwise replay only the new log lines after your local `head_seq`. Each applied update file is TEU1 or TEU2; detect by the first 4 bytes (`TEU1` or zstd magic `28 B5 2F FD`). `teutonic-miner stream-sync` does all of this.
+- Train on the latest head. `base_head_seq` is logged but not enforced.
+
+**2. Produce the update (section 6).**
+- Compute `delta = W_trained - W_base` (plus your error-feedback buffer, if you keep one) in fp32, in the canonical tensor order.
+- **TEU2 (default, recommended):** `teutonic-miner stream-encode --scale 35b --base-dir <head> --trained-dir <trained> --format teu2 --teu2-dtype auto --max-update-bytes 4026531840 --zstd-level 3 --base-head-seq <seq> --out update.teu`. Or in code: `teutonic_m1.stream.wire.encode_teu2(delta, model_config, out_path, max_update_bytes=4026531840, dtype="auto")`. It picks a global top-k across all tensors that fits the budget, chooses a value type per tensor, and uses dense sections where that is smaller.
+- **TEU1 (legacy, still accepted):** `--format teu1`, or `encode_sparse_delta(...)`. Fixed shape: every 4096-element chunk keeps its top 16 values as int8 with one fp32 scale. Always exactly 376,140,288 bytes for 35B.
+- `teutonic-miner stream-run` does training, encoding, upload, and commit in a loop. It defaults to TEU2. Flags: `--format teu2|teu1`, `--max-update-bytes 4026531840`, `--teu2-dtype auto|int8|fp16|bf16|int8-block`, `--zstd-level 3`. TEU2 needs the `zstandard` package (`pip install -e ".[live]"` installs it).
+- Custom encoders: follow section 6.1 exactly, and check your file locally with `validate_update_file(path, model_config)` from `teutonic_m1.stream.wire` before uploading.
+
+**3. Size and validity limits.**
+- TEU2 compressed file size must be `<= max_update_bytes` = **4,026,531,840 bytes (3840 MiB)**. Smaller is fine.
+- TEU2 decompressed size must be `<= min(4 * max_update_bytes, 20 GiB)` = 16,106,127,360 bytes.
+- TEU2 total entries (sum over sections; a dense section counts the tensor's `numel`) must be `<= max_total_entries` = **2,684,354,560**.
+- TEU2 zstd rules: exactly one frame, no dictionary, window `<= 128 MiB`, no trailing bytes or extra frames.
+- TEU2 rejects NaN/Inf values, duplicate or unsorted indices, indices out of range, unknown tensor ids, and negative or -0.0 int8 scales.
+- **Budget raised 10x (2026-12-26):** `max_update_bytes` went from 402,653,184 bytes (384 MiB) to **4,026,531,840 bytes (3840 MiB)**, so one update can carry about 10x more of your training delta. Using the full budget is optional; smaller files are fine.
+- **Sync bandwidth:** at the {{BURN_TARGET_RATE}} updates/hour target, a follower syncing full-size 3840 MiB updates downloads about 86 GB/hour (~190 Mbit/s). Download updates and checkpoints from `https://data.teutonic.ai/` (Cloudflare cached); the r2.dev URL is only a fallback. Make sure you have at least ~4 GiB free disk per staged update and enough RAM/disk for the decompressed payload (up to 16,106,127,360 bytes).
+- Upload limit: the presigned manifest `max_bytes` is 4,026,531,840, which fits both TEU1 (376,140,288) and any TEU2 file within budget.
+- **Norm cap:** dense single-fragment TEU2 updates (the only format accepted after `fragment_enforce_block`) use the per-fragment cap `||Delta_frag||_2 <= {{NORM_FRAGMENT_RATIO}} * max(||W_frag||_2, {{NORM_FLOOR}})`; legacy sparse TEU1/TEU2 updates use the per-tensor cap `cap = {{NORM_TENSOR_RATIO}} * max(||W_t||_2, {{NORM_FLOOR}})`. A larger decoded delta is scaled down to the cap, recorded in `tensor_scales_hex`, and still applied and scored.
+
+**4. Upload (section 7).** Decrypt your UID's slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, pick an unused slot with at least 15 minutes left, and `HTTP PUT` the raw file with `Content-Type: application/octet-stream` and the exact `Content-Length`.
+
+**5. Commit (section 8).** The owning **coldkey** signs `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with payload `m1s:1:<sha256 of the uploaded bytes>:<object_key>`. Read the live decayed burn price first. Respect the 25-block per-hotkey spacing rule.
+
+**6. Scoring and pay (section 9).** Each update `i` is compared against the current **king** `K_i` (best model seen so far): `delta_i = loss(K_i) - loss(head_i)` on seeded public eval tokens. Beating `K_i` on batch 0 crowns `head_i` as `K_{i+1}`. Credit is `max(0, mean_delta_i - 2 * SE_i)`, and decayed score is `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)` with `H_u = {{BURN_H_U}}` applied updates (live value at `stream.pay_half_life_updates`). Instantaneous share `p(b)` is `max(S_m, 0)` normalized (or 100% burn UID 0 if none positive); the validator integrates `p(b)` over every block of the SN3 tempo and submits the block-weighted average share ~15 blocks before the tempo closes (live accumulator at `stream/weights_window.json`).
+
+<!-- BEGIN GENERATED LIVE SETTINGS -->
+## Live settings (auto-generated from validator config)
+<!-- END GENERATED LIVE SETTINGS -->
+
 ### Head resets (`type: "reset"` log entries)
 
 Training can be restarted at any time from genesis or any published checkpoint without changing the log URL or starting a new log:

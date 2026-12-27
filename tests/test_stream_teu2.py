@@ -502,11 +502,11 @@ def test_teu2_malformed_header_sections_gaps_scales_and_values(tmp_path: Path) -
 
     # Unknown dtype / index_mode / nonzero reserved
     _check_reject(
-        _wrap(TEU2_SECTION_PREFIX_STRUCT.pack(0, 4, TEU2_INDEX_SPARSE_U16, 0, 1) + u16_0 + b"\x01"),
+        _wrap(TEU2_SECTION_PREFIX_STRUCT.pack(0, 5, TEU2_INDEX_SPARSE_U16, 0, 1) + u16_0 + b"\x01"),
         "Unknown section dtype",
     )
     _check_reject(
-        _wrap(TEU2_SECTION_PREFIX_STRUCT.pack(0, 0, 3, 0, 1) + struct.pack("<f", 1.0) + u16_0 + b"\x01"),
+        _wrap(TEU2_SECTION_PREFIX_STRUCT.pack(0, 0, 4, 0, 1) + struct.pack("<f", 1.0) + u16_0 + b"\x01"),
         "Unknown section index_mode",
     )
     _check_reject(
@@ -711,7 +711,7 @@ def test_teu2_budget_binary_search_and_tie_breaking(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_mixed_teu1_teu2_replay_norm_cap_1e2_and_incremental_norms(tmp_path: Path) -> None:
-    assert DEFAULT_NORM_CAP_RATIO == 1e-2
+    assert DEFAULT_NORM_CAP_RATIO == 0.03
     assert DEFAULT_NORM_CAP_FLOOR == 1.0
     assert DEFAULT_SUBMISSION_MAX_BYTES == max(EXPECTED_35B_UPDATE_BYTES, DEFAULT_MAX_UPDATE_BYTES)
 

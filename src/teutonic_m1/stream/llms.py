@@ -320,7 +320,14 @@ def build_live_settings_markdown(
         f"- **Wire format:** TEU2 (default, zstd-compressed byte-budget sparse/dense diff; see section 6.1) and legacy `{magic_str}` (v{TEU_VERSION}), both accepted. TEU2 limits: `max_update_bytes={int(cfg.max_update_bytes):,}` compressed bytes, `max_total_entries={int(cfg.max_total_entries):,}`. TEU1: `chunk_size={int(cfg.chunk_size)}`, `k={int(cfg.k)}`, `update_bytes={int(schema.expected_file_size):,}` bytes. `{len(schema.tensors)}` tensors, `{int(schema.total_params):,}` params.",
         f"- **Per-tensor norm cap:** `norm_cap_ratio={cfg.norm_cap_ratio:g}`, `norm_cap_floor={cfg.norm_cap_floor:g}`.",
         f"- **Per-hotkey spacing:** `min_hotkey_spacing_blocks={int(cfg.min_hotkey_spacing_blocks)}` blocks (skipped commits logged to `stream/skips.jsonl`).",
-        f"- **Active run & fragments:** `current_run={db.get_meta('active_run_id') or cfg.active_run_id if db is not None else cfg.active_run_id}`, `fragments_version={cfg.fragments_version}`, `fragment_enforce_block={db.get_meta('fragment_enforce_block') or cfg.fragment_enforce_block if db is not None else cfg.fragment_enforce_block}`, `fragment_norm_cap_ratio={cfg.fragment_norm_cap_ratio:g}` (per-fragment norm cap: `||Delta_frag|| <= {cfg.fragment_norm_cap_ratio:g} * max(||W_frag||, {cfg.norm_cap_floor:g})`), `int4-block` (dtype=4, default `scale_block=64`). After `fragment_enforce_block`, ONLY dense single-fragment TEU2 updates are accepted (TEU1 and sparse TEU2 are rejected in `stream/skips.jsonl`). Miner pay/score accumulators (`S_m` and tempo weights) CARRY OVER across resets.",
+        (
+            f"- **Active run & policy (Run 5 — Full-Model 10% Sparse):** `current_run={db.get_meta('active_run_id') or cfg.active_run_id if db is not None else cfg.active_run_id}`, `update_policy=sparse_10pct_v1`, `sparse_enforce_block={db.get_meta('sparse_enforce_block') or cfg.sparse_enforce_block if db is not None else cfg.sparse_enforce_block}`, `index_mode=3 (TEU2_INDEX_CHUNK_BITMAP)`, `dtype=4 (TEU2_DTYPE_INT4_BLOCK)`, `chunk_size={int(cfg.sparse_chunk_size)}`, `max_k_per_chunk={int(cfg.sparse_max_k_per_chunk)}` (~10% per chunk; tail chunks `min({int(cfg.sparse_max_k_per_chunk)}, max(1, ceil(0.10 * chunk_len)))`), `min_tensor_coverage={cfg.sparse_min_tensor_coverage:.0%}` (`>= {int(-(-len(schema.tensors) * cfg.sparse_min_tensor_coverage // 1))}/{len(schema.tensors)}` canonical tensors must have non-zero updates), `norm_cap_ratio={cfg.norm_cap_ratio:g}` (per-tensor cap: `||Delta_t||_2 <= {cfg.norm_cap_ratio:g} * max(||W_t||_2, {cfg.norm_cap_floor:g})`), `max_update_bytes={int(cfg.max_update_bytes):,}` (4800 MiB, fits single R2 PUT). Legacy TEU1, fragment-only dense TEU2, and updates violating chunk popcount or <95% tensor coverage are deterministically rejected in `stream/skips.jsonl`. Miner pay/score accumulators (`S_m` and tempo weights) CARRY OVER across resets."
+            if (
+                (db is not None and bool((db.get_meta("sparse_enforce_block") or "").strip()))
+                or cfg.sparse_enforce_block is not None
+            )
+            else f"- **Active run & fragments:** `current_run={db.get_meta('active_run_id') or cfg.active_run_id if db is not None else cfg.active_run_id}`, `fragments_version={cfg.fragments_version}`, `fragment_enforce_block={db.get_meta('fragment_enforce_block') or cfg.fragment_enforce_block if db is not None else cfg.fragment_enforce_block}`, `fragment_norm_cap_ratio={cfg.fragment_norm_cap_ratio:g}` (per-fragment norm cap: `||Delta_frag|| <= {cfg.fragment_norm_cap_ratio:g} * max(||W_frag||, {cfg.norm_cap_floor:g})`), `int4-block` (dtype=4, default `scale_block=64`). After `fragment_enforce_block`, ONLY dense single-fragment TEU2 updates are accepted (TEU1 and sparse TEU2 are rejected in `stream/skips.jsonl`). Miner pay/score accumulators (`S_m` and tempo weights) CARRY OVER across resets."
+        ),
         f"- **Commit burn:** {burn_line}",
         f"- **Eval:** `eval_seqs={int(cfg.eval_seqs)}`, `eval_seq_len={int(cfg.eval_seq_len)}`, `seed_delay_blocks={int(cfg.seed_delay_blocks)}`, `num_scorers={int(cfg.num_scorers)}`, corpus: {DEFAULT_DATA_MANIFEST_URL}, tokenizer: `{DEFAULT_TOKENIZER_ID}` @ `{DEFAULT_TOKENIZER_REV}`.",
         f"- **Pay & weights (king-based scoring):** Every head `i` is scored against a fixed comparison model `K_i` (the current king, starting at genesis or the last reset checkpoint): `delta_i = loss(K_i) - loss(head_i)` on the same seeded batch. On batch 0, if `delta_i > 0`, head `i` is crowned as king for `i+1`; otherwise `K` stays put. Later batches refine against the same `K_i`. Update credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`. Decaying sum `S_m = sum credit_i * 2^(-(N - n_i) / H_u)` with `pay_half_life_updates={pay_h_u:g}` applied updates (`round(300 / (half_life_blocks * log2(increase_mult)))` from live channel-1 commit-burn config; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if all zero).",
@@ -497,57 +504,3 @@ class SiteLlmsPublisher:
                 if os.environ.get(n):
                     return os.environ[n]
             return default
-
-        bucket = pick(
-            "TEUTONIC_SITE_R2_BUCKET", "R2_BUCKET", "R2_BUCKET_NAME", "BUCKET", "BUCKET_NAME",
-            default="teutonic-site",
-        )
-        endpoint = pick(
-            "TEUTONIC_SITE_R2_ENDPOINT", "R2_ENDPOINT_URL", "AWS_ENDPOINT_URL", "ENDPOINT_URL", "R2_ENDPOINT"
-        )
-        acct = pick("TEUTONIC_SITE_R2_ACCOUNT_ID", "R2_ACCOUNT_ID", "ACCOUNT_ID", "CF_ACCOUNT_ID")
-        if not endpoint and acct:
-            endpoint = f"https://{acct}.r2.cloudflarestorage.com"
-        ak = pick("TEUTONIC_SITE_R2_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID", "ACCESS_KEY_ID")
-        sk = pick("TEUTONIC_SITE_R2_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "SECRET_ACCESS_KEY")
-        if not (bucket and endpoint and ak and sk) and "s3_client" not in kw:
-            kw.get("log", print)(
-                "[llms] WARNING: site R2 config incomplete; llms.txt publishing disabled"
-            )
-            return None
-        try:
-            return cls(
-                bucket=bucket,
-                endpoint_url=endpoint,
-                access_key_id=ak,
-                secret_access_key=sk,
-                region_name=pick("TEUTONIC_SITE_R2_REGION", "R2_REGION", default="auto"),
-                **kw,
-            )
-        except Exception as exc:  # noqa: BLE001
-            kw.get("log", print)(f"[llms] WARNING: cannot init llms publisher: {type(exc).__name__}: {exc}")
-            return None
-
-    def publish_text(self, text: str) -> bool:
-        body = text.encode("utf-8")
-        with self._lock:
-            if self.local_copy is not None:
-                try:
-                    self.local_copy.parent.mkdir(parents=True, exist_ok=True)
-                    self.local_copy.write_bytes(body)
-                except Exception as exc:  # noqa: BLE001
-                    self._log(f"[llms] WARNING: failed writing local copy {self.local_copy}: {exc}")
-            try:
-                self._s3.put_object(
-                    Bucket=self.bucket,
-                    Key=self.key,
-                    Body=body,
-                    ContentType="text/plain; charset=utf-8",
-                    CacheControl="no-cache, must-revalidate",
-                )
-                self.uploads_ok += 1
-                return True
-            except Exception as exc:  # noqa: BLE001
-                self.uploads_failed += 1
-                self._log(f"[llms] WARNING: failed uploading {self.key} to {self.bucket}: {exc}")
-                return False

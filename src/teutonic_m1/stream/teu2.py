@@ -51,6 +51,9 @@ from teutonic_m1.model.init_checkpoint import _iter_parameter_specs
 from teutonic_m1.stream.config import (
     DEFAULT_MAX_TOTAL_ENTRIES,
     DEFAULT_MAX_UPDATE_BYTES,
+    DEFAULT_SPARSE_CHUNK_SIZE,
+    DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
     DEFAULT_TEU2_DTYPE,
     DEFAULT_TEU2_INT4_SCALE_BLOCK,
     DEFAULT_TEU2_SCALE_BLOCK,
@@ -61,6 +64,7 @@ from teutonic_m1.stream.config import (
     TEU2_DTYPE_INT8,
     TEU2_DTYPE_INT8_BLOCK,
     TEU2_HEADER_SIZE,
+    TEU2_INDEX_CHUNK_BITMAP,
     TEU2_INDEX_DENSE,
     TEU2_INDEX_SPARSE_U16,
     TEU2_INDEX_SPARSE_U32,
@@ -79,6 +83,76 @@ assert TEU2_SECTION_PREFIX_STRUCT.size == 16
 
 _SECTION_CHUNK_ELEMS = 8_388_608
 _DIRECT_TOPK_MAX_NNZ = 20_000_000
+
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+
+def max_k_for_chunk_len(
+    chunk_len: int,
+    *,
+    max_k: int = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    chunk_size: int = DEFAULT_SPARSE_CHUNK_SIZE,
+) -> int:
+    """Maximum allowed active entries in a chunk of length chunk_len (~10% cap)."""
+    L = int(chunk_len)
+    if L <= 0:
+        return 0
+    if L >= int(chunk_size):
+        return min(int(max_k), L)
+    return min(int(max_k), max(1, math.ceil(0.10 * L)))
+
+
+def _chunk_bitmap_popcounts(
+    bitmap: np.ndarray,
+    numel: int,
+    chunk_size: int,
+) -> np.ndarray:
+    """Compute per-chunk popcount array for a packed little-endian 1-bit bitmap."""
+    n_chunks = (numel + chunk_size - 1) // chunk_size
+    if n_chunks == 0:
+        return np.empty(0, dtype=np.int32)
+    if (chunk_size & 7) == 0:
+        bpc = chunk_size // 8
+        full_chunks = numel // chunk_size
+        rem = numel - full_chunks * chunk_size
+        out = np.empty(n_chunks, dtype=np.int32)
+        if full_chunks > 0:
+            mat = bitmap[: full_chunks * bpc].reshape(full_chunks, bpc)
+            out[:full_chunks] = _POPCOUNT_LUT[mat].sum(axis=1, dtype=np.int32)
+        if rem > 0:
+            out[-1] = int(_POPCOUNT_LUT[bitmap[full_chunks * bpc :]].sum(dtype=np.int64))
+        return out
+    bits = np.unpackbits(bitmap, bitorder="little")[:numel]
+    out = np.empty(n_chunks, dtype=np.int32)
+    full_chunks = numel // chunk_size
+    if full_chunks > 0:
+        out[:full_chunks] = bits[: full_chunks * chunk_size].reshape(full_chunks, chunk_size).sum(
+            axis=1, dtype=np.int32
+        )
+    if full_chunks < n_chunks:
+        out[-1] = int(bits[full_chunks * chunk_size :].sum(dtype=np.int64))
+    return out
+
+
+def _decode_int4_nibbles(
+    raw: Union[bytes, bytearray, memoryview, mmap.mmap],
+    values_offset: int,
+    start: int,
+    count: int,
+) -> np.ndarray:
+    """Unpack count offset-binary int4 nibbles starting at entry start -> int8 in [-8, 7]."""
+    if count <= 0:
+        return np.empty(0, dtype=np.int8)
+    byte_start = start // 2
+    byte_end = (start + count + 1) // 2
+    packed = np.frombuffer(
+        raw, dtype=np.uint8, count=byte_end - byte_start, offset=values_offset + byte_start
+    )
+    unpacked = np.empty(packed.size * 2, dtype=np.int8)
+    unpacked[0::2] = (packed & np.uint8(0x0F)).astype(np.int8) - np.int8(8)
+    unpacked[1::2] = (packed >> np.uint8(4)).astype(np.int8) - np.int8(8)
+    q_start = start - byte_start * 2
+    return unpacked[q_start : q_start + count]
 
 
 class TEUValidationError(ValueError):
@@ -525,6 +599,7 @@ def _parse_and_validate_payload(
     *,
     max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
     validate_values: bool = True,
+    max_k_per_chunk: Optional[int] = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
 ) -> tuple[TEU2Header, list[_TEU2SectionSlice], list[tuple[str, tuple[int, ...], int]]]:
     """Parse and validate a decompressed TEU2 buffer against model_config and Section 5 rules."""
     total_len = len(raw)
@@ -604,8 +679,13 @@ def _parse_and_validate_payload(
             TEU2_INDEX_DENSE,
             TEU2_INDEX_SPARSE_U16,
             TEU2_INDEX_SPARSE_U32,
+            TEU2_INDEX_CHUNK_BITMAP,
         ):
             raise TEUValidationError(f"Unknown section index_mode: {index_mode}")
+        if index_mode == TEU2_INDEX_CHUNK_BITMAP and dtype != TEU2_DTYPE_INT4_BLOCK:
+            raise TEUValidationError(
+                f"TEU2_INDEX_CHUNK_BITMAP requires TEU2_DTYPE_INT4_BLOCK (4), got dtype={dtype}"
+            )
         if reserved != 0:
             raise TEUValidationError(f"Non-zero reserved field in section {sec_i}: {reserved}")
 
@@ -640,8 +720,11 @@ def _parse_and_validate_payload(
                 raise TEUValidationError(
                     f"dtype 3 section for tensor {t_name!r} has scale_block == 0"
                 )
-            # Safe: n_entries <= numel and scale_block >= 1, so n_scales <= n_entries
-            n_scales = (n_entries + scale_block - 1) // scale_block
+            # For CHUNK_BITMAP, one scale per chunk of numel; otherwise one per block of n_entries.
+            if index_mode == TEU2_INDEX_CHUNK_BITMAP:
+                n_scales = (numel + scale_block - 1) // scale_block
+            else:
+                n_scales = (n_entries + scale_block - 1) // scale_block
         elif dtype == TEU2_DTYPE_INT8:
             n_scales = 1
 
@@ -664,7 +747,45 @@ def _parse_and_validate_payload(
             offset += scale_bytes
 
         indices_offset = offset
-        if index_mode != TEU2_INDEX_DENSE:
+        if index_mode == TEU2_INDEX_CHUNK_BITMAP:
+            bitmap_bytes = (numel + 7) // 8
+            if offset + bitmap_bytes > total_len:
+                raise TEUValidationError(f"Truncated chunk bitmap for tensor {t_name!r}")
+            rem_bits = numel & 7
+            if rem_bits != 0:
+                last_bm = raw[offset + bitmap_bytes - 1]
+                if isinstance(last_bm, bytes):
+                    last_bm = last_bm[0]
+                if (int(last_bm) >> rem_bits) != 0:
+                    raise TEUValidationError(
+                        f"Non-zero trailing bitmap padding bits in tensor {t_name!r}"
+                    )
+            bm = np.frombuffer(raw, dtype=np.uint8, count=bitmap_bytes, offset=offset)
+            pops = _chunk_bitmap_popcounts(bm, numel, scale_block)
+            total_pop = int(pops.sum(dtype=np.int64))
+            del bm
+            if total_pop != n_entries:
+                raise TEUValidationError(
+                    f"Bitmap popcount ({total_pop}) != n_entries ({n_entries}) in tensor {t_name!r}"
+                )
+            if max_k_per_chunk is not None:
+                full_chunks = numel // scale_block
+                rem_elems = numel - full_chunks * scale_block
+                if full_chunks > 0 and bool(np.any(pops[:full_chunks] > int(max_k_per_chunk))):
+                    worst = int(np.max(pops[:full_chunks]))
+                    raise TEUValidationError(
+                        f"Chunk popcount ({worst}) exceeds max_k ({int(max_k_per_chunk)}) in tensor {t_name!r}"
+                    )
+                if rem_elems > 0:
+                    tail_cap = max_k_for_chunk_len(
+                        rem_elems, max_k=int(max_k_per_chunk), chunk_size=scale_block
+                    )
+                    if int(pops[-1]) > tail_cap:
+                        raise TEUValidationError(
+                            f"Tail chunk popcount ({int(pops[-1])}) exceeds cap ({tail_cap}) for len={rem_elems} in tensor {t_name!r}"
+                        )
+            offset += bitmap_bytes
+        elif index_mode != TEU2_INDEX_DENSE:
             gap_width = 2 if index_mode == TEU2_INDEX_SPARSE_U16 else 4
             idx_bytes = n_entries * gap_width
             if offset + idx_bytes > total_len:
@@ -703,13 +824,22 @@ def _parse_and_validate_payload(
         )
 
         if validate_values:
-            for c_start in range(0, n_entries, _SECTION_CHUNK_ELEMS):
-                c_cnt = min(_SECTION_CHUNK_ELEMS, n_entries - c_start)
-                vals_f32 = _decode_section_values_chunk_f32(raw, sec, c_start, c_cnt)
-                if not np.all(np.isfinite(vals_f32)):
+            if index_mode == TEU2_INDEX_CHUNK_BITMAP:
+                scales_chk = np.frombuffer(raw, dtype="<f4", count=n_scales, offset=scales_offset)
+                ok_mul = bool(np.all(np.isfinite(scales_chk * np.float32(8.0))))
+                del scales_chk
+                if not ok_mul:
                     raise TEUValidationError(
-                        f"Non-finite decoded value (NaN/Inf) in tensor {t_name!r}"
+                        f"Scale overflow (scale * 8 non-finite) in chunk-bitmap tensor {t_name!r}"
                     )
+            else:
+                for c_start in range(0, n_entries, _SECTION_CHUNK_ELEMS):
+                    c_cnt = min(_SECTION_CHUNK_ELEMS, n_entries - c_start)
+                    vals_f32 = _decode_section_values_chunk_f32(raw, sec, c_start, c_cnt)
+                    if not np.all(np.isfinite(vals_f32)):
+                        raise TEUValidationError(
+                            f"Non-finite decoded value (NaN/Inf) in tensor {t_name!r}"
+                        )
 
         sections.append(sec)
         entries_sum += n_entries
@@ -756,8 +886,32 @@ def validate_teu2_file(
 def _section_delta_norm_f64(
     raw: Union[bytes, bytearray, memoryview, mmap.mmap],
     sec: _TEU2SectionSlice,
+    numel: int = 0,
 ) -> float:
     sq = 0.0
+    if sec.index_mode == TEU2_INDEX_CHUNK_BITMAP:
+        sb = sec.scale_block
+        n_chunks = sec.n_scales
+        scales = np.frombuffer(raw, dtype="<f4", count=n_chunks, offset=sec.scales_offset)
+        bitmap_bytes = (numel + 7) // 8
+        bm = np.frombuffer(raw, dtype=np.uint8, count=bitmap_bytes, offset=sec.indices_offset)
+        pops = _chunk_bitmap_popcounts(bm, numel, sb)
+        del bm
+        val_pos = 0
+        chunk_batch = 4096
+        for c0 in range(0, n_chunks, chunk_batch):
+            c1 = min(n_chunks, c0 + chunk_batch)
+            bp = pops[c0:c1]
+            cnt = int(bp.sum(dtype=np.int64))
+            if cnt == 0:
+                continue
+            q = _decode_int4_nibbles(raw, sec.values_offset, val_pos, cnt)
+            sc_rep = np.repeat(scales[c0:c1], bp)
+            vals = (q.astype(np.float32) * sc_rep).astype(np.float32)
+            v64 = vals.astype(np.float64)
+            sq += float(np.dot(v64, v64))
+            val_pos += cnt
+        return math.sqrt(sq)
     for start in range(0, sec.n_entries, _SECTION_CHUNK_ELEMS):
         cnt = min(_SECTION_CHUNK_ELEMS, sec.n_entries - start)
         vals = _decode_section_values_chunk_f32(raw, sec, start, cnt)
@@ -794,9 +948,11 @@ def compute_teu2_tensor_delta_norms(
         workers = min(max(1, int(max_workers)), len(sections))
         if workers > 1 and len(sections) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                sec_norms = list(pool.map(lambda s: _section_delta_norm_f64(raw, s), sections))
+                sec_norms = list(
+                    pool.map(lambda s: _section_delta_norm_f64(raw, s, specs[s.tensor_id][2]), sections)
+                )
         else:
-            sec_norms = [_section_delta_norm_f64(raw, s) for s in sections]
+            sec_norms = [_section_delta_norm_f64(raw, s, specs[s.tensor_id][2]) for s in sections]
 
         for sec, val in zip(sections, sec_norms):
             norms[sec.tensor_id] = val
@@ -943,6 +1099,79 @@ def _apply_section_inplace(
         if bulk_patch:
             assert patch_new is not None
             patch_new[:] = flat.detach().cpu().numpy()
+    elif sec.index_mode == TEU2_INDEX_CHUNK_BITMAP:
+        sb = sec.scale_block
+        n_chunks = sec.n_scales
+        scales = np.frombuffer(raw, dtype="<f4", count=n_chunks, offset=sec.scales_offset)
+        bitmap_bytes = (numel + 7) // 8
+        bm = np.frombuffer(raw, dtype=np.uint8, count=bitmap_bytes, offset=sec.indices_offset)
+        pops = _chunk_bitmap_popcounts(bm, numel, sb)
+        byte_aligned = (sb & 7) == 0
+        bpc = sb // 8
+        full_bits: Optional[np.ndarray] = (
+            None if byte_aligned else np.unpackbits(bm, bitorder="little")[:numel]
+        )
+        has_t_scale = t_scale != np.float32(1.0)
+        val_pos = 0
+        chunk_batch = 1024 if sb >= 1024 else max(1, _SECTION_CHUNK_ELEMS // max(1, sb))
+        for c0 in range(0, n_chunks, chunk_batch):
+            c1 = min(n_chunks, c0 + chunk_batch)
+            bp = pops[c0:c1]
+            cnt = int(bp.sum(dtype=np.int64))
+            if cnt == 0:
+                continue
+            elem_start = c0 * sb
+            elem_end = min(numel, c1 * sb)
+            batch_elems = elem_end - elem_start
+            if byte_aligned:
+                b0 = c0 * bpc
+                b1 = min(bitmap_bytes, c1 * bpc) if elem_end < numel else bitmap_bytes
+                bits = np.unpackbits(bm[b0:b1], bitorder="little")[:batch_elems]
+            else:
+                assert full_bits is not None
+                bits = full_bits[elem_start:elem_end]
+            local_pos = np.flatnonzero(bits)
+            indices = local_pos.astype(np.uint64) + np.uint64(elem_start)
+            q = _decode_int4_nibbles(raw, sec.values_offset, val_pos, cnt)
+            sc_rep = np.repeat(scales[c0:c1], bp)
+            raw_val = (q.astype(np.float32) * sc_rep).astype(np.float32)
+            scaled_val = (raw_val * t_scale).astype(np.float32) if has_t_scale else raw_val
+
+            p_end = val_pos + cnt
+            if is_cpu:
+                assert w_np is not None
+                old_c = w_np[indices]
+                new_c = (old_c + scaled_val).astype(np.float32)
+                w_np[indices] = new_c
+                if return_delta_sq:
+                    old64 = old_c.astype(np.float64)
+                    new64 = new_c.astype(np.float64)
+                    delta_sq += float(
+                        np.sum((new64 - old64) * (new64 + old64), dtype=np.float64)
+                    )
+                if return_patch:
+                    assert patch_pos is not None and patch_old is not None and patch_new is not None
+                    patch_pos[val_pos:p_end] = indices.astype(patch_pos.dtype)
+                    patch_old[val_pos:p_end] = old_c
+                    patch_new[val_pos:p_end] = new_c
+            else:
+                pos_t = torch.from_numpy(indices.astype(np.int64)).to(
+                    device=tensor.device, dtype=torch.long
+                )
+                val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
+                old_t = flat[pos_t]
+                new_t = old_t + val_t
+                flat[pos_t] = new_t
+                if return_delta_sq:
+                    old64 = old_t.to(dtype=torch.float64)
+                    new64 = new_t.to(dtype=torch.float64)
+                    delta_sq += float(torch.sum((new64 - old64) * (new64 + old64)).item())
+                if return_patch:
+                    assert patch_pos is not None and patch_old is not None and patch_new is not None
+                    patch_pos[val_pos:p_end] = indices.astype(patch_pos.dtype)
+                    patch_old[val_pos:p_end] = old_t.detach().cpu().numpy()
+                    patch_new[val_pos:p_end] = new_t.detach().cpu().numpy()
+            val_pos = p_end
     else:
         gdt = _gap_dtype(sec.index_mode)
         elem_sz = gdt.itemsize
@@ -2036,3 +2265,429 @@ def encode_fragment_teu2(
         "sha256_hex": sha.hexdigest(),
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Run 5: Full-Model 10% Sparse Chunk-Bitmap + Int4 Validator & Encoder
+# ---------------------------------------------------------------------------
+
+def _section_has_nonzero_chunk_bitmap(
+    raw: Union[bytes, bytearray, memoryview, mmap.mmap],
+    sec: _TEU2SectionSlice,
+    numel: int,
+) -> bool:
+    """Return True iff at least one decoded entry in this chunk-bitmap section is non-zero."""
+    scales = np.frombuffer(raw, dtype="<f4", count=sec.n_scales, offset=sec.scales_offset)
+    if not bool(np.any(scales > np.float32(0.0))):
+        return False
+    bitmap_bytes = (numel + 7) // 8
+    bm = np.frombuffer(raw, dtype=np.uint8, count=bitmap_bytes, offset=sec.indices_offset)
+    pops = _chunk_bitmap_popcounts(bm, numel, sec.scale_block)
+    del bm
+    val_pos = 0
+    chunk_batch = 4096
+    for c0 in range(0, sec.n_scales, chunk_batch):
+        c1 = min(sec.n_scales, c0 + chunk_batch)
+        bp = pops[c0:c1]
+        cnt = int(bp.sum(dtype=np.int64))
+        if cnt == 0:
+            continue
+        sc_slice = scales[c0:c1]
+        if bool(np.any((sc_slice > np.float32(0.0)) & (bp > 0))):
+            q = _decode_int4_nibbles(raw, sec.values_offset, val_pos, cnt)
+            sc_rep = np.repeat(sc_slice, bp)
+            if bool(np.any((q != 0) & (sc_rep > np.float32(0.0)))):
+                return True
+        val_pos += cnt
+    return False
+
+
+def validate_teu2_sparse_full_model(
+    path: Union[str, Path],
+    model_config: Any,
+    *,
+    chunk_size: int = DEFAULT_SPARSE_CHUNK_SIZE,
+    max_k_per_chunk: int = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    min_tensor_coverage: float = DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_decompressed_bytes: Optional[int] = None,
+    max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
+    max_workers: int = 8,
+) -> tuple[bool, Optional[str], dict[str, Any]]:
+    """Validate Run 5 full-model 10% sparse policy deterministically before GPU eval.
+
+    Checks:
+      1. File is valid TEU2 (zstd) with all sections using TEU2_INDEX_CHUNK_BITMAP (3)
+         and TEU2_DTYPE_INT4_BLOCK (4) with scale_block == chunk_size (4096).
+      2. Every chunk popcount <= max_k_for_chunk_len(chunk_len, max_k=max_k_per_chunk).
+      3. At least ceil(min_tensor_coverage * num_tensors) canonical tensors have at least
+         one genuinely non-zero decoded entry (blocks lm_head-only and zero-scale spoofing).
+    """
+    p = Path(path)
+    with p.open("rb") as fh:
+        magic = fh.read(4)
+    if magic == b"TEU1":
+        return False, "sparse_full_model_required_teu1_rejected", {}
+    if magic != ZSTD_MAGIC:
+        return False, "sparse_full_model_required_invalid_layout", {}
+
+    try:
+        with _open_decompressed_teu2(
+            p,
+            max_update_bytes=max_update_bytes,
+            max_decompressed_bytes=max_decompressed_bytes,
+        ) as raw:
+            header, sections, specs = _parse_and_validate_payload(
+                raw,
+                model_config,
+                max_total_entries=max_total_entries,
+                validate_values=True,
+                max_k_per_chunk=int(max_k_per_chunk),
+            )
+            num_tensors = len(specs)
+            min_required = int(math.ceil(float(min_tensor_coverage) * num_tensors))
+            if not sections:
+                return False, "sparse_full_model_insufficient_coverage", {
+                    "nonzero_tensors": 0,
+                    "required_tensors": min_required,
+                    "num_tensors": num_tensors,
+                }
+            for sec in sections:
+                if sec.index_mode != TEU2_INDEX_CHUNK_BITMAP or sec.dtype != TEU2_DTYPE_INT4_BLOCK:
+                    return False, "sparse_full_model_required_invalid_layout", {
+                        "tensor_id": sec.tensor_id,
+                        "index_mode": sec.index_mode,
+                        "dtype": sec.dtype,
+                    }
+                if sec.scale_block != int(chunk_size):
+                    return False, "sparse_full_model_invalid_chunk_size", {
+                        "tensor_id": sec.tensor_id,
+                        "scale_block": sec.scale_block,
+                        "expected_chunk_size": int(chunk_size),
+                    }
+            if len(sections) < min_required:
+                return False, "sparse_full_model_insufficient_coverage", {
+                    "present_tensors": len(sections),
+                    "required_tensors": min_required,
+                    "num_tensors": num_tensors,
+                }
+
+            workers = min(max(1, int(max_workers)), len(sections))
+            if workers > 1 and len(sections) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    nz_flags = list(
+                        pool.map(
+                            lambda s: _section_has_nonzero_chunk_bitmap(raw, s, specs[s.tensor_id][2]),
+                            sections,
+                        )
+                    )
+            else:
+                nz_flags = [
+                    _section_has_nonzero_chunk_bitmap(raw, s, specs[s.tensor_id][2])
+                    for s in sections
+                ]
+            nonzero_tensors = sum(1 for ok in nz_flags if ok)
+            stats = {
+                "num_sections": len(sections),
+                "nonzero_tensors": nonzero_tensors,
+                "required_tensors": min_required,
+                "num_tensors": num_tensors,
+                "total_entries": int(header.total_entries),
+                "chunk_size": int(chunk_size),
+                "max_k_per_chunk": int(max_k_per_chunk),
+            }
+            if nonzero_tensors < min_required:
+                return False, "sparse_full_model_insufficient_coverage", stats
+            return True, None, stats
+    except TEUValidationError as exc:
+        msg = str(exc)
+        if "popcount" in msg.lower():
+            return False, "sparse_full_model_popcount_exceeded", {"error": msg}
+        return False, "sparse_full_model_required_invalid_layout", {"error": msg}
+
+
+def _encode_chunk_bitmap_tensor(
+    delta: torch.Tensor,
+    *,
+    chunk_size: int = DEFAULT_SPARSE_CHUNK_SIZE,
+    max_k_per_chunk: int = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    return_reconstructed: bool = False,
+) -> tuple[int, bytes, bytes, bytes, Optional[torch.Tensor]]:
+    """Quantize a single tensor to per-chunk top-k 1-bit bitmap + packed signed int4.
+
+    Supports both CUDA and CPU input tensors (uses GPU topk when delta is on CUDA).
+    Returns: (n_entries, scales_bytes, bitmap_bytes, packed_values_bytes, reconstructed_or_None)
+    """
+    orig_shape = delta.shape
+    flat = delta.detach().to(dtype=torch.float32).reshape(-1)
+    numel = int(flat.numel())
+    if numel == 0:
+        return 0, b"", b"", b"", (torch.zeros(orig_shape, dtype=torch.float32) if return_reconstructed else None)
+
+    sb = int(chunk_size)
+    full_chunks = numel // sb
+    rem = numel - full_chunks * sb
+    n_chunks = full_chunks + (1 if rem > 0 else 0)
+    scales_np = np.zeros(n_chunks, dtype="<f4")
+    bitmap_bytes_len = (numel + 7) // 8
+    bm_parts: list[np.ndarray] = []
+    q_parts: list[np.ndarray] = []
+    recon_flat = np.zeros(numel, dtype=np.float32) if return_reconstructed else None
+
+    use_cuda = flat.is_cuda
+
+    # Process full chunks in bounded batches to keep peak GPU/CPU RAM modest
+    batch_chunks = 4096 if use_cuda else 2048
+    k_full = max_k_for_chunk_len(sb, max_k=max_k_per_chunk, chunk_size=sb)
+
+    for c0 in range(0, full_chunks, batch_chunks):
+        c1 = min(full_chunks, c0 + batch_chunks)
+        nb = c1 - c0
+        mat_t = flat[c0 * sb : c1 * sb].reshape(nb, sb)
+        if use_cuda:
+            abs_t = mat_t.abs()
+            top_abs, top_idx = torch.topk(abs_t, k=k_full, dim=1, largest=True, sorted=False)
+            nz_mask_top = top_abs > 0.0
+            mask_t = torch.zeros((nb, sb), dtype=torch.bool, device=flat.device)
+            mask_t.scatter_(1, top_idx, nz_mask_top)
+            # Per-chunk max_abs over selected entries (equals max of top_abs)
+            max_abs_t = top_abs.max(dim=1).values
+            sc_t = max_abs_t / 7.0
+            bad = (~torch.isfinite(sc_t)) | (sc_t <= 0.0)
+            sc_t = torch.where(bad, max_abs_t, sc_t)
+            valid = torch.isfinite(sc_t) & (sc_t > 0.0)
+            sc_t = torch.where(valid, sc_t, torch.zeros_like(sc_t))
+            safe_sc = torch.where(valid, sc_t, torch.ones_like(sc_t))
+            # Extract active values in ascending index order
+            active_vals = mat_t[mask_t]
+            pops_t = mask_t.sum(dim=1)
+            active_sc = torch.repeat_interleave(safe_sc, pops_t)
+            q_t = torch.clamp(torch.round(active_vals / active_sc), -7.0, 7.0).to(torch.int8)
+            scales_np[c0:c1] = sc_t.detach().cpu().numpy().astype("<f4")
+            mask_np = mask_t.detach().cpu().numpy()
+            q_np = q_t.detach().cpu().numpy()
+            if recon_flat is not None:
+                dec_t = (q_t.to(torch.float32) * active_sc)
+                rec_mat = torch.zeros((nb, sb), dtype=torch.float32, device=flat.device)
+                rec_mat[mask_t] = dec_t
+                recon_flat[c0 * sb : c1 * sb] = rec_mat.reshape(-1).detach().cpu().numpy()
+        else:
+            mat_np = mat_t.numpy()
+            abs_np = np.abs(mat_np)
+            if k_full >= sb:
+                mask_np = abs_np > np.float32(0.0)
+            else:
+                part_idx = np.argpartition(abs_np, sb - k_full, axis=1)[:, sb - k_full :]
+                part_abs = np.take_along_axis(abs_np, part_idx, axis=1)
+                mask_np = np.zeros((nb, sb), dtype=bool)
+                rows = np.arange(nb)[:, None]
+                mask_np[rows, part_idx] = part_abs > np.float32(0.0)
+            max_abs_np = np.max(np.where(mask_np, abs_np, np.float32(0.0)), axis=1).astype(np.float32)
+            sc_np = (max_abs_np / np.float32(7.0)).astype(np.float32)
+            bad = (~np.isfinite(sc_np)) | (sc_np <= np.float32(0.0))
+            if np.any(bad):
+                sc_np = np.where(bad, max_abs_np, sc_np)
+            valid = np.isfinite(sc_np) & (sc_np > np.float32(0.0))
+            sc_np = np.where(valid, sc_np, np.float32(0.0))
+            scales_np[c0:c1] = sc_np
+            safe_sc = np.where(valid, sc_np, np.float32(1.0))
+            pops_np = mask_np.sum(axis=1, dtype=np.int64)
+            active_vals = mat_np[mask_np]
+            active_sc = np.repeat(safe_sc, pops_np)
+            q_np = np.clip(np.rint(active_vals / active_sc), -7.0, 7.0).astype(np.int8)
+            if recon_flat is not None:
+                rec_mat = np.zeros((nb, sb), dtype=np.float32)
+                rec_mat[mask_np] = (q_np.astype(np.float32) * active_sc).astype(np.float32)
+                recon_flat[c0 * sb : c1 * sb] = rec_mat.reshape(-1)
+
+        if (sb & 7) == 0:
+            bm_parts.append(np.packbits(mask_np.reshape(-1), bitorder="little"))
+        else:
+            bm_parts.append(mask_np.reshape(-1))
+        if q_np.size > 0:
+            q_parts.append(q_np)
+
+    if rem > 0:
+        tail_np = flat[full_chunks * sb :].detach().cpu().numpy()
+        abs_t = np.abs(tail_np)
+        k_tail = max_k_for_chunk_len(rem, max_k=max_k_per_chunk, chunk_size=sb)
+        if k_tail >= rem:
+            mask_t = abs_t > np.float32(0.0)
+        else:
+            pidx = np.argpartition(abs_t, rem - k_tail)[rem - k_tail :]
+            mask_t = np.zeros(rem, dtype=bool)
+            mask_t[pidx] = abs_t[pidx] > np.float32(0.0)
+        active_vals = tail_np[mask_t]
+        if active_vals.size > 0:
+            max_abs_r = float(np.max(np.abs(active_vals)))
+            sc_r = np.float32(max_abs_r / 7.0)
+            if not np.isfinite(sc_r) or sc_r <= np.float32(0.0):
+                sc_r = np.float32(max_abs_r)
+            if np.isfinite(sc_r) and sc_r > np.float32(0.0):
+                scales_np[-1] = sc_r
+                q_t = np.clip(np.rint(active_vals / sc_r), -7.0, 7.0).astype(np.int8)
+                q_parts.append(q_t)
+                if recon_flat is not None:
+                    rec_tail = np.zeros(rem, dtype=np.float32)
+                    rec_tail[mask_t] = (q_t.astype(np.float32) * sc_r).astype(np.float32)
+                    recon_flat[full_chunks * sb :] = rec_tail
+            else:
+                mask_t[:] = False
+        if (sb & 7) == 0:
+            bm_parts.append(np.packbits(mask_t, bitorder="little"))
+        else:
+            bm_parts.append(mask_t)
+
+    if (sb & 7) == 0:
+        bitmap_arr = np.concatenate(bm_parts) if len(bm_parts) > 1 else (bm_parts[0] if bm_parts else np.zeros(0, dtype=np.uint8))
+    else:
+        full_mask = np.concatenate(bm_parts) if len(bm_parts) > 1 else (bm_parts[0] if bm_parts else np.zeros(0, dtype=bool))
+        bitmap_arr = np.packbits(full_mask, bitorder="little")
+    assert bitmap_arr.size == bitmap_bytes_len
+
+    q_all = np.concatenate(q_parts) if len(q_parts) > 1 else (q_parts[0] if q_parts else np.empty(0, dtype=np.int8))
+    n_entries = int(q_all.size)
+    if n_entries == 0:
+        return 0, b"", b"", b"", (torch.zeros(orig_shape, dtype=torch.float32) if return_reconstructed else None)
+
+    u = (q_all.astype(np.int16) + np.int16(8)).astype(np.uint8)
+    n_val_bytes = (n_entries + 1) // 2
+    packed = np.zeros(n_val_bytes, dtype=np.uint8)
+    packed[:] = u[0::2] & np.uint8(0x0F)
+    if n_entries >= 2:
+        packed[: n_entries // 2] |= (u[1::2] & np.uint8(0x0F)) << np.uint8(4)
+
+    recon_tensor = (
+        torch.from_numpy(recon_flat.reshape(orig_shape).copy()) if recon_flat is not None else None
+    )
+    return n_entries, scales_np.tobytes(), bitmap_arr.tobytes(), packed.tobytes(), recon_tensor
+
+
+def encode_sparse_bitmap_teu2(
+    deltas: Mapping[str, torch.Tensor],
+    model_config: Any,
+    out_path: Union[str, Path],
+    *,
+    chunk_size: int = DEFAULT_SPARSE_CHUNK_SIZE,
+    max_k_per_chunk: int = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
+    zstd_level: int = 1,
+    zstd_threads: int = 8,
+    base_head_seq: int = 0,
+    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    return_reconstructed: bool = False,
+) -> tuple[str, Optional[dict[str, torch.Tensor]], dict[str, Any]]:
+    """Encode a full-model 10% sparse update into Run 5 TEU2 chunk-bitmap + int4 format.
+
+    Returns:
+        (sha256_hex, reconstructed_dict_or_None, stats_dict)
+    """
+    specs, schema_sha = _model_specs_and_sha(model_config)
+    sb = int(chunk_size)
+    if sb <= 0:
+        raise ValueError(f"chunk_size must be positive, got {sb}")
+
+    reconstructed: Optional[dict[str, torch.Tensor]] = {} if return_reconstructed else None
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_suffix(out.suffix + ".tmp")
+
+    # Two-pass or temp-buffered streaming so header has exact num_sections & total_entries
+    # without holding the full 6.2 GB decompressed payload in RAM.
+    encoded_sections: list[tuple[int, int, bytes, bytes, bytes]] = []
+    # To avoid holding 6.2 GB in RAM during 35B encoding, spool sections to a temp file on disk
+    # while counting num_sections & total_entries, then stream header + spool into zstd.
+    num_sections = 0
+    total_entries = 0
+
+    with tempfile.TemporaryFile(dir=str(out.parent)) as spool:
+        for tid, (t_name, t_shape, numel) in enumerate(specs):
+            t_delta = deltas.get(t_name)
+            if t_delta is None:
+                if reconstructed is not None:
+                    reconstructed[t_name] = torch.zeros(t_shape, dtype=torch.float32)
+                continue
+            n_ent, sc_bytes, bm_bytes, val_bytes, rec_t = _encode_chunk_bitmap_tensor(
+                t_delta,
+                chunk_size=sb,
+                max_k_per_chunk=int(max_k_per_chunk),
+                return_reconstructed=return_reconstructed,
+            )
+            if reconstructed is not None:
+                reconstructed[t_name] = (
+                    rec_t if rec_t is not None else torch.zeros(t_shape, dtype=torch.float32)
+                )
+            if n_ent == 0:
+                continue
+            num_sections += 1
+            total_entries += n_ent
+            spool.write(
+                TEU2_SECTION_PREFIX_STRUCT.pack(
+                    int(tid), TEU2_DTYPE_INT4_BLOCK, TEU2_INDEX_CHUNK_BITMAP, 0, int(n_ent)
+                )
+            )
+            spool.write(struct.pack("<I", sb))
+            spool.write(sc_bytes)
+            spool.write(bm_bytes)
+            spool.write(val_bytes)
+
+        spool.flush()
+        spool_size = spool.tell()
+        spool.seek(0)
+
+        header = pack_teu2_header(
+            num_tensors=len(specs),
+            num_sections=num_sections,
+            total_entries=total_entries,
+            model_schema_sha256=schema_sha,
+            base_head_seq=int(base_head_seq),
+        )
+
+        sha = hashlib.sha256()
+
+        class _HashWriter:
+            def __init__(self, f: Any) -> None:
+                self._f = f
+                self.written = 0
+
+            def write(self, data: bytes) -> int:
+                sha.update(data)
+                n = self._f.write(data)
+                self.written += n
+                return n
+
+            def flush(self) -> None:
+                self._f.flush()
+
+        cctx = zstd.ZstdCompressor(level=int(zstd_level), threads=int(zstd_threads))
+        with tmp_out.open("wb") as raw_f:
+            hw = _HashWriter(raw_f)
+            with cctx.stream_writer(hw, closefd=False) as zw:
+                zw.write(header)
+                buf_sz = 16 * 1024 * 1024
+                while True:
+                    chunk = spool.read(buf_sz)
+                    if not chunk:
+                        break
+                    zw.write(chunk)
+
+    file_size = hw.written
+    if file_size > int(max_update_bytes):
+        tmp_out.unlink(missing_ok=True)
+        raise TEUValidationError(
+            f"Encoded sparse-bitmap update size ({file_size}) exceeds max_update_bytes ({int(max_update_bytes)})"
+        )
+    os.replace(tmp_out, out)
+    stats = {
+        "format": "teu2",
+        "mode": "sparse_10pct_v1",
+        "dtype": "int4-block",
+        "index_mode": TEU2_INDEX_CHUNK_BITMAP,
+        "chunk_size": sb,
+        "max_k_per_chunk": int(max_k_per_chunk),
+        "num_sections": num_sections,
+        "total_entries": total_entries,
+        "decompressed_bytes": TEU2_HEADER_SIZE + spool_size,
+        "file_bytes": file_size,
+        "sha256_hex": sha.hexdigest(),
+    }
+    return sha.hexdigest(), reconstructed, stats

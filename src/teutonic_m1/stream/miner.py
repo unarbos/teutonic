@@ -52,7 +52,7 @@ from teutonic_m1.stream.r2_stream import (
     unseal_stream_slots,
     upload_teu_via_presigned_url,
 )
-from teutonic_m1.stream.wire import encode_sparse_delta, encode_teu2
+from teutonic_m1.stream.wire import encode_sparse_bitmap_teu2, encode_sparse_delta, encode_teu2
 
 logger = logging.getLogger(__name__)
 
@@ -143,8 +143,10 @@ class StreamMiner:
         self.chunk_size = int(chunk_size)
         self.k = int(k)
         fmt = str(update_format).strip().lower()
-        if fmt not in ("teu2", "teu1"):
-            raise ValueError(f"Unsupported update_format {update_format!r}; expected 'teu2' or 'teu1'")
+        if fmt not in ("sparse-10pct", "teu2", "teu1"):
+            raise ValueError(
+                f"Unsupported update_format {update_format!r}; expected 'sparse-10pct', 'teu2', or 'teu1'"
+            )
         self.update_format = fmt
         self.max_update_bytes = int(max_update_bytes)
         self.teu2_dtype = str(teu2_dtype)
@@ -581,7 +583,18 @@ class StreamMiner:
             if out_path is not None
             else (self.out_dir / f"delta_base{base_head_seq:08d}_r{self._round_idx:04d}.teu")
         )
-        if self.update_format == "teu2":
+        if self.update_format == "sparse-10pct":
+            sha256_hex, reconstructed, _ = encode_sparse_bitmap_teu2(
+                raw_delta,
+                self.model_config,
+                teu_path,
+                chunk_size=self.chunk_size,
+                zstd_level=min(self.zstd_level, 3),
+                base_head_seq=base_head_seq,
+                max_update_bytes=self.max_update_bytes,
+                return_reconstructed=True,
+            )
+        elif self.update_format == "teu2":
             sha256_hex, reconstructed = encode_teu2(
                 raw_delta,
                 self.model_config,
