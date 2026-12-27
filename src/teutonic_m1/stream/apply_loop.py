@@ -655,7 +655,7 @@ class StreamApplyEngine:
                     uid=int(row["uid"]),
                     hotkey=str(row["hotkey"]),
                     sha256_hex=str(row["sha256_hex"]),
-                    object_key=str(row["object_key"]),
+                    commit_timestamp_utc=str(row["commit_timestamp_utc"]),
                     reason=frag_reject,
                 )
                 return
@@ -948,7 +948,7 @@ class StreamApplyEngine:
                     uid=int(nxt["uid"]),
                     hotkey=str(nxt["hotkey"]),
                     sha256_hex=str(nxt["sha256_hex"]),
-                    object_key=str(nxt["object_key"]),
+                    commit_timestamp_utc=str(nxt["commit_timestamp_utc"]),
                     reason=frag_reject,
                 )
                 return None
