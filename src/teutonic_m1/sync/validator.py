@@ -881,6 +881,7 @@ class SyncResidualValidator:
                 best_a, best_r = min(grid_res, key=lambda kv: float(kv[1]["mean_loss"]))
                 best_la = float(best_r["mean_loss"])
                 best_gpu = int(best_r["gpu_id"])
+                best_gpu_overwritten = False
 
                 if best_a == LINE_SEARCH_ALPHAS[-1] and best_la < L_A:
                     dbl_trials = [(path, float(a), float(a)) for a in LINE_SEARCH_DOUBLE_ALPHAS]
@@ -890,6 +891,8 @@ class SyncResidualValidator:
                         best_a = da
                         best_la = float(dr["mean_loss"])
                         best_gpu = int(dr["gpu_id"])
+                    elif best_gpu in {int(r["gpu_id"]) for _, r in dbl_res}:
+                        best_gpu_overwritten = True
 
                 if best_la >= L_A:
                     self.db.update_submission(
@@ -921,7 +924,10 @@ class SyncResidualValidator:
                     )
                     continue
 
-                res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
+                if best_gpu_overwritten:
+                    res_b = self.gpu_pool.eval_trials_parallel([(path, best_a, best_a)], seqs_b)[0][1]
+                else:
+                    res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
                 ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
                 d = ell_B - ell_B_new
                 mu = float(np.mean(d))

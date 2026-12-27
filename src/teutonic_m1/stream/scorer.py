@@ -126,6 +126,7 @@ class PyTorchLoopedQwenEvaluator:
         finally:
             torch.set_default_dtype(orig_dtype)
         self.model.eval()
+        self.model.requires_grad_(False)
         self._param_map = dict(self.model.named_parameters())
 
     def sync_from_fp32(self, fp32_state: Mapping[str, torch.Tensor]) -> None:

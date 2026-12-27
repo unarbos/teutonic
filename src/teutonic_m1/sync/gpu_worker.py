@@ -251,6 +251,21 @@ class SyncGpuPool:
         self._req_counter += 1
         return self._req_counter
 
+    def _get_response(self, gid: int, expected_req_id: int, timeout: float = 600.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.01, deadline - time.monotonic())
+            res = self._res_qs[gid].get(timeout=rem)
+            if res.get("req_id") == expected_req_id:
+                return res
+            logger.warning(
+                "Discarding stale GPU %d response req_id=%s (expected %s, op=%s)",
+                gid,
+                res.get("req_id"),
+                expected_req_id,
+                res.get("op"),
+            )
+
     def eval_base(
         self, seqs_a: Sequence[Sequence[int]], seqs_b: Sequence[Sequence[int]]
     ) -> dict[str, Any]:
@@ -258,7 +273,7 @@ class SyncGpuPool:
         self._cmd_qs[0].put(
             {"op": "eval_base", "req_id": req_id, "seqs_a": list(seqs_a), "seqs_b": list(seqs_b)}
         )
-        res = self._res_qs[0].get(timeout=600)
+        res = self._get_response(0, req_id, timeout=600)
         if not res.get("ok"):
             raise RuntimeError(f"eval_base failed: {res}")
         return res
@@ -266,7 +281,7 @@ class SyncGpuPool:
     def eval_loaded(self, gpu_id: int, seqs: Sequence[Sequence[int]]) -> dict[str, Any]:
         req_id = self._next_id()
         self._cmd_qs[gpu_id].put({"op": "eval_loaded", "req_id": req_id, "seqs": list(seqs)})
-        res = self._res_qs[gpu_id].get(timeout=600)
+        res = self._get_response(gpu_id, req_id, timeout=600)
         if not res.get("ok"):
             raise RuntimeError(f"eval_loaded failed on GPU {gpu_id}: {res}")
         return res
@@ -285,40 +300,58 @@ class SyncGpuPool:
         seqs_list = list(seqs)
         results: list[Optional[tuple[Any, dict[str, Any]]]] = [None] * len(trials)
         pending_idx = 0
-        in_flight: dict[int, tuple[int, Any]] = {}
+        in_flight: dict[int, tuple[int, Any, int]] = {}
+        first_error: Optional[RuntimeError] = None
 
-        while pending_idx < len(trials) or in_flight:
-            # Dispatch to idle GPUs
-            for gid in range(self.num_gpus):
-                if gid not in in_flight and pending_idx < len(trials):
-                    path, alpha, tag = trials[pending_idx]
-                    req_id = self._next_id()
-                    self._cmd_qs[gid].put(
-                        {
-                            "op": "eval_trial",
-                            "req_id": req_id,
-                            "path": str(path),
-                            "alpha": float(alpha),
-                            "seqs": seqs_list,
-                        }
-                    )
-                    in_flight[gid] = (pending_idx, tag)
-                    pending_idx += 1
+        while (pending_idx < len(trials) and first_error is None) or in_flight:
+            # Dispatch to idle GPUs (stop dispatching if any trial failed)
+            if first_error is None:
+                for gid in range(self.num_gpus):
+                    if gid not in in_flight and pending_idx < len(trials):
+                        path, alpha, tag = trials[pending_idx]
+                        req_id = self._next_id()
+                        self._cmd_qs[gid].put(
+                            {
+                                "op": "eval_trial",
+                                "req_id": req_id,
+                                "path": str(path),
+                                "alpha": float(alpha),
+                                "seqs": seqs_list,
+                            }
+                        )
+                        in_flight[gid] = (pending_idx, tag, req_id)
+                        pending_idx += 1
 
-            # Poll any finished GPU
+            # Poll any finished GPU (always drain in_flight even after error)
             progressed = False
             for gid in list(in_flight.keys()):
                 try:
                     res = self._res_qs[gid].get(timeout=0.05)
                 except queue.Empty:
                     continue
-                idx, tag = in_flight.pop(gid)
+                idx, tag, expected_req_id = in_flight[gid]
+                if res.get("req_id") != expected_req_id:
+                    logger.warning(
+                        "Discarding stale GPU %d response req_id=%s (expected %s, op=%s)",
+                        gid,
+                        res.get("req_id"),
+                        expected_req_id,
+                        res.get("op"),
+                    )
+                    progressed = True
+                    continue
+                in_flight.pop(gid)
                 if not res.get("ok"):
-                    raise RuntimeError(f"eval_trial failed on GPU {gid} ({tag}): {res}")
-                results[idx] = (tag, res)
+                    if first_error is None:
+                        first_error = RuntimeError(f"eval_trial failed on GPU {gid} ({tag}): {res}")
+                else:
+                    results[idx] = (tag, res)
                 progressed = True
             if not progressed:
                 time.sleep(0.05)
+
+        if first_error is not None:
+            raise first_error
 
         return [r for r in results if r is not None]
 
@@ -328,10 +361,13 @@ class SyncGpuPool:
             self._cmd_qs[gid].put(
                 {"op": "commit_delta", "req_id": req_id, "path": str(path), "alpha": float(alpha)}
             )
+        first_error: Optional[RuntimeError] = None
         for gid in range(self.num_gpus):
-            res = self._res_qs[gid].get(timeout=600)
-            if not res.get("ok"):
-                raise RuntimeError(f"commit_delta failed on GPU {gid}: {res}")
+            res = self._get_response(gid, req_id, timeout=600)
+            if not res.get("ok") and first_error is None:
+                first_error = RuntimeError(f"commit_delta failed on GPU {gid}: {res}")
+        if first_error is not None:
+            raise first_error
 
     def save_checkpoint(
         self, out_dir: str | Path, *, tokenizer_dir: str | Path, epoch: int, prefix: str
@@ -347,7 +383,7 @@ class SyncGpuPool:
                 "prefix": str(prefix),
             }
         )
-        res = self._res_qs[0].get(timeout=1200)
+        res = self._get_response(0, req_id, timeout=1200)
         if not res.get("ok"):
             raise RuntimeError(f"save_checkpoint failed: {res}")
         return res["manifest"]

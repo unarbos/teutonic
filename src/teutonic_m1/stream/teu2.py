@@ -1306,9 +1306,10 @@ def apply_teu2_to_state(
             item: tuple[_TEU2SectionSlice, str, int, torch.Tensor, np.float32],
         ) -> tuple[str, bool, float, Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
             sec, name, numel, ten, sc = item
-            mod, dsq, p = _apply_section_inplace(
-                raw, sec, numel, ten, sc, return_delta_sq=want_dsq, return_patch=want_patch
-            )
+            with torch.no_grad():
+                mod, dsq, p = _apply_section_inplace(
+                    raw, sec, numel, ten, sc, return_delta_sq=want_dsq, return_patch=want_patch
+                )
             return name, mod, dsq, p
 
         # Sections touch disjoint tensors, so GPU-resident masters (scorers) parallelize too:
