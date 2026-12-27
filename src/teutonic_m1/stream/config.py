@@ -86,10 +86,10 @@ STREAM_COMMIT_PREFIX = "m1s:1:"
 DEFAULT_NORM_CAP_RATIO = 0.03
 DEFAULT_NORM_CAP_FLOOR = 1.0
 DEFAULT_HALF_LIFE_HOURS = 6.0  # legacy wall-clock half-life; no longer used for pay
-# Fallback pay half-life (applied updates), used only when the chain burn config
-# cannot be read and no last-known value is stored: 300 / (50 * log2(1.2)) = 22.8 -> 23.
-DEFAULT_PAY_HALF_LIFE_UPDATES = 23.0
-DEFAULT_LOOKBACK_HALF_LIVES = 16.0
+# Pay half-life in blocks: 900 blocks = 3 hours at 12 s/block (2.5 tempos).
+DEFAULT_PAY_HALF_LIFE_BLOCKS = 900.0
+# Lookback: 12 half-lives = 10,800 blocks = 36 hours, so quiet stretches never zero scores.
+DEFAULT_LOOKBACK_HALF_LIVES = 12.0
 DEFAULT_SEED_DELAY_BLOCKS = 2
 DEFAULT_EVAL_SEQS = 64
 DEFAULT_EVAL_SEQ_LEN = 2048
@@ -171,8 +171,7 @@ class StreamConfig:
     eval_seqs: int = DEFAULT_EVAL_SEQS
     eval_seq_len: int = DEFAULT_EVAL_SEQ_LEN
     half_life_hours: float = DEFAULT_HALF_LIFE_HOURS
-    # None = derive from the live channel-1 commit-burn config (default); a value overrides it.
-    pay_half_life_updates: Optional[float] = None
+    pay_half_life_blocks: float = DEFAULT_PAY_HALF_LIFE_BLOCKS
     lookback_half_lives: float = DEFAULT_LOOKBACK_HALF_LIVES
     max_refinement_batches: int = 0
     scorer_claim_lease_seconds: float = 300.0

@@ -19,7 +19,7 @@ from teutonic_m1.chain.finney import BURN_UID, weights_to_u16
 from teutonic_m1.stream.chain import TempoStatus
 from teutonic_m1.stream.config import (
     DEFAULT_CUTOVER_GUARD_BLOCKS,
-    DEFAULT_PAY_HALF_LIFE_UPDATES,
+    DEFAULT_PAY_HALF_LIFE_BLOCKS,
     DEFAULT_LOOKBACK_HALF_LIVES,
     DEFAULT_SIGNER_LEASE_TTL_SECONDS,
     StreamConfig,
@@ -56,68 +56,46 @@ def _utc_now_iso() -> str:
 
 
 BLOCKS_PER_HOUR = 300.0  # 12 s blocks
+# Meta keys where the validator stored the last-known channel-1 burn config (llms.txt burn docs).
 PAY_BURN_HALF_LIFE_META = "pay_burn_half_life_blocks"
 PAY_BURN_INCREASE_MULT_META = "pay_burn_increase_mult"
 
 
 def pay_half_life_from_burn(half_life_blocks: float, increase_mult: float) -> int:
-    """H_u = round(300 / (half_life_blocks * log2(increase_mult))), at least 1.
+    """Target commits per hour implied by the channel-1 commit-burn config (documentation only).
 
-    This is the target commits per hour implied by the channel-1 commit-burn config:
-    each commit multiplies the burn by increase_mult and the burn halves every
-    half_life_blocks, so at the target rate the burn is stationary.
+    round(300 / (half_life_blocks * log2(increase_mult))), at least 1. Not used for pay:
+    pay decays by block height with pay_half_life_blocks.
     """
     hl = float(half_life_blocks)
     mult = float(increase_mult)
     if hl <= 0.0 or not math.isfinite(mult) or mult <= 1.0:
         raise ValueError(
-            f"invalid burn config for pay half-life: half_life={half_life_blocks}, increase_mult={increase_mult}"
+            f"invalid burn config: half_life={half_life_blocks}, increase_mult={increase_mult}"
         )
     return max(1, int(round(BLOCKS_PER_HOUR / (hl * math.log2(mult)))))
 
 
-def resolve_pay_half_life_updates(
-    db: Any,
-    chain_client: Optional[Any] = None,
-    *,
-    override: Optional[float] = None,
-    burn_config: Optional[Any] = None,
-) -> tuple[float, str]:
-    """Return (H_u, source).
+def resolve_pay_now_block(
+    current_block: Optional[int],
+    score_rows: Sequence[Mapping[str, Any]],
+    last_scanned_block: Optional[int] = None,
+) -> int:
+    """b_now for block-height pay decay.
 
-    Order: explicit override (CLI) -> live Commitments.CommitBurnConfig (stored as
-    last known) -> last known stored value -> DEFAULT_PAY_HALF_LIFE_UPDATES.
+    Uses the chain's current block when given; otherwise the latest of the
+    validator's last scanned block and the newest block_number among scored rows.
     """
-    if override is not None and float(override) > 0.0:
-        return float(override), "override"
-    burn = burn_config
-    if burn is None and chain_client is not None:
-        try:
-            burn = chain_client.fetch_commit_burn_config()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Pay half-life: live CommitBurnConfig read failed (%s); using last known", exc)
-            burn = None
-    if burn is not None:
-        try:
-            h_u = pay_half_life_from_burn(burn.half_life, burn.increase_mult)
-            if db is not None:
-                try:
-                    db.set_meta(PAY_BURN_HALF_LIFE_META, str(int(burn.half_life)))
-                    db.set_meta(PAY_BURN_INCREASE_MULT_META, repr(float(burn.increase_mult)))
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Pay half-life: could not store last known burn config: %s", exc)
-            return float(h_u), "chain"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Pay half-life: unusable burn config (%s); using last known", exc)
-    if db is not None:
-        try:
-            hl_raw = db.get_meta(PAY_BURN_HALF_LIFE_META)
-            mult_raw = db.get_meta(PAY_BURN_INCREASE_MULT_META)
-            if hl_raw is not None and mult_raw is not None:
-                return float(pay_half_life_from_burn(float(hl_raw), float(mult_raw))), "last_known"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Pay half-life: could not read last known burn config: %s", exc)
-    return float(DEFAULT_PAY_HALF_LIFE_UPDATES), "default"
+    if current_block is not None:
+        return int(current_block)
+    candidates: list[int] = []
+    if last_scanned_block is not None:
+        candidates.append(int(last_scanned_block))
+    for row in score_rows:
+        b = row.get("block_number")
+        if b is not None:
+            candidates.append(int(b))
+    return max(candidates) if candidates else 0
 
 
 def compute_update_credit(delta_loss: float, se: float = 0.0) -> float:
@@ -129,48 +107,36 @@ def compute_update_credit(delta_loss: float, se: float = 0.0) -> float:
     return max(0.0, d - 2.0 * max(0.0, s))
 
 
-def applied_update_ordinal(seq: int, reset_seqs: Sequence[int] = ()) -> int:
-    """Number of applied updates with log seq <= seq.
-
-    Log seqs are contiguous from genesis (seq 0). type: reset entries take a
-    seq but are not updates, so they are subtracted and never advance the pay clock.
-    """
-    s = int(seq)
-    return s - sum(1 for r in reset_seqs if int(r) <= s)
-
-
 def compute_decayed_scores(
     score_rows: Sequence[Mapping[str, Any]],
     *,
-    head_seq: Optional[int] = None,
-    reset_seqs: Sequence[int] = (),
-    pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
+    current_block: Optional[int] = None,
+    last_scanned_block: Optional[int] = None,
+    pay_half_life_blocks: float = DEFAULT_PAY_HALF_LIFE_BLOCKS,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     registered_hotkeys: Optional[Mapping[str, int]] = None,
     voided_seqs: Optional[Collection[int]] = None,
-    now_ts: Optional[float] = None,  # accepted for compatibility; pay no longer depends on wall-clock time
+    head_seq: Optional[int] = None,  # accepted for compatibility; pay ages by block height
+    reset_seqs: Sequence[int] = (),  # accepted for compatibility; resets do not change block age
+    now_ts: Optional[float] = None,  # accepted for compatibility; pay uses block height, not wall clock
 ) -> dict[str, float]:
-    """Compute decaying-sum score S_m = sum(credit_i * 2^-(N - n_i)/H_u) per hotkey.
+    """Compute decaying-sum score S_m = sum(credit_i * 2^-(b_now - b_i)/H_blocks) per hotkey.
 
     - credit_i = max(0, mean_delta_i - 2 * SE_i) against update i's king K_i.
-    - N is the count of applied updates at the current head (head_seq minus
-      reset entries at or before it); n_i is the same count at update i's seq.
-    - If head_seq is None, the highest scored seq is used as the head.
-    - Sum, not average (Sybil-invariant).
-    - Non-improving updates earn 0 credit.
+    - b_i is update i's commitment block_number; b_now is the current chain block
+      (see resolve_pay_now_block when current_block is None).
+    - H_blocks = pay_half_life_blocks (default 900 blocks = 3 hours at 12 s/block).
+    - Updates older than lookback_half_lives * H_blocks are ignored.
+    - Sum, not average (Sybil-invariant). Non-improving updates earn 0 credit.
     - Deregistered hotkeys are ignored when registered_hotkeys is provided.
     """
-    del now_ts
-    if pay_half_life_updates <= 0.0:
-        raise ValueError(f"pay_half_life_updates must be > 0, got {pay_half_life_updates}")
-    h_u = float(pay_half_life_updates)
-    resets = [int(r) for r in reset_seqs]
-    if head_seq is None:
-        head = max((int(row["seq"]) for row in score_rows), default=0)
-    else:
-        head = int(head_seq)
-    n_now = applied_update_ordinal(head, resets)
-    max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_u
+    del now_ts, reset_seqs
+    if pay_half_life_blocks <= 0.0:
+        raise ValueError(f"pay_half_life_blocks must be > 0, got {pay_half_life_blocks}")
+    h_b = float(pay_half_life_blocks)
+    b_now = resolve_pay_now_block(current_block, score_rows, last_scanned_block)
+    max_age = None if lookback_half_lives is None else float(lookback_half_lives) * h_b
+    head = None if head_seq is None else int(head_seq)
 
     voided_set = {int(s) for s in voided_seqs} if voided_seqs else set()
     scores: dict[str, float] = {}
@@ -183,15 +149,19 @@ def compute_decayed_scores(
         if not math.isfinite(delta) or not math.isfinite(se):
             continue
         seq_i = int(row["seq"])
-        if seq_i in voided_set or seq_i > head:
+        if seq_i in voided_set or (head is not None and seq_i > head):
             continue
         if "king_seq" in row and (row["king_seq"] is None or row.get("crowned") is None):
             continue
-        age = float(max(0, n_now - applied_update_ordinal(seq_i, resets)))
+        b_i = row.get("block_number")
+        if b_i is None:
+            logger.warning("Pay decay: scored seq %d has no block_number; skipping", seq_i)
+            continue
+        age = float(max(0, b_now - int(b_i)))
         if max_age is not None and age > max_age:
             continue
         credit = compute_update_credit(delta, se)
-        decay = math.pow(2.0, -age / h_u)
+        decay = math.pow(2.0, -age / h_b)
         scores[hk] = scores.get(hk, 0.0) + credit * decay
 
     return scores
@@ -201,12 +171,14 @@ def compute_stream_weights(
     score_rows: Sequence[Mapping[str, Any]],
     hotkey_to_uid: Mapping[str, int],
     *,
-    head_seq: Optional[int] = None,
-    reset_seqs: Sequence[int] = (),
-    pay_half_life_updates: float = DEFAULT_PAY_HALF_LIFE_UPDATES,
+    current_block: Optional[int] = None,
+    last_scanned_block: Optional[int] = None,
+    pay_half_life_blocks: float = DEFAULT_PAY_HALF_LIFE_BLOCKS,
     lookback_half_lives: Optional[float] = DEFAULT_LOOKBACK_HALF_LIVES,
     burn_uid: int = BURN_UID,
     voided_seqs: Optional[Collection[int]] = None,
+    head_seq: Optional[int] = None,
+    reset_seqs: Sequence[int] = (),
     now_ts: Optional[float] = None,
 ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
     """Compute (decayed_scores_by_hotkey, normalized_weights_by_uid, dests, weights_u16).
@@ -217,10 +189,12 @@ def compute_stream_weights(
     """
     decayed = compute_decayed_scores(
         score_rows,
+        current_block=current_block,
+        last_scanned_block=last_scanned_block,
+        pay_half_life_blocks=pay_half_life_blocks,
+        lookback_half_lives=lookback_half_lives,
         head_seq=head_seq,
         reset_seqs=reset_seqs,
-        pay_half_life_updates=pay_half_life_updates,
-        lookback_half_lives=lookback_half_lives,
         registered_hotkeys=hotkey_to_uid,
         voided_seqs=voided_seqs,
         now_ts=now_ts,
@@ -514,26 +488,34 @@ class StreamWeightSetter:
         hotkey_to_uid: Mapping[str, int],
         *,
         now_ts: Optional[float] = None,
+        current_block: Optional[int] = None,
     ) -> tuple[dict[str, float], dict[int, float], list[int], list[int]]:
         rows = self.db.list_scores_with_timestamps()
         head_seq = int(self.db.get_head_seq())
-        reset_seqs = self.db.list_reset_seqs()
         voided = set(self.db.list_voided_seqs().keys()) if hasattr(self.db, "list_voided_seqs") else set()
         if voided:
             logger.info("Excluding voided seqs from pay: %s", sorted(voided))
-        h_u, h_src = resolve_pay_half_life_updates(
-            self.db, self.chain_client, override=self.cfg.pay_half_life_updates
+        if current_block is None and self.chain_client is not None:
+            try:
+                current_block = int(self.chain_client.current_block())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Pay decay: chain current_block read failed (%s); using scanned/scored blocks", exc)
+                current_block = None
+        b_now = resolve_pay_now_block(current_block, rows, self.db.get_last_scanned_block())
+        h_b = float(self.cfg.pay_half_life_blocks)
+        logger.info(
+            "Pay half-life H_blocks=%g blocks (%.2f h); b_now=%d (chain=%s)",
+            h_b, h_b * 12.0 / 3600.0, b_now, current_block is not None,
         )
-        logger.info("Pay half-life H_u=%g applied updates (source=%s)", h_u, h_src)
         return compute_stream_weights(
             rows,
             hotkey_to_uid,
-            head_seq=head_seq,
-            reset_seqs=reset_seqs,
-            pay_half_life_updates=h_u,
+            current_block=b_now,
+            pay_half_life_blocks=h_b,
             lookback_half_lives=self.cfg.lookback_half_lives,
             burn_uid=self.cfg.burn_uid,
             voided_seqs=voided,
+            head_seq=head_seq,
             now_ts=now_ts,
         )
 
@@ -655,7 +637,7 @@ class StreamWeightSetter:
             tempo_status = self.chain_client.fetch_tempo_status()
 
         decayed, normalized, _dests, _weights_u16 = self.compute_current_weights(
-            hotkey_to_uid, now_ts=now_ts
+            hotkey_to_uid, now_ts=now_ts, current_block=int(tempo_status.current_block)
         )
         p_now = instantaneous_share_vector(normalized, burn_uid=self.cfg.burn_uid)
         window = self.db.accumulate_weight_window(

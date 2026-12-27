@@ -4,6 +4,14 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
 
 ## 2026-12-27
 
+- **Pay decay switched to 3-hour block-height decay (replaces update-count `H_u`):**
+  - Miner pay is now `S_m = sum_i credit_i * 2^(-(b_now - b_i) / H_blocks)` with `H_blocks = pay_half_life_blocks = 900` (3 hours at 12 s/block, 2.5 tempos). `b_i` is update `i`'s commitment block (`stream_updates.block_number`) and `b_now` is the current chain block (fallback: latest of `last_scanned_block` and the newest scored block). Credit is unchanged: `credit_i = max(0, mean_delta_i - 2 * SE_i)`.
+  - Previously `H_u = 5` applied updates, derived from the leftover channel-1 commit-burn config; fast committers could accelerate everyone else's decay. Block-height decay fixes each update's payback horizon in emitted TAO regardless of submission rate.
+  - `lookback_half_lives = 12` (10,800 blocks = 36 hours), so quiet stretches never zero out scores.
+  - Forward-only: past credit is carried over unchanged and simply decays by block age.
+  - `--pay-half-life-blocks` sets the half-life (default 900). `--pay-half-life-updates` is accepted but ignored.
+  - Dashboard `stream` gains `pay_half_life_blocks`, `pay_half_life_hours`, `pay_decay: "blocks"`, `pay_decay_block` and `lookback_half_lives`; `pay_half_life_updates` / `pay_half_life_source` are removed.
+
 - **King resolution restored to the documented rule (forward-only):** since `7af6812`, a head's batch 0 was resolved against the latest *already-scored* crowned king, so when consecutive heads were first-scored in parallel a later head could be compared to an older king and its Δ also counted the previous crowned update's gain (seen at seqs 117, 136, 138; reported by khersd). `resolve_king_for_seq` again returns `K_{i+1} = i` if `i` won batch 0, else `K_i`, and waits for seq-1's batch-0 verdict; scorer slots only pick unscored heads whose predecessor has a verdict (refinement batches still run in parallel). Applies to heads first-scored after the deploy; past scores and pay are not rewritten.
 
 - **llms.txt norm-cap docs rendered from live constants:** the static per-fragment norm cap line still said `0.25` while Run 4 enforces `c_f = 0.01`. All norm-cap values in llms.txt now use `{{NORM_*}}` placeholders filled at render time from the validator config, overridden by the active run's config in `runs_history_json`. The section 6 and section 9 "per tensor" cap lines now state that dense single-fragment TEU2 updates use the per-fragment cap and only legacy sparse updates use the per-tensor cap. No cap value changed.

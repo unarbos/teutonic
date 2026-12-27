@@ -385,8 +385,8 @@ def test_legacy_score_migration_strict_from_genesis_no_grandfathering(tmp_path: 
 
         # Unverified seq 3 gets 0 credit in compute_stream_weights
         rows = [
-            {"seq": 1, "hotkey": "hk1", "delta_loss": 0.2, "se": 0.01, "king_seq": 0, "crowned": 1},
-            {"seq": 3, "hotkey": "hk3", "delta_loss": 0.3, "se": 0.01, "king_seq": None, "crowned": None},
+            {"seq": 1, "block_number": 1001, "hotkey": "hk1", "delta_loss": 0.2, "se": 0.01, "king_seq": 0, "crowned": 1},
+            {"seq": 3, "block_number": 1003, "hotkey": "hk3", "delta_loss": 0.3, "se": 0.01, "king_seq": None, "crowned": None},
         ]
         dec, norm, dests, _ = compute_stream_weights(rows, {"hk1": 10, "hk3": 12}, head_seq=3)
         assert "hk3" not in dec

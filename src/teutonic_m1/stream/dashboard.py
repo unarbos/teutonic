@@ -18,7 +18,7 @@ from teutonic_m1.stream.weights import (
     compute_stream_weights,
     compute_update_credit,
     compute_window_average_weights,
-    resolve_pay_half_life_updates,
+    resolve_pay_now_block,
 )
 from teutonic_m1.stream.wire import build_canonical_schema
 
@@ -92,16 +92,16 @@ def build_stream_dashboard(
         if u.get("entry_type") == "reset" or u.get("type") == "reset" or u.get("kind") == "reset"
     ]
     voided_map = db.list_voided_seqs() if hasattr(db, "list_voided_seqs") else {}
-    pay_h_u, pay_h_src = resolve_pay_half_life_updates(
-        db, chain_client, override=cfg.pay_half_life_updates
-    )
+    pay_h_b = float(cfg.pay_half_life_blocks)
+    pay_b_now = resolve_pay_now_block(current_block, score_rows, db.get_last_scanned_block())
     decayed_scores, normalized_weights, dests, weights_u16 = compute_stream_weights(
         score_rows,
         hk_to_uid,
+        current_block=pay_b_now,
+        pay_half_life_blocks=pay_h_b,
         head_seq=int(head_seq),
         reset_seqs=reset_seqs,
         now_ts=now_ts,
-        pay_half_life_updates=pay_h_u,
         lookback_half_lives=cfg.lookback_half_lives,
         burn_uid=cfg.burn_uid,
         voided_seqs=set(voided_map.keys()),
@@ -285,9 +285,11 @@ def build_stream_dashboard(
             "last_reset_block": db.get_last_reset_block(),
             "base_checkpoint": db.get_base_checkpoint(r2_public_url=cfg.r2_public_url),
             "half_life_hours": float(cfg.half_life_hours),
-            "pay_half_life_updates": float(pay_h_u),
-            "pay_half_life_source": pay_h_src,
-            "pay_decay": "updates",
+            "pay_half_life_blocks": pay_h_b,
+            "pay_half_life_hours": pay_h_b * 12.0 / 3600.0,
+            "pay_decay": "blocks",
+            "pay_decay_block": int(pay_b_now),
+            "lookback_half_lives": float(cfg.lookback_half_lives),
             "norm_cap_ratio": float(cfg.norm_cap_ratio),
             "chunk_size": int(cfg.chunk_size),
             "k": int(cfg.k),

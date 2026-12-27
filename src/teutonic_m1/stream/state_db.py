@@ -1984,12 +1984,12 @@ class StreamStateDB:
     def list_scores_with_timestamps(
         self, *, since_commit_utc: Optional[str] = None
     ) -> list[dict[str, Any]]:
-        """Return scored updates joined with stream_updates.commit_timestamp_utc."""
+        """Return scored updates joined with stream_updates.commit_timestamp_utc and block_number."""
         with self._lock:
             if since_commit_utc:
                 rows = self._conn.execute(
                     """
-                    SELECT s.*, u.commit_timestamp_utc
+                    SELECT s.*, u.commit_timestamp_utc, u.block_number AS block_number
                     FROM stream_scores s
                     JOIN stream_updates u ON u.seq = s.seq
                     WHERE u.commit_timestamp_utc >= ?
@@ -2000,7 +2000,7 @@ class StreamStateDB:
             else:
                 rows = self._conn.execute(
                     """
-                    SELECT s.*, u.commit_timestamp_utc
+                    SELECT s.*, u.commit_timestamp_utc, u.block_number AS block_number
                     FROM stream_scores s
                     JOIN stream_updates u ON u.seq = s.seq
                     ORDER BY s.seq ASC

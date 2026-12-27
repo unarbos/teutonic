@@ -30,7 +30,6 @@ from teutonic_m1.stream.weights import (
     PAY_BURN_HALF_LIFE_META,
     PAY_BURN_INCREASE_MULT_META,
     pay_half_life_from_burn,
-    resolve_pay_half_life_updates,
 )
 from teutonic_m1.stream.wire import build_canonical_schema
 
@@ -243,9 +242,7 @@ def build_live_settings_markdown(
 ) -> str:
     """Render the deterministic 'Live settings' markdown section from actual validator config."""
     model_cfg = get_config(cfg.model_scale)
-    pay_h_u, _pay_h_src = resolve_pay_half_life_updates(
-        db, None, override=cfg.pay_half_life_updates, burn_config=burn_config
-    )
+    pay_h_b = float(cfg.pay_half_life_blocks)
     schema = build_canonical_schema(model_cfg, chunk_size=cfg.chunk_size, k=cfg.k)
     r2_base = cfg.r2_public_url.rstrip("/")
 
@@ -330,7 +327,7 @@ def build_live_settings_markdown(
         ),
         f"- **Commit burn:** {burn_line}",
         f"- **Eval:** `eval_seqs={int(cfg.eval_seqs)}`, `eval_seq_len={int(cfg.eval_seq_len)}`, `seed_delay_blocks={int(cfg.seed_delay_blocks)}`, `num_scorers={int(cfg.num_scorers)}`, corpus: {DEFAULT_DATA_MANIFEST_URL}, tokenizer: `{DEFAULT_TOKENIZER_ID}` @ `{DEFAULT_TOKENIZER_REV}`.",
-        f"- **Pay & weights (king-based scoring):** Every head `i` is scored against a fixed comparison model `K_i` (the current king, starting at genesis or the last reset checkpoint): `delta_i = loss(K_i) - loss(head_i)` on the same seeded batch. On batch 0, if `delta_i > 0`, head `i` is crowned as king for `i+1`; otherwise `K` stays put. Later batches refine against the same `K_i`. Update credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`. Decaying sum `S_m = sum credit_i * 2^(-(N - n_i) / H_u)` with `pay_half_life_updates={pay_h_u:g}` applied updates (`round(300 / (half_life_blocks * log2(increase_mult)))` from live channel-1 commit-burn config; `type: reset` entries do not count as updates), `lookback_half_lives={cfg.lookback_half_lives:g}`, `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if all zero).",
+        f"- **Pay & weights (king-based scoring):** Every head `i` is scored against a fixed comparison model `K_i` (the current king, starting at genesis or the last reset checkpoint): `delta_i = loss(K_i) - loss(head_i)` on the same seeded batch. On batch 0, if `delta_i > 0`, head `i` is crowned as king for `i+1`; otherwise `K` stays put. Later batches refine against the same `K_i`. Update credit is `credit_i = max(0, mean_delta_i - 2 * SE_i)`. Decaying sum `S_m = sum credit_i * 2^(-(b_now - b_i) / H_blocks)` by **block height**, with `pay_half_life_blocks={pay_h_b:g}` ({pay_h_b * 12.0 / 3600.0:g} hours at 12 s/block): `b_i` is update `i`'s commitment block and `b_now` is the current chain block, so credit halves every {pay_h_b:g} blocks regardless of how many updates others submit. `lookback_half_lives={cfg.lookback_half_lives:g}` ({cfg.lookback_half_lives * pay_h_b:g} blocks), `weights_interval_seconds={int(cfg.weights_interval_seconds)}` (burn UID `{int(cfg.burn_uid)}` if all zero).",
         "- **Machine-readable public endpoints:**",
         f"  - Head & reset pointer: {r2_base}/stream/log_head.json",
         f"  - Append-only log: {r2_base}/stream/log.jsonl",

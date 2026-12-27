@@ -185,7 +185,7 @@ tr:hover small{color:inherit}
         <div><dt>LAST CHECKPOINT</dt><dd id="as-ckpt">--</dd></div>
         <div><dt>COMMIT BURN</dt><dd id="as-burn">--</dd></div>
       </dl>
-      <div class="section-heading"><h2>MINER LEADERBOARD (DECAYING SUM · H=<span id="as-hl">6</span>H)</h2><span id="as-weights-meta" class="mono"></span></div>
+      <div class="section-heading"><h2>MINER LEADERBOARD (DECAYING SUM · H=<span id="as-hl">3</span>H · BLOCK DECAY)</h2><span id="as-weights-meta" class="mono"></span></div>
       <div class="table-wrap" style="margin-bottom:20px">
         <table><thead><tr><th>UID</th><th>Hotkey</th><th>Decayed Score</th><th>Weight</th><th>Applied</th><th>Scored</th><th>Last Δ</th><th>Last Submit</th></tr></thead>
         <tbody id="as-miners"></tbody></table>
@@ -740,7 +740,7 @@ function renderAsyncStream() {
   el("as-lag").textContent = show(s.scorer_lag_max);
   el("as-ckpt").textContent = "SEQ " + show(s.last_checkpoint_seq);
   el("as-burn").textContent = n.commit_burn_tao != null ? Number(n.commit_burn_tao).toFixed(4) + " τ" : "--";
-  el("as-hl").textContent = show(s.half_life_hours);
+  el("as-hl").textContent = show(s.pay_half_life_hours != null ? s.pay_half_life_hours : 3);
   el("as-stream-meta").textContent = "REJECTED " + show(s.updates_rejected) + " · NORM CAP " + show(s.norm_cap_ratio) + " · " + show(s.update_bytes) + " B";
   el("as-weights-meta").textContent = w.last_submitted_at_utc ? ("LAST WEIGHTS " + w.last_submitted_at_utc) : "WEIGHTS PENDING";
   table("as-miners", data.miners || [], (tr, m) => {
