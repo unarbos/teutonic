@@ -477,15 +477,19 @@ class FinneyChainLedger:
         if self._substrate is None:
             from substrateinterface import SubstrateInterface
 
-            sub = SubstrateInterface(url=self.ws_url)
+            sub = SubstrateInterface(url=self.ws_url, ws_options={"timeout": 30})
             sub.init_runtime()
             self._substrate = sub
         return self._substrate
 
     def close(self) -> None:
-        if self._substrate is not None and hasattr(self._substrate, "close"):
-            self._substrate.close()
-            self._substrate = None
+        sub = self._substrate
+        self._substrate = None
+        if sub is not None and hasattr(sub, "close"):
+            try:
+                sub.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def get_block_hash(self, block_number: int) -> str:
         """Return the finney block hash (0x-prefixed hex) for ``block_number``."""
@@ -520,20 +524,24 @@ class FinneyChainLedger:
         )
 
     def fetch_metagraph(self) -> MetagraphSnapshot:
-        sub = self.substrate
-        block = int(sub.get_block_number(None))
-        n = int(sub.query("SubtensorModule", "SubnetworkN", [self.netuid]).value or 0)
+        try:
+            sub = self.substrate
+            block = int(sub.get_block_number(None))
+            n = int(sub.query("SubtensorModule", "SubnetworkN", [self.netuid]).value or 0)
 
-        hotkeys: dict[int, str] = {}
-        hotkey_to_uid: dict[str, int] = {}
-        for k_obj, v_obj in sub.query_map("SubtensorModule", "Keys", [self.netuid], page_size=256):
-            uid = int(k_obj.value)
-            hk = str(v_obj.value)
-            hotkeys[uid] = hk
-            hotkey_to_uid[hk] = uid
+            hotkeys: dict[int, str] = {}
+            hotkey_to_uid: dict[str, int] = {}
+            for k_obj, v_obj in sub.query_map("SubtensorModule", "Keys", [self.netuid], page_size=256):
+                uid = int(k_obj.value)
+                hk = str(v_obj.value)
+                hotkeys[uid] = hk
+                hotkey_to_uid[hk] = uid
 
-        permits_raw = sub.query("SubtensorModule", "ValidatorPermit", [self.netuid]).value or []
-        validator_permits = {i: bool(p) for i, p in enumerate(permits_raw)}
+            permits_raw = sub.query("SubtensorModule", "ValidatorPermit", [self.netuid]).value or []
+            validator_permits = {i: bool(p) for i, p in enumerate(permits_raw)}
+        except Exception:
+            self.close()
+            raise
 
         uids = sorted(hotkeys.keys())
         return MetagraphSnapshot(
