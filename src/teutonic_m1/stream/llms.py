@@ -504,3 +504,57 @@ class SiteLlmsPublisher:
                 if os.environ.get(n):
                     return os.environ[n]
             return default
+
+        bucket = pick(
+            "TEUTONIC_SITE_R2_BUCKET", "R2_BUCKET", "R2_BUCKET_NAME", "BUCKET", "BUCKET_NAME",
+            default="teutonic-site",
+        )
+        endpoint = pick(
+            "TEUTONIC_SITE_R2_ENDPOINT", "R2_ENDPOINT_URL", "AWS_ENDPOINT_URL", "ENDPOINT_URL", "R2_ENDPOINT"
+        )
+        acct = pick("TEUTONIC_SITE_R2_ACCOUNT_ID", "R2_ACCOUNT_ID", "ACCOUNT_ID", "CF_ACCOUNT_ID")
+        if not endpoint and acct:
+            endpoint = f"https://{acct}.r2.cloudflarestorage.com"
+        ak = pick("TEUTONIC_SITE_R2_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID", "ACCESS_KEY_ID")
+        sk = pick("TEUTONIC_SITE_R2_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "SECRET_ACCESS_KEY")
+        if not (bucket and endpoint and ak and sk) and "s3_client" not in kw:
+            kw.get("log", print)(
+                "[llms] WARNING: site R2 config incomplete; llms.txt publishing disabled"
+            )
+            return None
+        try:
+            return cls(
+                bucket=bucket,
+                endpoint_url=endpoint,
+                access_key_id=ak,
+                secret_access_key=sk,
+                region_name=pick("TEUTONIC_SITE_R2_REGION", "R2_REGION", default="auto"),
+                **kw,
+            )
+        except Exception as exc:  # noqa: BLE001
+            kw.get("log", print)(f"[llms] WARNING: cannot init llms publisher: {type(exc).__name__}: {exc}")
+            return None
+
+    def publish_text(self, text: str) -> bool:
+        body = text.encode("utf-8")
+        with self._lock:
+            if self.local_copy is not None:
+                try:
+                    self.local_copy.parent.mkdir(parents=True, exist_ok=True)
+                    self.local_copy.write_bytes(body)
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"[llms] WARNING: failed writing local copy {self.local_copy}: {exc}")
+            try:
+                self._s3.put_object(
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    Body=body,
+                    ContentType="text/plain; charset=utf-8",
+                    CacheControl="no-cache, must-revalidate",
+                )
+                self.uploads_ok += 1
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self.uploads_failed += 1
+                self._log(f"[llms] WARNING: failed uploading {self.key} to {self.bucket}: {exc}")
+                return False
