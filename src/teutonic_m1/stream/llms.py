@@ -199,6 +199,37 @@ def fill_burn_doc_placeholders(text: str, values: dict[str, str]) -> str:
     return _BURN_TOKEN_RE.sub("", text)
 
 
+def norm_cap_doc_values(cfg: Any, db: Optional[Any] = None) -> dict[str, str]:
+    """Values for the ``{{NORM_*}}`` placeholders in docs/async_stream_llms.txt.
+
+    Uses the validator config constants, overridden by the active run's config recorded in
+    ``runs_history_json`` when present, so the docs follow the live cap.
+    """
+    frag = float(cfg.fragment_norm_cap_ratio)
+    tensor = float(cfg.norm_cap_ratio)
+    if db is not None:
+        try:
+            import json as _json
+
+            runs = _json.loads(db.get_meta("runs_history_json") or "[]")
+            active = db.get_meta("active_run_id") or cfg.active_run_id
+            for r in runs:
+                if (r.get("id") or r.get("run_id")) == active:
+                    rc = r.get("config") or {}
+                    if rc.get("fragment_norm_cap_ratio") is not None:
+                        frag = float(rc["fragment_norm_cap_ratio"])
+                    if rc.get("norm_cap_ratio") is not None:
+                        tensor = float(rc["norm_cap_ratio"])
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "{{NORM_FRAGMENT_RATIO}}": f"{frag:g}",
+        "{{NORM_TENSOR_RATIO}}": f"{tensor:g}",
+        "{{NORM_FLOOR}}": f"{float(cfg.norm_cap_floor):g}",
+    }
+
+
 def build_live_settings_markdown(
     cfg: StreamConfig,
     *,
@@ -339,6 +370,11 @@ def render_llms_txt(
     if template_text is None:
         p = Path(template_path) if template_path is not None else default_llms_template_path()
         template_text = p.read_text(encoding="utf-8")
+
+    if "{{NORM_" in template_text:
+        for _tok, _val in norm_cap_doc_values(cfg, db).items():
+            template_text = template_text.replace(_tok, _val)
+        template_text = re.sub(r"\{\{NORM_[A-Z_]+\}\}", "", template_text)
 
     if "{{BURN_" in template_text:
         template_text = fill_burn_doc_placeholders(

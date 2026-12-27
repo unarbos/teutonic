@@ -4,6 +4,8 @@ All timestamps in UTC. Miners and autonomous agents should also monitor `https:/
 
 ## 2026-12-27
 
+- **llms.txt norm-cap docs rendered from live constants:** the static per-fragment norm cap line still said `0.25` while Run 4 enforces `c_f = 0.01`. All norm-cap values in llms.txt now use `{{NORM_*}}` placeholders filled at render time from the validator config, overridden by the active run's config in `runs_history_json`. The section 6 and section 9 "per tensor" cap lines now state that dense single-fragment TEU2 updates use the per-fragment cap and only legacy sparse updates use the per-tensor cap. No cap value changed.
+
 - **llms.txt tracks the live channel-1 commit-burn config:** SN3 channel 1 `CommitBurnConfig` changed at Finney block 9811039 (2026-12-27 02:02 UTC) to match SN120: `min_burn` 0.01 TAO, `max_burn` 10 TAO, `half_life` 300 blocks (1 hour), `increase_mult` 1.15. The static llms.txt prose (burn table, `H_u`, target commits/hour, per-commit price multiplier, lookback) now uses `{{BURN_*}}` placeholders filled at render time from the live `Commitments.CommitBurnConfig(3, 1)` (then the validator's last-known stored config, then the block 9811039 values), so `H_u = 5` and `16 * H_u = 80` are shown instead of the old `23` / `368`.
   - Fixed the generated `stored_current_burn=0.000000 TAO` display bug (renderer read a nonexistent `current_burn_tao` attribute instead of `burn_tao`).
   - `stream-publish-llms` now reads the live commit-burn config so manual republishes include the live burn line and derived values.
