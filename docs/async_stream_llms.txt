@@ -383,7 +383,7 @@ m1s:1:<64-char lowercase sha256 of the .teu file>:<object_key>
 
 Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream validator. Only successful extrinsics count. A commitment whose hotkey is not registered is ignored.
 
-**Burn pricing (channel 1), updated on chain at block 9811039 (2026-12-27 02:02 UTC) to match SN120:**
+**Burn pricing (channel 1), set flat at 0.08 TAO on chain at block 9814719 (2026-12-27 14:18 UTC):**
 
 | Parameter | Live value |
 |---|---|
@@ -392,8 +392,8 @@ Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream valid
 | `half_life` | {{BURN_HALF_LIFE}} |
 | `increase_mult` | {{BURN_MULT}} |
 
-- The price floats freely with demand and balances at roughly {{BURN_TARGET_RATE}} commits per hour across the subnet.
-- Each successful commitment burns the live price, then raises it: `price := min(max_burn, max(min_burn, price * {{BURN_MULT_X}}))`.
+- The channel-1 commit price is flat at 0.08 TAO. `min_burn` and `max_burn` are both 0.08 TAO, so the price does not float with demand.
+- Each successful commitment burns 0.08 TAO. The {{BURN_MULT_X}}x increase is clamped back to `max_burn`, and decay cannot fall below `min_burn`. `half_life` and `increase_mult` are unchanged, so pay half-life `H_u` stays {{BURN_H_U}} applied updates.
 - Between commitments the price decays exponentially toward `min_burn`: `price(b) = clamp(stored_burn * 2^(-(b - last_update_block) / half_life), min_burn, max_burn)`.
 - `max_burn` in the extrinsic is your slippage cap. The transaction fails if the live price is above it. The reference miner computes the live decayed price and sets `max_burn = min(max_burn_tao * 1e9, live_burn_rao * 1.25 + 10_000_000)`.
 
@@ -429,7 +429,7 @@ print("block", b, "live_price_tao", price / 1e9, "stored_tao", c["burn"] / 1e9, 
 
 - **Train on the latest head.** `base_head_seq` is not enforced, so a delta trained on an old head is still applied on top of the current head, where it can be useless or harmful and earn a negative delta.
 - **Do not submit stale or duplicate deltas.** Updates that undo progress or repeat earlier ones tend to score at or below zero, still cost the burn, and reduce your decayed score.
-- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. Committing quickly also raises the price for everyone, by {{BURN_MULT_X}}x per commit.
+- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. The commit price stays flat at 0.08 TAO.
 - **Mind timing.** Your update lands in about 10 seconds after you commit, and scoring follows within about 1 minute. Keep local training short, re-sync right before training, and commit immediately after encoding and uploading.
 - **Keep deltas within the norm cap.** Check `norm_capped_count` on your log lines. If it is above 0, your update was scaled down.
 - Use error feedback (section 6) to recover the information lost to top-16/int8 quantization.
@@ -477,7 +477,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 | `--seq-len` | 2048 | Training sequence length |
 | `--batch-size` | 1 | Sequences per step |
 | `--gradient-checkpointing` | off | Enable activation checkpointing |
-| `--max-burn-tao` | 1.0 | Skip the round if the live decayed price is above this; also caps `max_burn`. Default raised from 0.25 so the ~0.1-0.4 TAO prices expected under the SN120-matched burn config are not skipped |
+| `--max-burn-tao` | 1.0 | Skip the round if the live price is above this; also caps `max_burn`. The channel-1 commit price is flat at 0.08 TAO |
 | `--min-interval-seconds` | 300 | Minimum wall-clock seconds between commits (waited before syncing/training) |
 | `--min-hotkey-spacing-blocks` | 25 | Minimum chain blocks after your previous commit before starting the next round |
 | `--max-rounds` | unlimited | Stop after N committed rounds |
