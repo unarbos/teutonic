@@ -13,7 +13,7 @@ import torch
 
 from teutonic_m1.model.config import get_config
 from teutonic_m1.stream.master import (
-    StreamMasterModel,
+    FP32MasterState,
     load_safetensors_as_fp32,
 )
 from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
@@ -140,7 +140,7 @@ def _worker_main(
                 tokenizer_dir = Path(msg["tokenizer_dir"])
                 epoch = int(msg["epoch"])
                 prefix = str(msg["prefix"])
-                master = StreamMasterModel(
+                master = FP32MasterState(
                     model_config=model_cfg,
                     state=fp32_base,
                     source_checkpoint_dir=tokenizer_dir,
