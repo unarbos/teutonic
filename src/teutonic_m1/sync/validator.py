@@ -566,7 +566,7 @@ class SyncResidualValidator:
             }
 
             if self.site_pub is not None:
-                self.site_pub.publish_payload(payload)
+                self.site_pub.publish(payload)
             self._publish_latest_manifest(current_epoch, current_block)
             self._last_dashboard_ts = now
         except Exception as exc:
