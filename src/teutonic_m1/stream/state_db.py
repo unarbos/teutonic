@@ -391,10 +391,12 @@ class StreamStateDB:
                 raise
 
     def resolve_king_for_seq(self, seq: int) -> Optional[int]:
-        """Return the latest crowned king K < seq (or last reset/genesis if none crowned yet).
+        """Return the fixed comparison model K_seq for update seq (llms.txt section 9).
 
-        Resolving directly against the latest crowned king < seq lets all GPUs score
-        unscored heads in parallel instead of serializing behind seq - 1.
+        K_{seq} = seq-1 if seq-1 was crowned on its first batch, else K_{seq-1}.
+        Returns None while seq-1 has no crown verdict yet, so seq's batch 0 waits for
+        it (seconds). Resolving against an older crowned king would let seq's delta
+        include seq-1's gain and double-pay it (bug report from khersd, 2026-12-27).
         """
         s = int(seq)
         if s <= 0:
@@ -407,11 +409,13 @@ class StreamStateDB:
             last_reset = int(reset_row["seq"]) if reset_row is not None else 0
             if s == last_reset + 1:
                 return last_reset
-            row = self._conn.execute(
-                "SELECT seq FROM stream_scores WHERE seq > ? AND seq < ? AND crowned = 1 ORDER BY seq DESC LIMIT 1",
-                (last_reset, s),
+            prev = self._conn.execute(
+                "SELECT king_seq, crowned FROM stream_scores WHERE seq = ?",
+                (s - 1,),
             ).fetchone()
-            return int(row["seq"]) if row is not None else last_reset
+            if prev is None or prev["king_seq"] is None or prev["crowned"] is None:
+                return None
+            return (s - 1) if int(prev["crowned"]) else int(prev["king_seq"])
 
     def get_current_king_seq(self) -> int:
         """Return the current stream-level king seq (genesis/last_reset if no crowned update after it)."""
