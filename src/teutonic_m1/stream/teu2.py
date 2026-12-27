@@ -118,9 +118,17 @@ def _chunk_bitmap_popcounts(
         out = np.empty(n_chunks, dtype=np.int32)
         if full_chunks > 0:
             mat = bitmap[: full_chunks * bpc].reshape(full_chunks, bpc)
-            out[:full_chunks] = _POPCOUNT_LUT[mat].sum(axis=1, dtype=np.int32)
+            if hasattr(np, "bitwise_count"):
+                # Same integer popcount as the LUT, without materializing a LUT gather.
+                out[:full_chunks] = np.bitwise_count(mat).sum(axis=1, dtype=np.int32)
+            else:
+                out[:full_chunks] = _POPCOUNT_LUT[mat].sum(axis=1, dtype=np.int32)
         if rem > 0:
-            out[-1] = int(_POPCOUNT_LUT[bitmap[full_chunks * bpc :]].sum(dtype=np.int64))
+            tail = bitmap[full_chunks * bpc :]
+            if hasattr(np, "bitwise_count"):
+                out[-1] = int(np.bitwise_count(tail).sum(dtype=np.int64))
+            else:
+                out[-1] = int(_POPCOUNT_LUT[tail].sum(dtype=np.int64))
         return out
     bits = np.unpackbits(bitmap, bitorder="little")[:numel]
     out = np.empty(n_chunks, dtype=np.int32)
@@ -365,6 +373,124 @@ def _decompress_into_stream(
     return total_out
 
 
+# Optional shared decompressed-payload cache (tmpfs). Enabled only when
+# TEUTONIC_TEU2_DECOMP_CACHE names a directory. The cached bytes are exactly the
+# output of _decompress_into_stream for that file identity (path, inode, size, mtime),
+# so readers see identical payloads; an flock makes concurrent workers decompress once.
+_DECOMP_CACHE_MAX_BYTES = 96 * 1024**3
+
+
+def _decomp_cache_path(file_path: Path) -> Optional[Path]:
+    root = os.environ.get("TEUTONIC_TEU2_DECOMP_CACHE", "").strip()
+    if not root:
+        return None
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None
+    key = hashlib.sha256(
+        f"{file_path.resolve()}|{st.st_dev}|{st.st_ino}|{st.st_size}|{st.st_mtime_ns}".encode()
+    ).hexdigest()[:32]
+    return Path(root) / f"{key}.teu2raw"
+
+
+def prune_decompressed_teu2_cache(keep_paths: Optional[list] = None) -> None:
+    """Drop cached decompressed payloads (all, or those not belonging to keep_paths)."""
+    root = os.environ.get("TEUTONIC_TEU2_DECOMP_CACHE", "").strip()
+    if not root or not Path(root).is_dir():
+        return
+    keep: Optional[set] = None
+    if keep_paths is not None:
+        keep = set()
+        for kp in keep_paths:
+            cp = _decomp_cache_path(Path(kp))
+            if cp is not None:
+                keep.add(cp.name)
+    for f in Path(root).glob("*.teu2raw"):
+        if keep is None or f.name not in keep:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    if keep is None:
+        # Epoch end: workers are idle, so stale lock and partial temp files can go too.
+        for pattern in ("*.lock", "*.tmp*"):
+            for f in Path(root).glob(pattern):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+
+
+def _prune_decomp_cache_by_size(root: Path) -> None:
+    files = []
+    total = 0
+    for f in root.glob("*.teu2raw"):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        files.append((st.st_mtime, st.st_size, f))
+        total += st.st_size
+    files.sort()
+    while files and total > _DECOMP_CACHE_MAX_BYTES:
+        _, sz, f = files.pop(0)
+        try:
+            f.unlink()
+            total -= sz
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _open_cached_decompressed(
+    file_path: Path,
+    cached: Path,
+    max_update_bytes: int,
+    max_decompressed_bytes: Optional[int],
+) -> Iterator[Union[mmap.mmap, bytes]]:
+    import fcntl
+
+    root = cached.parent
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = cached.with_suffix(".lock")
+    with open(lock_path, "a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            if not cached.is_file():
+                tmp = cached.with_suffix(f".tmp{os.getpid()}")
+                try:
+                    with open(tmp, "wb") as out:
+                        _decompress_into_stream(
+                            file_path,
+                            out,
+                            max_update_bytes=max_update_bytes,
+                            max_decompressed_bytes=max_decompressed_bytes,
+                        )
+                    os.replace(tmp, cached)
+                except BaseException:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+                _prune_decomp_cache_by_size(root)
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    if cached.stat().st_size == 0:
+        yield b""
+        return
+    with open(cached, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            yield mm
+        finally:
+            try:
+                mm.close()
+            except BufferError:
+                pass
+
+
 @contextlib.contextmanager
 def _open_decompressed_teu2(
     path: Union[str, Path],
@@ -378,6 +504,11 @@ def _open_decompressed_teu2(
     decompressed payloads in heap memory (Section 2b).
     """
     file_path = Path(path)
+    cached = _decomp_cache_path(file_path)
+    if cached is not None:
+        with _open_cached_decompressed(file_path, cached, max_update_bytes, max_decompressed_bytes) as raw:
+            yield raw
+        return
     with tempfile.TemporaryFile() as tmp:
         total_out = _decompress_into_stream(
             file_path,
@@ -968,6 +1099,7 @@ def _apply_section_inplace(
     *,
     return_delta_sq: bool = False,
     return_patch: bool = False,
+    fast_cache_key: Optional[tuple] = None,
 ) -> tuple[bool, float, Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
     """Apply one section in bounded chunks (IEEE fp32, applying every entry including zeros)."""
     n = sec.n_entries
@@ -1100,6 +1232,22 @@ def _apply_section_inplace(
             assert patch_new is not None
             patch_new[:] = flat.detach().cpu().numpy()
     elif sec.index_mode == TEU2_INDEX_CHUNK_BITMAP:
+        if (
+            fast_cache_key is not None
+            and not is_cpu
+            and not return_patch
+            and not return_delta_sq
+            and sec.dtype == TEU2_DTYPE_INT4_BLOCK
+            and (sec.scale_block & 7) == 0
+            and numel <= np.iinfo(np.int32).max
+        ):
+            secs = _FAST_DELTA_CACHE["sections"]
+            cached = secs.get(sec.tensor_id)
+            if cached is None:
+                cached = _decode_chunk_bitmap_section_cuda(raw, sec, numel, tensor.device)
+                secs[sec.tensor_id] = cached
+            _apply_cached_delta_cuda(flat, cached[0], cached[1], t_scale)
+            return True, 0.0, None
         sb = sec.scale_block
         n_chunks = sec.n_scales
         scales = np.frombuffer(raw, dtype="<f4", count=n_chunks, offset=sec.scales_offset)
@@ -1242,6 +1390,98 @@ def _apply_section_inplace(
     return True, delta_sq, patch_tuple
 
 
+
+# Per-process cache of decoded chunk-bitmap deltas (GPU tensors), used only by the
+# sync eval fast path. Holds at most one TEU2 file at a time (bounded memory).
+_FAST_DELTA_CACHE: dict[str, Any] = {"key": None, "sections": {}}
+
+
+def clear_fast_delta_cache() -> None:
+    _FAST_DELTA_CACHE["key"] = None
+    _FAST_DELTA_CACHE["sections"] = {}
+
+
+def _fast_cache_key(path: Union[str, Path]) -> Optional[tuple]:
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return (str(Path(path).resolve()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _decode_chunk_bitmap_section_cuda(
+    raw: Union[bytes, bytearray, memoryview, mmap.mmap],
+    sec: _TEU2SectionSlice,
+    numel: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode one chunk-bitmap/int4 section to (indices int32, unscaled fp32 values) on GPU.
+
+    Reproduces the CPU decode of _apply_section_inplace exactly: same chunk order,
+    same popcount-repeated scales, same fp32 products.
+    """
+    sb = sec.scale_block
+    n_chunks = sec.n_scales
+    scales = np.frombuffer(raw, dtype="<f4", count=n_chunks, offset=sec.scales_offset)
+    bitmap_bytes = (numel + 7) // 8
+    bm = np.frombuffer(raw, dtype=np.uint8, count=bitmap_bytes, offset=sec.indices_offset)
+    pops = _chunk_bitmap_popcounts(bm, numel, sb)
+    n = sec.n_entries
+    idx_out = torch.empty(n, dtype=torch.int32, device=device)
+    val_out = torch.empty(n, dtype=torch.float32, device=device)
+    shifts = torch.arange(8, device=device, dtype=torch.uint8)
+    bpc = sb // 8
+    chunk_batch = 1024 if sb >= 1024 else max(1, _SECTION_CHUNK_ELEMS // max(1, sb))
+    val_pos = 0
+    for c0 in range(0, n_chunks, chunk_batch):
+        c1 = min(n_chunks, c0 + chunk_batch)
+        bp = pops[c0:c1]
+        cnt = int(bp.sum(dtype=np.int64))
+        if cnt == 0:
+            continue
+        elem_start = c0 * sb
+        elem_end = min(numel, c1 * sb)
+        b0 = c0 * bpc
+        b1 = min(bitmap_bytes, c1 * bpc) if elem_end < numel else bitmap_bytes
+        g = torch.from_numpy(np.array(bm[b0:b1], dtype=np.uint8, copy=True)).to(device)
+        bits = ((g[:, None] >> shifts) & 1).reshape(-1)[: elem_end - elem_start]
+        local_pos = torch.nonzero(bits).view(-1)
+        if local_pos.numel() != cnt:
+            raise TEUValidationError("chunk bitmap popcount mismatch during fast decode")
+        p_end = val_pos + cnt
+        idx_out[val_pos:p_end] = (local_pos + elem_start).to(torch.int32)
+        q = _decode_int4_nibbles(raw, sec.values_offset, val_pos, cnt)
+        sc_rep = np.repeat(scales[c0:c1], bp)
+        raw_val = (q.astype(np.float32) * sc_rep).astype(np.float32)
+        val_out[val_pos:p_end] = torch.from_numpy(raw_val).to(device)
+        val_pos = p_end
+    if val_pos != n:
+        raise TEUValidationError("chunk bitmap entry count mismatch during fast decode")
+    return idx_out, val_out
+
+
+def _apply_cached_delta_cuda(
+    flat: torch.Tensor,
+    idx: torch.Tensor,
+    raw_val: torch.Tensor,
+    t_scale: np.float32,
+) -> None:
+    n = idx.numel()
+    step = _SECTION_CHUNK_ELEMS
+    has_t_scale = t_scale != np.float32(1.0)
+    for s in range(0, n, step):
+        e = min(n, s + step)
+        pos = idx[s:e].long()
+        v = raw_val[s:e]
+        if has_t_scale:
+            v = torch.from_numpy((v.cpu().numpy() * t_scale).astype(np.float32)).to(flat.device)
+        old_t = flat[pos]
+        if old_t.dtype == torch.bfloat16:
+            new_t = (old_t.float() + v).to(torch.bfloat16)
+        else:
+            new_t = old_t + v
+        flat[pos] = new_t
+
 def apply_teu2_to_state(
     path: Union[str, Path],
     state_dict: Mapping[str, torch.Tensor],
@@ -1255,6 +1495,7 @@ def apply_teu2_to_state(
     max_decompressed_bytes: Optional[int] = None,
     max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
     max_workers: int = 8,
+    fast_cache: bool = False,
 ) -> int:
     """Apply a validated TEU2 update in-place to an fp32 state_dict deterministically.
 
@@ -1263,6 +1504,12 @@ def apply_teu2_to_state(
     Returns:
         Number of modified tensors (sections applied).
     """
+    fast_key: Optional[tuple] = None
+    if fast_cache:
+        fast_key = _fast_cache_key(path)
+        if fast_key is not None and _FAST_DELTA_CACHE["key"] != fast_key:
+            clear_fast_delta_cache()
+            _FAST_DELTA_CACHE["key"] = fast_key
     with _open_decompressed_teu2(
         path,
         max_update_bytes=max_update_bytes,
@@ -1308,7 +1555,7 @@ def apply_teu2_to_state(
             sec, name, numel, ten, sc = item
             with torch.no_grad():
                 mod, dsq, p = _apply_section_inplace(
-                    raw, sec, numel, ten, sc, return_delta_sq=want_dsq, return_patch=want_patch
+                    raw, sec, numel, ten, sc, return_delta_sq=want_dsq, return_patch=want_patch, fast_cache_key=fast_key
                 )
             return name, mod, dsq, p
 

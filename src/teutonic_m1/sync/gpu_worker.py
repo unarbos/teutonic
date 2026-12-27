@@ -17,7 +17,7 @@ from teutonic_m1.stream.master import (
     load_safetensors_as_fp32,
 )
 from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
-from teutonic_m1.stream.teu2 import apply_teu2_to_state
+from teutonic_m1.stream.teu2 import apply_teu2_to_state, clear_fast_delta_cache
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,7 @@ def _worker_main(
                     model_cfg,
                     global_scale=alpha,
                     max_workers=4,
+                    fast_cache=True,
                 )
                 mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
                 res_q.put(
@@ -128,6 +129,7 @@ def _worker_main(
                     model_cfg,
                     global_scale=alpha,
                     max_workers=4,
+                    fast_cache=True,
                 )
                 res_q.put(
                     {
@@ -140,6 +142,8 @@ def _worker_main(
                     }
                 )
             elif op == "save_checkpoint":
+                clear_fast_delta_cache()
+                torch.cuda.empty_cache()
                 out_dir = Path(msg["out_dir"])
                 tokenizer_dir = Path(msg["tokenizer_dir"])
                 epoch = int(msg["epoch"])
@@ -168,6 +172,7 @@ def _worker_main(
                     }
                 )
             elif op == "reload_base":
+                clear_fast_delta_cache()
                 new_dir = str(msg["checkpoint_dir"])
                 del fp32_base
                 torch.cuda.empty_cache()
@@ -299,15 +304,38 @@ class SyncGpuPool:
         """
         seqs_list = list(seqs)
         results: list[Optional[tuple[Any, dict[str, Any]]]] = [None] * len(trials)
-        pending_idx = 0
+        # Static assignment that keeps each submission's trials together on one GPU
+        # so that worker's decoded-delta cache is reused across alphas.
+        gpu_queues: dict[int, list[int]] = {g: [] for g in range(self.num_gpus)}
+        path_order: dict[str, int] = {}
+        for path, _alpha, _tag in trials:
+            path_order.setdefault(str(path), len(path_order))
+        if len(path_order) <= 1:
+            # One submission (line search): spread its alphas across all GPUs. Every
+            # trial is the same file, so each GPU still reuses its decoded delta.
+            for i in range(len(trials)):
+                gpu_queues[i % self.num_gpus].append(i)
+        else:
+            # Several submissions (screening): give each submission to one GPU so all
+            # of its alphas reuse that worker's decoded delta, whatever the count.
+            for i, (path, _alpha, _tag) in enumerate(trials):
+                gpu_queues[path_order[str(path)] % self.num_gpus].append(i)
+            for g in gpu_queues:
+                gpu_queues[g].sort(key=lambda i: path_order[str(trials[i][0])])
+        gpu_pos: dict[int, int] = {g: 0 for g in range(self.num_gpus)}
         in_flight: dict[int, tuple[int, Any, int]] = {}
         first_error: Optional[RuntimeError] = None
 
-        while (pending_idx < len(trials) and first_error is None) or in_flight:
+        def _remaining() -> bool:
+            return any(gpu_pos[g] < len(gpu_queues[g]) for g in range(self.num_gpus))
+
+        while (_remaining() and first_error is None) or in_flight:
             # Dispatch to idle GPUs (stop dispatching if any trial failed)
             if first_error is None:
                 for gid in range(self.num_gpus):
-                    if gid not in in_flight and pending_idx < len(trials):
+                    if gid not in in_flight and gpu_pos[gid] < len(gpu_queues[gid]):
+                        pending_idx = gpu_queues[gid][gpu_pos[gid]]
+                        gpu_pos[gid] += 1
                         path, alpha, tag = trials[pending_idx]
                         req_id = self._next_id()
                         self._cmd_qs[gid].put(
@@ -320,7 +348,6 @@ class SyncGpuPool:
                             }
                         )
                         in_flight[gid] = (pending_idx, tag, req_id)
-                        pending_idx += 1
 
             # Poll any finished GPU (always drain in_flight even after error)
             progressed = False

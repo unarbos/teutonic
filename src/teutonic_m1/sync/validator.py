@@ -54,7 +54,7 @@ from teutonic_m1.stream.r2_stream import (
 )
 
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
-from teutonic_m1.stream.teu2 import validate_teu2_sparse_full_model
+from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache, validate_teu2_sparse_full_model
 from teutonic_m1.sync.gpu_worker import SyncGpuPool
 from teutonic_m1.sync.state_db import SyncStateDB, compute_credit, utc_now_iso
 
@@ -826,9 +826,11 @@ class SyncResidualValidator:
             }
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
 
+            # Alpha-major order: with one submission per GPU, each GPU screens all
+            # SCREEN_ALPHAS of the same file, so the decoded delta is reused.
             screen_trials = []
-            for idx, s in enumerate(dedup_valid):
-                for a in SCREEN_ALPHAS:
+            for a in SCREEN_ALPHAS:
+                for idx, s in enumerate(dedup_valid):
                     screen_trials.append((str(s["local_path"]), float(a), (idx, float(a))))
             screen_results = self.gpu_pool.eval_trials_parallel(screen_trials, seqs_a)
 
@@ -1029,6 +1031,7 @@ class SyncResidualValidator:
             lp = s.get("local_path")
             if lp:
                 Path(lp).unlink(missing_ok=True)
+        prune_decompressed_teu2_cache()
 
         now_iso = utc_now_iso()
         self.db.update_epoch(
