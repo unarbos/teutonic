@@ -695,6 +695,26 @@ class StreamStateDB:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def reset_orphaned_downloading_commitments(self) -> int:
+        """Startup recovery: a restart kills in-flight downloads, so return them to pending.
+
+        Prefetch only picks up 'pending' rows while apply waits on the earliest unapplied
+        row, so a commitment left in 'downloading' by a restart would stall the queue.
+        """
+        now = _utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE stream_commitments
+                SET status = 'pending',
+                    staged_path = NULL,
+                    updated_at_utc = ?
+                WHERE status = 'downloading'
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
+
     def requeue_missing_staged_commitment(
         self, block_number: int, extrinsic_index: int
     ) -> None:

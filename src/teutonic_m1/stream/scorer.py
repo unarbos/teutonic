@@ -574,12 +574,19 @@ class StreamScorerWorker:
         scales_hex = entry.get("tensor_scales_hex") or {}
         need_patch = (not snap) and (want_patch or (store_in_cache and self._max_patch_cache > 0))
         patch_out: Optional[dict[str, tuple[Any, np.ndarray, np.ndarray]]] = {} if need_patch else None
+        t_apply = time.monotonic()
         _, new_hash = self.master.apply_update(
             teu_path,
             update_sha,
             recorded_tensor_scales_hex=scales_hex,
             checkpoint_snap=snap,
             patch_out=patch_out,
+        )
+        logger.info(
+            "[scorer gpu=%d] replayed seq=%d in %.1fs",
+            self.gpu_id,
+            seq,
+            time.monotonic() - t_apply,
         )
         if new_hash != expected_hash:
             raise HashChainError(
@@ -595,6 +602,14 @@ class StreamScorerWorker:
                 )
             )
         return patch_out if want_patch else None
+
+    def _preseek_idle_master(self) -> None:
+        try:
+            king = int(self.db.get_current_king_seq())
+            if self.master is not None and self.master.head_seq < king:
+                self._seek_master_to(king, build_patch=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[scorer gpu=%d] idle pre-seek failed: %s", self.gpu_id, exc)
 
     def _seek_master_to(self, target_seq: int, *, build_patch: bool = True) -> None:
         """Move self.master bit-for-bit to head_{target_seq} (forward or backward)."""
@@ -651,6 +666,24 @@ class StreamScorerWorker:
                 self.master = self._init_master(device=self._master_device, max_seq=target_seq)
                 if self.master.head_seq == target_seq:
                     return
+            # Jump ahead to the latest completed local checkpoint when it lies between the
+            # master and the target, instead of replaying every update since the reset.
+            ckpt_seq = self.db.get_meta_int("last_checkpoint_seq", 0)
+            if self.master.head_seq < ckpt_seq <= target_seq:
+                ckpt_dir = self.db.get_meta("last_checkpoint_local_dir") or str(
+                    self.cfg.checkpoints_dir / f"seq_{ckpt_seq:08d}"
+                )
+                if self.db.get_update(ckpt_seq) is not None and Path(ckpt_dir).is_dir():
+                    logger.info(
+                        "[scorer gpu=%d] Loading checkpoint seq=%d to reach seq=%d (from %d)",
+                        self.gpu_id,
+                        ckpt_seq,
+                        target_seq,
+                        self.master.head_seq,
+                    )
+                    self._reload_master_from_checkpoint(target_seq)
+                    if self.master.head_seq == target_seq:
+                        return
             inter = self.db.list_updates(after_seq=self.master.head_seq, up_to_seq=target_seq)
             start_seq = self.master.head_seq
             start_hash = self.master.head_hash
@@ -738,6 +771,12 @@ class StreamScorerWorker:
             target_seq,
             self.master.head_seq,
         )
+        self._reload_master_from_checkpoint(target_seq)
+        if self.master.head_seq < target_seq:
+            self._seek_master_to(target_seq, build_patch=build_patch)
+
+    def _reload_master_from_checkpoint(self, target_seq: int) -> None:
+        # Drop the live master and reload the nearest local checkpoint <= target_seq.
         self._patch_cache.clear()
         self._patch_cache_bytes.clear()
         self._patch_cache_total_bytes = 0
@@ -751,8 +790,6 @@ class StreamScorerWorker:
         if str(self._master_device).startswith("cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()
         self.master = self._init_master(device=self._master_device, max_seq=target_seq)
-        if self.master.head_seq < target_seq:
-            self._seek_master_to(target_seq, build_patch=build_patch)
 
     def _publish_logs(self, batch_rec: dict[str, Any]) -> None:
         """Persist scores.jsonl (aggregated) and score_batches.jsonl (append-only) and push to R2."""
@@ -986,6 +1023,7 @@ class StreamScorerWorker:
                     max_block_number=self._max_ready_block(),
                 )
                 if claimed is None:
+                    self._preseek_idle_master()
                     self.db.update_scorer_heartbeat(
                         self.gpu_id,
                         current_seq=max(self.master.head_seq, self.last_scored_seq),

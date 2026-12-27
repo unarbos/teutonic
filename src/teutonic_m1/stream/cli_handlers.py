@@ -793,6 +793,9 @@ def handle_validator_stream_cmd(
                 if db.get_meta("active_run_id"):
                     cfg.active_run_id = str(db.get_meta("active_run_id"))
                 master = recover_master_state(cfg, db, device="cpu")
+                requeued = db.reset_orphaned_downloading_commitments()
+                if requeued:
+                    logger.info("Startup: reset %d orphaned downloading commitment(s) to pending", requeued)
                 if llms_pub is not None:
                     try:
                         now_blk_init = int(chain_client.current_block())

@@ -1279,14 +1279,11 @@ def apply_teu2_to_state(
                     scales_map[int(idx)] = np.float32(val)
 
         work: list[tuple[_TEU2SectionSlice, str, int, torch.Tensor, np.float32]] = []
-        all_cpu = True
         for sec in sections:
             name, _, numel = specs[sec.tensor_id]
             tensor = state_dict[name]
             if tensor.dtype != torch.float32:
                 raise TypeError(f"Target tensor {name!r} must be float32, got {tensor.dtype}")
-            if tensor.device.type != "cpu":
-                all_cpu = False
             t_scale = scales_map.get(sec.tensor_id, np.float32(1.0))
             work.append((sec, name, numel, tensor, t_scale))
 
@@ -1305,7 +1302,9 @@ def apply_teu2_to_state(
             )
             return name, mod, dsq, p
 
-        workers = min(max(1, int(max_workers)), len(work)) if (all_cpu and len(work) > 1) else 1
+        # Sections touch disjoint tensors, so GPU-resident masters (scorers) parallelize too:
+        # bitmap decoding (flatnonzero) releases the GIL and dominates replay time.
+        workers = min(max(1, int(max_workers)), len(work)) if len(work) > 1 else 1
         if workers > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 results = list(pool.map(_do_one, work))
