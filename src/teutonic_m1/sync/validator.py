@@ -301,7 +301,7 @@ class SyncResidualValidator:
             return
         try:
             mg = self.chain.fetch_metagraph(force=force)
-            hotkeys_by_uid = {int(uid): str(hk) for uid, hk in mg.uid_to_hotkey.items()}
+            hotkeys_by_uid = {int(uid): str(hk) for uid, hk in mg.hotkeys.items()}
             manifest = self.r2_pub.publish_presigned_manifest(
                 hotkeys_by_uid,
                 slots_per_uid=DEFAULT_PRESIGNED_SLOTS_PER_UID,
