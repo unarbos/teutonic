@@ -999,3 +999,126 @@ class SyncResidualValidator:
         final_bpb_b = _compute_bpb(L_B, seqs_b, self.tokenizer)
 
         if accepted_count > 0:
+            self._eval_status = {"phase": "publishing_checkpoint", "epoch": epoch_id}
+            self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+            ckpt_prefix = f"checkpoints/{RUN_ID}/epoch_{epoch_id:04d}"
+            ckpt_dir = self.checkpoints_dir / f"epoch_{epoch_id:04d}"
+            self.gpu_pool.save_checkpoint(
+                ckpt_dir,
+                tokenizer_dir=self.genesis_dir,
+                epoch=epoch_id,
+                prefix=ckpt_prefix,
+            )
+            ckpt_sha = self._upload_checkpoint_dir(ckpt_dir, ckpt_prefix)
+            next_base_prefix = ckpt_prefix
+            next_base_local = str(ckpt_dir)
+            self._prune_old_local_checkpoints(keep_last=2)
+        else:
+            ckpt_prefix = str(ep["base_checkpoint_prefix"])
+            ckpt_sha = GENESIS_CHECKPOINT_SHA256 if epoch_id == 0 else str(ep.get("merged_checkpoint_sha256") or "")
+            next_base_prefix = str(ep["base_checkpoint_prefix"])
+            next_base_local = str(ep["base_checkpoint_local_dir"])
+
+        for s in all_subs:
+            lp = s.get("local_path")
+            if lp:
+                Path(lp).unlink(missing_ok=True)
+
+        now_iso = utc_now_iso()
+        self.db.update_epoch(
+            epoch_id,
+            status="published",
+            merged_checkpoint_prefix=ckpt_prefix,
+            merged_checkpoint_sha256=ckpt_sha,
+            merged_checkpoint_local_dir=next_base_local,
+            baseline_loss_a=L_A0,
+            baseline_loss_b=L_B0,
+            baseline_bpb_b=bpb_B0,
+            final_loss_a=L_A,
+            final_loss_b=L_B,
+            final_bpb_b=final_bpb_b,
+            eval_seqs_a=DEFAULT_EVAL_SEQS,
+            eval_seqs_b=DEFAULT_EVAL_SEQS,
+            eval_tokens_b=tokens_b,
+            total_submissions=len(all_subs),
+            valid_submissions=len(dedup_valid),
+            accepted_submissions=accepted_count,
+            evaluated_at_utc=now_iso,
+            published_at_utc=now_iso,
+        )
+
+        ep_final = self.db.get_epoch(epoch_id)
+        if self.r2_pub.public_store is not None and ep_final is not None:
+            self.r2_pub.publish_json(f"sync/{RUN_ID}/epochs/epoch_{epoch_id:04d}.json", ep_final)
+        self._publish_epochs_jsonl()
+
+        now_block = int(self.chain.current_block())
+        next_ep = self.db.open_epoch(
+            epoch=epoch_id + 1,
+            open_block=now_block,
+            close_block=now_block + self.submission_window_blocks,
+            base_checkpoint_prefix=next_base_prefix,
+            base_checkpoint_local_dir=next_base_local,
+        )
+        self.db.set_meta("last_scanned_block", str(now_block - 1))
+        self._eval_status = {"phase": "open", "epoch": epoch_id + 1}
+
+        logger.warning(
+            "Epoch %d PUBLISHED (L_B: %.5f -> %.5f, accepted=%d/%d). Opened Epoch %d [%d..%d]",
+            epoch_id,
+            L_B0,
+            L_B,
+            accepted_count,
+            len(dedup_valid),
+            next_ep["epoch"],
+            next_ep["open_block"],
+            next_ep["close_block"],
+        )
+
+        self._publish_dashboard(next_ep, now_block, force=True)
+        self._maybe_submit_weights(now_block, force=True)
+        return next_ep
+
+    def run_forever(self) -> None:
+        ep = self._ensure_epoch_initialized()
+        start_blk = int(self.db.get_meta("run_start_block") or ep["open_block"])
+        start_time = str(self.db.get_meta("run_start_time") or ep["opened_at_utc"])
+        self._publish_runs_index(start_blk, start_time)
+        self._refresh_presigned(force=True)
+
+        self.gpu_pool = SyncGpuPool(
+            self.scale,
+            ep["base_checkpoint_local_dir"],
+            num_gpus=self.num_gpus,
+        )
+        self.gpu_pool.start()
+        self._eval_status = {"phase": "open", "epoch": int(ep["epoch"])}
+
+        now_block = int(self.chain.current_block())
+        self._publish_epochs_jsonl()
+        self._publish_dashboard(ep, now_block, force=True)
+        self._maybe_submit_weights(now_block, force=True)
+
+        try:
+            while True:
+                try:
+                    ep = self.db.get_latest_epoch()
+                    assert ep is not None
+                    now_block = int(self.chain.current_block())
+                    self._refresh_presigned(force=False)
+                    self._scan_and_stage_commits(ep, now_block)
+
+                    if ep["status"] == "open" and now_block >= int(ep["close_block"]) + 1:
+                        ep = self._evaluate_and_close_epoch(ep, now_block)
+                    else:
+                        self._publish_dashboard(ep, now_block, force=False)
+                        self._maybe_submit_weights(now_block, force=False)
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    logger.exception("Sync validator loop error: %s", exc)
+                time.sleep(6.0)
+        finally:
+            if self.gpu_pool is not None:
+                self.gpu_pool.stop()
+            self.db.close()
