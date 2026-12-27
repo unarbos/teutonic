@@ -103,7 +103,7 @@ Hardware: runs on a single 8×80GB+ GPU node (uses `accelerate` multi-GPU dispat
 4. Encode the delta as a `.teu` file: `teutonic-miner stream-encode`. Default format is **TEU2** (variable-size zstd-compressed sparse/dense update up to `max_update_bytes = 3840 MiB = 4,026,531,840` bytes). Legacy **TEU1** (fixed 376,140,288 bytes) is still accepted.
 5. Decrypt your UID's presigned PUT slots from `stream/presigned/manifest.json` with your Ed25519 hotkey, then HTTP PUT the `.teu`.
 6. Have the **coldkey that owns your hotkey** sign `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with the payload `m1s:1:<sha256>:<object_key>`. This burns the current channel-1 commit price.
-7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update against the current **king** `K_i` (best model seen so far): beating `K_i` on batch 0 crowns you as the new king, and credit is `max(0, mean_delta - 2 * SE)`, decaying with half-life `H_u = 23` applied updates. Weights are integrated over each SN3 tempo (block-weighted average share) and submitted ~15 blocks before the tempo closes.
+7. The validator applies updates serially in `(block, extrinsic_index)` order, with a per-tensor norm cap. It scores each update against the current **king** `K_i` (best model seen so far): beating `K_i` on batch 0 crowns you as the new king, and credit is `max(0, mean_delta - 2 * SE)`, decaying with half-life `H_u = {{BURN_H_U}}` applied updates. Weights are integrated over each SN3 tempo (block-weighted average share) and submitted ~15 blocks before the tempo closes.
 
 ## 0b. Miner checklist: produce, size, upload, commit (TEU1 and TEU2)
 
@@ -129,7 +129,7 @@ This is the short path for an agent. Details and the exact byte layouts are in t
 - TEU2 zstd rules: exactly one frame, no dictionary, window `<= 128 MiB`, no trailing bytes or extra frames.
 - TEU2 rejects NaN/Inf values, duplicate or unsorted indices, indices out of range, unknown tensor ids, and negative or -0.0 int8 scales.
 - **Budget raised 10x (2026-12-26):** `max_update_bytes` went from 402,653,184 bytes (384 MiB) to **4,026,531,840 bytes (3840 MiB)**, so one update can carry about 10x more of your training delta. Using the full budget is optional; smaller files are fine.
-- **Sync bandwidth:** at the 23 updates/hour target, a follower syncing full-size 3840 MiB updates downloads about 86 GB/hour (~190 Mbit/s). Download updates and checkpoints from `https://data.teutonic.ai/` (Cloudflare cached); the r2.dev URL is only a fallback. Make sure you have at least ~4 GiB free disk per staged update and enough RAM/disk for the decompressed payload (up to 16,106,127,360 bytes).
+- **Sync bandwidth:** at the {{BURN_TARGET_RATE}} updates/hour target, a follower syncing full-size 3840 MiB updates downloads about 86 GB/hour (~190 Mbit/s). Download updates and checkpoints from `https://data.teutonic.ai/` (Cloudflare cached); the r2.dev URL is only a fallback. Make sure you have at least ~4 GiB free disk per staged update and enough RAM/disk for the decompressed payload (up to 16,106,127,360 bytes).
 - Upload limit: the presigned manifest `max_bytes` is 4,026,531,840, which fits both TEU1 (376,140,288) and any TEU2 file within budget.
 - **Norm cap (both formats):** per tensor, `cap = 1e-2 * max(||W_t||_2, 1.0)`. A larger decoded tensor delta is scaled down to the cap, recorded in `tensor_scales_hex`, and still applied and scored.
 
@@ -137,7 +137,7 @@ This is the short path for an agent. Details and the exact byte layouts are in t
 
 **5. Commit (section 8).** The owning **coldkey** signs `Commitments.set_commitment_to` on `netuid=3, mecid=0, channel=1` with payload `m1s:1:<sha256 of the uploaded bytes>:<object_key>`. Read the live decayed burn price first. Respect the 25-block per-hotkey spacing rule.
 
-**6. Scoring and pay (section 9).** Each update `i` is compared against the current **king** `K_i` (best model seen so far): `delta_i = loss(K_i) - loss(head_i)` on seeded public eval tokens. Beating `K_i` on batch 0 crowns `head_i` as `K_{i+1}`. Credit is `max(0, mean_delta_i - 2 * SE_i)`, and decayed score is `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)` with `H_u = 23` applied updates (live value at `stream.pay_half_life_updates`). Instantaneous share `p(b)` is `max(S_m, 0)` normalized (or 100% burn UID 0 if none positive); the validator integrates `p(b)` over every block of the SN3 tempo and submits the block-weighted average share ~15 blocks before the tempo closes (live accumulator at `stream/weights_window.json`).
+**6. Scoring and pay (section 9).** Each update `i` is compared against the current **king** `K_i` (best model seen so far): `delta_i = loss(K_i) - loss(head_i)` on seeded public eval tokens. Beating `K_i` on batch 0 crowns `head_i` as `K_{i+1}`. Credit is `max(0, mean_delta_i - 2 * SE_i)`, and decayed score is `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)` with `H_u = {{BURN_H_U}}` applied updates (live value at `stream.pay_half_life_updates`). Instantaneous share `p(b)` is `max(S_m, 0)` normalized (or 100% burn UID 0 if none positive); the validator integrates `p(b)` over every block of the SN3 tempo and submits the block-weighted average share ~15 blocks before the tempo closes (live accumulator at `stream/weights_window.json`).
 
 <!-- BEGIN GENERATED LIVE SETTINGS -->
 ## Live settings (auto-generated from validator config)
@@ -383,17 +383,17 @@ m1s:1:<64-char lowercase sha256 of the .teu file>:<object_key>
 
 Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream validator. Only successful extrinsics count. A commitment whose hotkey is not registered is ignored.
 
-**Burn pricing (channel 1), updated on chain on 2026-12-26:**
+**Burn pricing (channel 1), updated on chain at block 9811039 (2026-12-27 02:02 UTC) to match SN120:**
 
 | Parameter | Live value |
 |---|---|
-| `min_burn` | 0.000001 TAO (1,000 rao) |
-| `max_burn` | 10 TAO (10,000,000,000 rao) |
-| `half_life` | 50 blocks (about 10 min) |
-| `increase_mult` | 1.2 (U64F64 `bits = 22136092888451461120`) |
+| `min_burn` | {{BURN_MIN}} |
+| `max_burn` | {{BURN_MAX}} |
+| `half_life` | {{BURN_HALF_LIFE}} |
+| `increase_mult` | {{BURN_MULT}} |
 
-- The price floats freely with demand and balances at roughly 23 commits per hour across the subnet.
-- Each successful commitment burns the live price, then raises it: `price := min(max_burn, max(min_burn, price * 1.2))`.
+- The price floats freely with demand and balances at roughly {{BURN_TARGET_RATE}} commits per hour across the subnet.
+- Each successful commitment burns the live price, then raises it: `price := min(max_burn, max(min_burn, price * {{BURN_MULT_X}}))`.
 - Between commitments the price decays exponentially toward `min_burn`: `price(b) = clamp(stored_burn * 2^(-(b - last_update_block) / half_life), min_burn, max_burn)`.
 - `max_burn` in the extrinsic is your slippage cap. The transaction fails if the live price is above it. The reference miner computes the live decayed price and sets `max_burn = min(max_burn_tao * 1e9, live_burn_rao * 1.25 + 10_000_000)`.
 
@@ -423,13 +423,13 @@ print("block", b, "live_price_tao", price / 1e9, "stored_tao", c["burn"] / 1e9, 
 - **Scoring (king-based):** You are paid for beating the current **king** `K_i` — the best model seen so far (starting at genesis or the last reset checkpoint) — not merely the previous head. Every update `i` is still applied to the head immediately, and is evaluated against its fixed comparison model `K_i`: `delta_i = loss(K_i) - loss(head_i)` (token-weighted mean NLL in nats per token, positive means `head_i` beats `K_i`). Both `K_i` and `head_i` are evaluated on the same 32 sequences of 2048 tokens from public `teutonic-text`, seeded with `int.from_bytes(SHA256("teutonic-m1-stream-v1:{seq}:{update_sha256}:{block_hash}".encode()).digest()[:8], "little")` (where `block_hash` is block `commit_block + 2` including `0x`).
 - **Crown rule:** On update `i`'s **first batch** (`batch_idx = 0`), if `delta_i > 0`, update `i` is crowned (`crowned = true`) and becomes the king `K_{i+1} = i` for the next update; otherwise `crowned = false` and the king stays `K_{i+1} = K_i`. Subsequent refinement batches for update `i` keep evaluating against the same `K_i` and never change the crown verdict. Because a bad update is never crowned, submitting a bad update followed by its negation scores `0` against the unchanged king. Legacy heads prior to the cutover are **not** grandfathered with `K = parent`: crown verdicts and credits are recomputed from genesis under the king rule, heads where `K_i != parent` are re-scored against their true king, and until a head's king comparison exists it receives `0` credit (never its parent delta). Update `i` enters a FIFO scorer slot as soon as `i - 1` has its batch-0 crown verdict, while GPUs keep refining their current slots with zero idle time.
 - **Scoring schedule (FIFO slots):** Each of the 8 scorer GPUs owns one slot holding one update and keeps evaluating it batch after batch for as long as it stays in the slot. A newly applied update takes a free slot or, if all slots are full, evicts the oldest update in any slot, and that GPU switches to the new update; the evicted update's score is frozen at what it accumulated, so the 8 most recent updates are always the ones being scored. The dashboard snapshot reports the occupied slots in `stream.scoring_slots` and `stream.scoring_count`, and marks each recent update with `scoring: true/false`.
-- **Rewards (minus-2-SE credit & update-count decay):** Each scored update earns `credit_i = max(0, mean_delta_i - 2 * SE_i)` against its king `K_i`. Subtracting `2 * SE` prevents zero-effect spam from harvesting random noise while real improvements clear the bar as refinement batches shrink `SE`. Miner `m`'s decayed score is `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)`. The clock is **applied updates, not hours**: `N` is the number of updates applied so far and `n_i` is that count at update `i`, so credit halves after `H_u` more updates are applied on top of it. `H_u = round(300 / (half_life_blocks * log2(increase_mult)))` (at least 1), read live from the channel-1 commit-burn config (`H_u = 23` today; live value in `mech1-dashboard.json` at `stream.pay_half_life_updates`). `type: reset` log entries are not updates and do not advance this count. Updates more than `16 * H_u` applied updates old are ignored (368 at `H_u = 23`). Instantaneous share `p(b)` is `max(S_m, 0)` normalized over registered hotkeys, or 100% to burn UID 0 if all are zero. Because on-chain emission for an entire SN3 tempo is split by the weights in place when that tempo closes, the validator integrates `p(b)` over all blocks of the tempo: whenever `p(b)` changes (and at least once per minute) it adds `p_prev * delta_blocks` to a persistent SQLite accumulator, submits `accumulator / total_blocks` (normalized) ~15 blocks before the tempo closes (respecting `WeightsSetRateLimit`), and resets at the tempo boundary. Live accumulator progress is published at `stream/weights_window.json` and in `mech1-dashboard.json` under `weights.window`.
+- **Rewards (minus-2-SE credit & update-count decay):** Each scored update earns `credit_i = max(0, mean_delta_i - 2 * SE_i)` against its king `K_i`. Subtracting `2 * SE` prevents zero-effect spam from harvesting random noise while real improvements clear the bar as refinement batches shrink `SE`. Miner `m`'s decayed score is `S_m = sum_i credit_i * 2^(-(N - n_i) / H_u)`. The clock is **applied updates, not hours**: `N` is the number of updates applied so far and `n_i` is that count at update `i`, so credit halves after `H_u` more updates are applied on top of it. `H_u = round(300 / (half_life_blocks * log2(increase_mult)))` (at least 1), read live from the channel-1 commit-burn config (`H_u = {{BURN_H_U}}` today; live value in `mech1-dashboard.json` at `stream.pay_half_life_updates`). `type: reset` log entries are not updates and do not advance this count. Updates more than `16 * H_u` applied updates old are ignored ({{BURN_LOOKBACK}} at `H_u = {{BURN_H_U}}`). Instantaneous share `p(b)` is `max(S_m, 0)` normalized over registered hotkeys, or 100% to burn UID 0 if all are zero. Because on-chain emission for an entire SN3 tempo is split by the weights in place when that tempo closes, the validator integrates `p(b)` over all blocks of the tempo: whenever `p(b)` changes (and at least once per minute) it adds `p_prev * delta_blocks` to a persistent SQLite accumulator, submits `accumulator / total_blocks` (normalized) ~15 blocks before the tempo closes (respecting `WeightsSetRateLimit`), and resets at the tempo boundary. Live accumulator progress is published at `stream/weights_window.json` and in `mech1-dashboard.json` under `weights.window`.
 
 ## 10. Strategy
 
 - **Train on the latest head.** `base_head_seq` is not enforced, so a delta trained on an old head is still applied on top of the current head, where it can be useless or harmful and earn a negative delta.
 - **Do not submit stale or duplicate deltas.** Updates that undo progress or repeat earlier ones tend to score at or below zero, still cost the burn, and reduce your decayed score.
-- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. Committing quickly also raises the price for everyone, by 1.2x per commit.
+- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. Committing quickly also raises the price for everyone, by {{BURN_MULT_X}}x per commit.
 - **Mind timing.** Your update lands in about 10 seconds after you commit, and scoring follows within about 1 minute. Keep local training short, re-sync right before training, and commit immediately after encoding and uploading.
 - **Keep deltas within the norm cap.** Check `norm_capped_count` on your log lines. If it is above 0, your update was scaled down.
 - Use error feedback (section 6) to recover the information lost to top-16/int8 quantization.
@@ -477,7 +477,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 | `--seq-len` | 2048 | Training sequence length |
 | `--batch-size` | 1 | Sequences per step |
 | `--gradient-checkpointing` | off | Enable activation checkpointing |
-| `--max-burn-tao` | 0.25 | Skip the round if the live decayed price is above this; also caps `max_burn` |
+| `--max-burn-tao` | 1.0 | Skip the round if the live decayed price is above this; also caps `max_burn`. Default raised from 0.25 so the ~0.1-0.4 TAO prices expected under the SN120-matched burn config are not skipped |
 | `--min-interval-seconds` | 300 | Minimum wall-clock seconds between commits (waited before syncing/training) |
 | `--min-hotkey-spacing-blocks` | 25 | Minimum chain blocks after your previous commit before starting the next round |
 | `--max-rounds` | unlimited | Stop after N committed rounds |
@@ -499,7 +499,7 @@ teutonic-miner stream-run \
   --local-steps 8 \
   --lr 1e-4 \
   --gradient-checkpointing \
-  --max-burn-tao 0.25 \
+  --max-burn-tao 1.0 \
   --min-interval-seconds 300
 ```
 

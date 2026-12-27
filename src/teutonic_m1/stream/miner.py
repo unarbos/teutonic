@@ -119,7 +119,7 @@ class StreamMiner:
         seq_len: int = 2048,
         batch_size: int = 1,
         gradient_checkpointing: bool = False,
-        max_burn_tao: float = 0.25,
+        max_burn_tao: float = 1.0,
         min_interval_seconds: float = DEFAULT_MINER_INTERVAL_SECONDS,
         min_hotkey_spacing_blocks: int = DEFAULT_MIN_HOTKEY_SPACING_BLOCKS,
         persist_error_feedback: bool = True,

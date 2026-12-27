@@ -26,7 +26,12 @@ from teutonic_m1.stream.config import (
     StreamConfig,
 )
 from teutonic_m1.stream.state_db import StreamStateDB
-from teutonic_m1.stream.weights import resolve_pay_half_life_updates
+from teutonic_m1.stream.weights import (
+    PAY_BURN_HALF_LIFE_META,
+    PAY_BURN_INCREASE_MULT_META,
+    pay_half_life_from_burn,
+    resolve_pay_half_life_updates,
+)
 from teutonic_m1.stream.wire import build_canonical_schema
 
 SITE_LLMS_KEY = "llms.txt"
@@ -104,6 +109,96 @@ def fetch_llms_txt(url: str = DEFAULT_LLMS_URL, *, timeout: float = 15.0) -> str
         return resp.read().decode("utf-8", errors="replace")
 
 
+# Documented channel-1 CommitBurnConfig used only when neither the live chain read nor the
+# validator's last-known stored config is available (Finney block 9811039 values, matching SN120).
+FALLBACK_BURN_DOC = {
+    "min_burn_rao": 10_000_000,
+    "max_burn_rao": 10_000_000_000,
+    "half_life": 300,
+    "increase_mult": 21213755684765984358 / float(1 << 64),
+    "increase_mult_bits": 21213755684765984358,
+}
+_BURN_TOKEN_RE = re.compile(r"\{\{BURN_[A-Z_]+\}\}")
+
+
+def _fmt_tao_rao(rao: int) -> str:
+    tao = rao / 1e9
+    txt = f"{tao:.9f}".rstrip("0")
+    if txt.endswith("."):
+        txt += "0"
+    if len(txt.split(".")[1]) < 2:
+        txt += "0" * (2 - len(txt.split(".")[1]))
+    return f"{txt} TAO ({rao:,} rao)"
+
+
+def burn_doc_values(
+    burn_config: Optional[Any] = None,
+    db: Optional[Any] = None,
+    *,
+    lookback_half_lives: float = 16.0,
+) -> dict[str, str]:
+    """Values for the ``{{BURN_*}}`` placeholders in docs/async_stream_llms.txt.
+
+    Source order: live CommitBurnConfig -> last-known half_life/increase_mult stored by the
+    validator -> FALLBACK_BURN_DOC. Keeps the static prose in sync with the chain.
+    """
+    vals = dict(FALLBACK_BURN_DOC)
+    got_live = False
+    if burn_config is not None:
+        try:
+            hl = int(burn_config.half_life)
+            mult = float(burn_config.increase_mult)
+            if hl > 0 and mult > 1.0:
+                vals["half_life"] = hl
+                vals["increase_mult"] = mult
+                bits = int(getattr(burn_config, "increase_mult_bits", 0) or 0)
+                vals["increase_mult_bits"] = bits or int(round(mult * float(1 << 64)))
+                if getattr(burn_config, "min_burn_rao", None) is not None:
+                    vals["min_burn_rao"] = int(burn_config.min_burn_rao)
+                if getattr(burn_config, "max_burn_rao", None):
+                    vals["max_burn_rao"] = int(burn_config.max_burn_rao)
+                got_live = True
+        except Exception:  # noqa: BLE001
+            got_live = False
+    if not got_live and db is not None:
+        try:
+            hl_raw = db.get_meta(PAY_BURN_HALF_LIFE_META)
+            mult_raw = db.get_meta(PAY_BURN_INCREASE_MULT_META)
+            if hl_raw is not None and mult_raw is not None:
+                hl = int(float(hl_raw))
+                mult = float(mult_raw)
+                if hl > 0 and mult > 1.0:
+                    vals["half_life"] = hl
+                    vals["increase_mult"] = mult
+                    vals["increase_mult_bits"] = int(round(mult * float(1 << 64)))
+        except Exception:  # noqa: BLE001
+            pass
+    h_u = int(pay_half_life_from_burn(vals["half_life"], vals["increase_mult"]))
+    minutes = vals["half_life"] * 12.0 / 60.0
+    if minutes >= 60 and abs(minutes / 60.0 - round(minutes / 60.0)) < 1e-9:
+        hrs = int(round(minutes / 60.0))
+        span = f"{hrs} hour" + ("s" if hrs != 1 else "")
+    else:
+        span = f"about {minutes:g} min"
+    mult = float(vals["increase_mult"])
+    return {
+        "{{BURN_H_U}}": str(h_u),
+        "{{BURN_TARGET_RATE}}": str(h_u),
+        "{{BURN_LOOKBACK}}": f"{int(round(lookback_half_lives * h_u))}",
+        "{{BURN_MIN}}": _fmt_tao_rao(int(vals["min_burn_rao"])),
+        "{{BURN_MAX}}": _fmt_tao_rao(int(vals["max_burn_rao"])),
+        "{{BURN_HALF_LIFE}}": f"{int(vals['half_life'])} blocks ({span})",
+        "{{BURN_MULT}}": f"{mult:.4g} (U64F64 `bits = {int(vals['increase_mult_bits'])}`)",
+        "{{BURN_MULT_X}}": f"{mult:.4g}",
+    }
+
+
+def fill_burn_doc_placeholders(text: str, values: dict[str, str]) -> str:
+    for token, value in values.items():
+        text = text.replace(token, value)
+    return _BURN_TOKEN_RE.sub("", text)
+
+
 def build_live_settings_markdown(
     cfg: StreamConfig,
     *,
@@ -159,7 +254,9 @@ def build_live_settings_markdown(
         try:
             min_tao = float(getattr(burn_config, "min_burn_tao", 0.0))
             max_tao = float(getattr(burn_config, "max_burn_tao", 0.0))
-            cur_tao = float(getattr(burn_config, "current_burn_tao", 0.0))
+            cur_tao = float(
+                getattr(burn_config, "burn_tao", getattr(burn_config, "current_burn_tao", 0.0))
+            )
             live_str = ""
             if current_block is not None and hasattr(burn_config, "live_burn_tao"):
                 live_tao = float(burn_config.live_burn_tao(int(current_block)))
@@ -242,6 +339,14 @@ def render_llms_txt(
     if template_text is None:
         p = Path(template_path) if template_path is not None else default_llms_template_path()
         template_text = p.read_text(encoding="utf-8")
+
+    if "{{BURN_" in template_text:
+        template_text = fill_burn_doc_placeholders(
+            template_text,
+            burn_doc_values(
+                burn_config, db, lookback_half_lives=float(cfg.lookback_half_lives)
+            ),
+        )
 
     live_md = build_live_settings_markdown(
         cfg,

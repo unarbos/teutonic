@@ -136,7 +136,7 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_run.add_argument("--seq-len", type=int, default=DEFAULT_EVAL_SEQ_LEN)
     p_run.add_argument("--batch-size", type=int, default=1)
     p_run.add_argument("--gradient-checkpointing", action="store_true")
-    p_run.add_argument("--max-burn-tao", type=float, default=0.25)
+    p_run.add_argument("--max-burn-tao", type=float, default=1.0)
     p_run.add_argument("--min-interval-seconds", type=float, default=DEFAULT_MINER_INTERVAL_SECONDS)
     p_run.add_argument(
         "--min-hotkey-spacing-blocks",
@@ -202,7 +202,7 @@ def register_miner_stream_subparsers(sub: Any) -> None:
     p_diloco.add_argument("--gradient-checkpointing", action="store_true")
     p_diloco.add_argument("--outer-lr", type=float, default=1.0, help="Miner-side DiLoCo outer learning rate")
     p_diloco.add_argument("--outer-momentum", type=float, default=0.0, help="Miner-side Nesterov outer momentum (per fragment)")
-    p_diloco.add_argument("--max-burn-tao", type=float, default=0.25)
+    p_diloco.add_argument("--max-burn-tao", type=float, default=1.0)
     p_diloco.add_argument("--min-interval-seconds", type=float, default=DEFAULT_MINER_INTERVAL_SECONDS)
     p_diloco.add_argument("--min-hotkey-spacing-blocks", type=int, default=DEFAULT_MIN_HOTKEY_SPACING_BLOCKS)
     p_diloco.add_argument("--max-rounds", type=int, default=None)
@@ -1280,11 +1280,26 @@ def handle_validator_stream_cmd(
         db_obj: Optional[StreamStateDB] = None
         if cfg.state_db_path.is_file():
             db_obj = StreamStateDB(cfg.state_db_path)
+        burn_cfg = None
+        now_blk = None
+        try:
+            chain_client = StreamChainClient(
+                ws_url=args.ws_url,
+                netuid=args.netuid,
+                mecid=args.mecid,
+                channel=args.channel,
+            )
+            burn_cfg = chain_client.fetch_commit_burn_config()
+            now_blk = int(chain_client.current_block())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stream-publish-llms: live CommitBurnConfig read failed (%s); using last known", exc)
         try:
             llms_text, llms_sha = render_llms_txt(
                 cfg,
                 template_path=args.template,
                 db=db_obj,
+                burn_config=burn_cfg,
+                current_block=now_blk,
                 reset_deployed=args.reset_deployed,
             )
         finally:
