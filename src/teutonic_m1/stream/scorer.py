@@ -265,7 +265,7 @@ class StreamScorerWorker:
         # Collapsed dense patch for the active (king_seq, target_seq) pair so stepping
         # back and forth across many stacked dense fragment updates never thrashes cache.
         self._pair_patch: Optional[_CachedPairPatch] = None
-        self._max_pair_patch_bytes: int = max(self._max_patch_cache_bytes, 128 * 1024 * 1024 * 1024)
+        self._max_pair_patch_bytes: int = self._max_patch_cache_bytes
 
         # Cached chain head block to keep should_preempt() sub-millisecond
         self._cached_block: Optional[int] = None
@@ -659,6 +659,9 @@ class StreamScorerWorker:
                     self._apply_single_update_with_cache(u, store_in_cache=False, want_patch=False)
             elif len(inter) >= 2 and self._max_patch_cache > 0:
                 self._pair_patch = None
+                self._patch_cache.clear()
+                self._patch_cache_bytes.clear()
+                self._patch_cache_total_bytes = 0
                 collapsed: dict[str, tuple[Optional[np.ndarray], np.ndarray, np.ndarray]] = {}
                 collapsed_bytes = 0
                 can_collapse = True
@@ -669,7 +672,7 @@ class StreamScorerWorker:
                         collapsed_bytes = 0
                     step_patch = self._apply_single_update_with_cache(
                         u,
-                        store_in_cache=not can_collapse,
+                        store_in_cache=False,
                         want_patch=can_collapse,
                     )
                     if can_collapse:
@@ -876,7 +879,7 @@ class StreamScorerWorker:
                         (int(last_reset),),
                     ).fetchone()[0]
                 )
-            if unscored_cnt > self.num_scorers:
+            if unscored_cnt > self.num_scorers or (target_seq - king_seq) > 2:
                 want_pair_patch = False
         self._seek_master_to(target_seq, build_patch=want_pair_patch)
         if preempt_cb is not None and preempt_cb():
