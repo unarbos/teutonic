@@ -779,7 +779,7 @@ class SyncResidualValidator:
             latest_by_hk[hk] = s
         dedup_valid = list(latest_by_hk.values())
 
-        all_rows, _ = self.eval_pool.sample_sequences(
+        all_rows, _ = self.eval_pool.sample_batch(
             seed=eval_seed,
             epoch=epoch_id,
             batch_idx=0,
