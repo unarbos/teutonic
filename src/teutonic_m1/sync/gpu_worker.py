@@ -29,19 +29,23 @@ def _worker_main(
     cmd_q: mp.Queue,
     res_q: mp.Queue,
 ) -> None:
-    torch.cuda.set_device(gpu_id)
-    device = f"cuda:{gpu_id}"
-    model_cfg = get_config(scale)
-    t0 = time.monotonic()
-    fp32_base = load_safetensors_as_fp32(checkpoint_dir, model_cfg, device=device)
-    evaluator = PyTorchLoopedQwenEvaluator(
-        model_cfg,
-        device=device,
-        dtype=torch.bfloat16,
-        batch_size=1,
-    )
-    evaluator.sync_from_fp32(fp32_base)
-    res_q.put({"gpu_id": gpu_id, "ok": True, "op": "ready", "seconds": round(time.monotonic() - t0, 2)})
+    try:
+        torch.cuda.set_device(gpu_id)
+        device = f"cuda:{gpu_id}"
+        model_cfg = get_config(scale)
+        t0 = time.monotonic()
+        fp32_base = load_safetensors_as_fp32(checkpoint_dir, model_cfg, device=device)
+        evaluator = PyTorchLoopedQwenEvaluator(
+            model_cfg,
+            device=device,
+            dtype=torch.bfloat16,
+            batch_size=1,
+        )
+        evaluator.sync_from_fp32(fp32_base)
+        res_q.put({"gpu_id": gpu_id, "ok": True, "op": "ready", "seconds": round(time.monotonic() - t0, 2)})
+    except Exception as exc:
+        res_q.put({"gpu_id": gpu_id, "ok": False, "op": "ready", "error": f"{type(exc).__name__}: {exc}"})
+        return
 
     while True:
         msg = cmd_q.get()
