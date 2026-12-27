@@ -582,7 +582,7 @@ class StreamScorerWorker:
             checkpoint_snap=snap,
             patch_out=patch_out,
         )
-        logger.info(
+        logger.warning(
             "[scorer gpu=%d] replayed seq=%d in %.1fs",
             self.gpu_id,
             seq,
