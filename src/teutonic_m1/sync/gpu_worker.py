@@ -1,0 +1,349 @@
+"""8-GPU parallel worker pool for SN3 Run 6 Greedy Sequential Residual evaluation."""
+
+from __future__ import annotations
+
+import logging
+import multiprocessing as mp
+import queue
+import time
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import torch
+
+from teutonic_m1.model.config import get_config
+from teutonic_m1.stream.master import (
+    StreamMasterModel,
+    load_safetensors_as_fp32,
+)
+from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
+from teutonic_m1.stream.teu2 import apply_teu2_to_state
+
+logger = logging.getLogger(__name__)
+
+
+def _worker_main(
+    gpu_id: int,
+    scale: str,
+    checkpoint_dir: str,
+    cmd_q: mp.Queue,
+    res_q: mp.Queue,
+) -> None:
+    torch.cuda.set_device(gpu_id)
+    device = f"cuda:{gpu_id}"
+    model_cfg = get_config(scale)
+    t0 = time.monotonic()
+    fp32_base = load_safetensors_as_fp32(checkpoint_dir, device=device)
+    evaluator = PyTorchLoopedQwenEvaluator(
+        model_cfg,
+        device=device,
+        dtype=torch.bfloat16,
+        batch_size=1,
+    )
+    evaluator.sync_from_fp32(fp32_base)
+    res_q.put({"gpu_id": gpu_id, "ok": True, "op": "ready", "seconds": round(time.monotonic() - t0, 2)})
+
+    while True:
+        msg = cmd_q.get()
+        if msg is None or msg.get("op") == "shutdown":
+            res_q.put({"gpu_id": gpu_id, "ok": True, "op": "shutdown"})
+            break
+
+        op = msg["op"]
+        req_id = msg.get("req_id")
+        ts = time.monotonic()
+        try:
+            if op == "eval_base":
+                evaluator.sync_from_fp32(fp32_base)
+                seqs_a = msg["seqs_a"]
+                seqs_b = msg["seqs_b"]
+                la, per_a, tok_a = evaluator.evaluate_sequences(seqs_a)
+                lb, per_b, tok_b = evaluator.evaluate_sequences(seqs_b)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "loss_a": la,
+                        "per_seq_a": per_a,
+                        "tokens_a": tok_a,
+                        "loss_b": lb,
+                        "per_seq_b": per_b,
+                        "tokens_b": tok_b,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "eval_trial":
+                path = msg["path"]
+                alpha = float(msg["alpha"])
+                seqs = msg["seqs"]
+                evaluator.sync_from_fp32(fp32_base)
+                apply_teu2_to_state(
+                    path,
+                    evaluator._param_map,
+                    model_cfg,
+                    global_scale=alpha,
+                    max_workers=4,
+                )
+                mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "alpha": alpha,
+                        "mean_loss": mean_loss,
+                        "per_seq": per_seq,
+                        "total_tokens": total_tok,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "eval_loaded":
+                seqs = msg["seqs"]
+                mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "mean_loss": mean_loss,
+                        "per_seq": per_seq,
+                        "total_tokens": total_tok,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "commit_delta":
+                path = msg["path"]
+                alpha = float(msg["alpha"])
+                modified = apply_teu2_to_state(
+                    path,
+                    fp32_base,
+                    model_cfg,
+                    global_scale=alpha,
+                    max_workers=4,
+                )
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "modified": modified,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "save_checkpoint":
+                out_dir = Path(msg["out_dir"])
+                tokenizer_dir = Path(msg["tokenizer_dir"])
+                epoch = int(msg["epoch"])
+                prefix = str(msg["prefix"])
+                master = StreamMasterModel(
+                    model_config=model_cfg,
+                    state=fp32_base,
+                    source_checkpoint_dir=tokenizer_dir,
+                    head_seq=epoch,
+                )
+                manifest = master.export_bf16_checkpoint(
+                    out_dir,
+                    seq=epoch,
+                    prefix=prefix,
+                    tokenizer_dir=tokenizer_dir,
+                    state_snapshot=fp32_base,
+                )
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "manifest": manifest,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "reload_base":
+                new_dir = str(msg["checkpoint_dir"])
+                del fp32_base
+                torch.cuda.empty_cache()
+                fp32_base = load_safetensors_as_fp32(new_dir, device=device)
+                evaluator.sync_from_fp32(fp32_base)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            else:
+                res_q.put({"gpu_id": gpu_id, "req_id": req_id, "ok": False, "error": f"Unknown op {op}"})
+        except Exception as exc:
+            res_q.put(
+                {
+                    "gpu_id": gpu_id,
+                    "req_id": req_id,
+                    "ok": False,
+                    "op": op,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+
+class SyncGpuPool:
+    """Manages 8 persistent GPU workers (1 per B300) for parallel Greedy Residual eval."""
+
+    def __init__(self, scale: str, checkpoint_dir: str | Path, num_gpus: int = 8) -> None:
+        self.scale = scale
+        self.checkpoint_dir = str(checkpoint_dir)
+        self.num_gpus = max(1, min(int(num_gpus), torch.cuda.device_count() or 1))
+        self._ctx = mp.get_context("spawn")
+        self._cmd_qs: list[mp.Queue] = []
+        self._res_qs: list[mp.Queue] = []
+        self._procs: list[mp.Process] = []
+        self._req_counter = 0
+
+    def start(self) -> None:
+        logger.warning(
+            "Starting SyncGpuPool with %d GPUs from %s", self.num_gpus, self.checkpoint_dir
+        )
+        t0 = time.monotonic()
+        for gid in range(self.num_gpus):
+            cq = self._ctx.Queue()
+            rq = self._ctx.Queue()
+            p = self._ctx.Process(
+                target=_worker_main,
+                args=(gid, self.scale, self.checkpoint_dir, cq, rq),
+                daemon=True,
+            )
+            p.start()
+            self._cmd_qs.append(cq)
+            self._res_qs.append(rq)
+            self._procs.append(p)
+        for gid in range(self.num_gpus):
+            r = self._res_qs[gid].get(timeout=600)
+            if not r.get("ok"):
+                raise RuntimeError(f"GPU {gid} failed to start: {r}")
+            logger.warning("GPU %d ready in %.1fs", gid, r.get("seconds", 0.0))
+        logger.warning("All %d GPUs ready in %.1fs", self.num_gpus, time.monotonic() - t0)
+
+    def stop(self) -> None:
+        for cq in self._cmd_qs:
+            try:
+                cq.put({"op": "shutdown"})
+            except Exception:
+                pass
+        for p in self._procs:
+            p.join(timeout=15)
+            if p.is_alive():
+                p.terminate()
+        self._cmd_qs.clear()
+        self._res_qs.clear()
+        self._procs.clear()
+
+    def _next_id(self) -> int:
+        self._req_counter += 1
+        return self._req_counter
+
+    def eval_base(
+        self, seqs_a: Sequence[Sequence[int]], seqs_b: Sequence[Sequence[int]]
+    ) -> dict[str, Any]:
+        req_id = self._next_id()
+        self._cmd_qs[0].put(
+            {"op": "eval_base", "req_id": req_id, "seqs_a": list(seqs_a), "seqs_b": list(seqs_b)}
+        )
+        res = self._res_qs[0].get(timeout=600)
+        if not res.get("ok"):
+            raise RuntimeError(f"eval_base failed: {res}")
+        return res
+
+    def eval_loaded(self, gpu_id: int, seqs: Sequence[Sequence[int]]) -> dict[str, Any]:
+        req_id = self._next_id()
+        self._cmd_qs[gpu_id].put({"op": "eval_loaded", "req_id": req_id, "seqs": list(seqs)})
+        res = self._res_qs[gpu_id].get(timeout=600)
+        if not res.get("ok"):
+            raise RuntimeError(f"eval_loaded failed on GPU {gpu_id}: {res}")
+        return res
+
+    def eval_trials_parallel(
+        self,
+        trials: Sequence[tuple[str, float, Any]],
+        seqs: Sequence[Sequence[int]],
+    ) -> list[tuple[Any, dict[str, Any]]]:
+        """Run (path, alpha, tag) trials across all GPUs in parallel.
+
+        Returns list of (tag, result_dict) in the same order as trials.
+        Each result_dict includes 'gpu_id' so the caller can immediately run eval_loaded()
+        on the winning GPU without re-applying the TEU2 file!
+        """
+        seqs_list = list(seqs)
+        results: list[Optional[tuple[Any, dict[str, Any]]]] = [None] * len(trials)
+        pending_idx = 0
+        in_flight: dict[int, tuple[int, Any]] = {}
+
+        while pending_idx < len(trials) or in_flight:
+            # Dispatch to idle GPUs
+            for gid in range(self.num_gpus):
+                if gid not in in_flight and pending_idx < len(trials):
+                    path, alpha, tag = trials[pending_idx]
+                    req_id = self._next_id()
+                    self._cmd_qs[gid].put(
+                        {
+                            "op": "eval_trial",
+                            "req_id": req_id,
+                            "path": str(path),
+                            "alpha": float(alpha),
+                            "seqs": seqs_list,
+                        }
+                    )
+                    in_flight[gid] = (pending_idx, tag)
+                    pending_idx += 1
+
+            # Poll any finished GPU
+            progressed = False
+            for gid in list(in_flight.keys()):
+                try:
+                    res = self._res_qs[gid].get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                idx, tag = in_flight.pop(gid)
+                if not res.get("ok"):
+                    raise RuntimeError(f"eval_trial failed on GPU {gid} ({tag}): {res}")
+                results[idx] = (tag, res)
+                progressed = True
+            if not progressed:
+                time.sleep(0.05)
+
+        return [r for r in results if r is not None]
+
+    def commit_delta_all(self, path: str | Path, alpha: float) -> None:
+        req_id = self._next_id()
+        for gid in range(self.num_gpus):
+            self._cmd_qs[gid].put(
+                {"op": "commit_delta", "req_id": req_id, "path": str(path), "alpha": float(alpha)}
+            )
+        for gid in range(self.num_gpus):
+            res = self._res_qs[gid].get(timeout=600)
+            if not res.get("ok"):
+                raise RuntimeError(f"commit_delta failed on GPU {gid}: {res}")
+
+    def save_checkpoint(
+        self, out_dir: str | Path, *, tokenizer_dir: str | Path, epoch: int, prefix: str
+    ) -> dict[str, Any]:
+        req_id = self._next_id()
+        self._cmd_qs[0].put(
+            {
+                "op": "save_checkpoint",
+                "req_id": req_id,
+                "out_dir": str(out_dir),
+                "tokenizer_dir": str(tokenizer_dir),
+                "epoch": int(epoch),
+                "prefix": str(prefix),
+            }
+        )
+        res = self._res_qs[0].get(timeout=1200)
+        if not res.get("ok"):
+            raise RuntimeError(f"save_checkpoint failed: {res}")
+        return res["manifest"]

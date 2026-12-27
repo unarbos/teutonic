@@ -1160,7 +1160,10 @@ def _apply_section_inplace(
                 )
                 val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
                 old_t = flat[pos_t]
-                new_t = old_t + val_t
+                if old_t.dtype == torch.bfloat16:
+                    new_t = (old_t.float() + val_t).to(torch.bfloat16)
+                else:
+                    new_t = old_t + val_t
                 flat[pos_t] = new_t
                 if return_delta_sq:
                     old64 = old_t.to(dtype=torch.float64)
@@ -1216,7 +1219,10 @@ def _apply_section_inplace(
                 )
                 val_t = torch.from_numpy(scaled_val).to(device=tensor.device, dtype=torch.float32)
                 old_t = flat[pos_t]
-                new_t = old_t + val_t
+                if old_t.dtype == torch.bfloat16:
+                    new_t = (old_t.float() + val_t).to(torch.bfloat16)
+                else:
+                    new_t = old_t + val_t
                 flat[pos_t] = new_t
                 if return_delta_sq:
                     old64 = old_t.to(dtype=torch.float64)
@@ -1242,6 +1248,7 @@ def apply_teu2_to_state(
     model_config: Any,
     *,
     tensor_scales: Optional[Mapping[int, Union[float, np.float32, str]]] = None,
+    global_scale: float = 1.0,
     delta_sq_out: Optional[dict[str, float]] = None,
     patch_out: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
@@ -1282,9 +1289,11 @@ def apply_teu2_to_state(
         for sec in sections:
             name, _, numel = specs[sec.tensor_id]
             tensor = state_dict[name]
-            if tensor.dtype != torch.float32:
-                raise TypeError(f"Target tensor {name!r} must be float32, got {tensor.dtype}")
-            t_scale = scales_map.get(sec.tensor_id, np.float32(1.0))
+            if tensor.dtype not in (torch.float32, torch.bfloat16):
+                raise TypeError(f"Target tensor {name!r} must be float32 or bfloat16, got {tensor.dtype}")
+            if tensor.dtype == torch.bfloat16 and tensor.device.type == "cpu":
+                raise TypeError(f"Target tensor {name!r} bfloat16 apply is only supported on GPU")
+            t_scale = np.float32(scales_map.get(sec.tensor_id, np.float32(1.0)) * np.float32(global_scale))
             work.append((sec, name, numel, tensor, t_scale))
 
         if not work:

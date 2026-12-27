@@ -1135,6 +1135,18 @@ def _build_validator_parser() -> argparse.ArgumentParser:
     from teutonic_m1.stream.cli_handlers import register_validator_stream_subparsers
 
     register_validator_stream_subparsers(sub)
+
+    p_sync = sub.add_parser("sync-run", help="Run SN3 Run 6 Sync Greedy Sequential Residual validator")
+    p_sync.add_argument("--work-dir", type=Path, required=True)
+    p_sync.add_argument("--scale", type=str, default="35b")
+    p_sync.add_argument("--genesis-dir", type=Path, default=Path("/root/genesis/epoch_0000"))
+    p_sync.add_argument("--eval-pool-dir", type=Path, default=Path("/root/eval_pool"))
+    p_sync.add_argument("--carryover-stream-db", type=Path, default=Path("/root/stream_work/stream_state.db"))
+    p_sync.add_argument("--window-blocks", type=int, default=150)
+    p_sync.add_argument("--num-gpus", type=int, default=8)
+    p_sync.add_argument("--keyfile", type=Path, required=True)
+    p_sync.add_argument("--enable-live-weights", action="store_true")
+    p_sync.add_argument("--ws-url", type=str, default=FINNEY_WS_URL)
     return p
 
 
@@ -2242,6 +2254,56 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
         rc = handle_validator_stream_cmd(args, load_keypair_fn=_load_keypair)
         if rc is not None:
             return rc
+
+    if str(args.cmd) == "sync-run":
+        import logging
+        from teutonic_m1.dashboard.live import SiteDashboardPublisher
+        from teutonic_m1.stream.chain import StreamChainClient
+        from teutonic_m1.stream.r2_stream import StreamR2Publisher
+        from teutonic_m1.sync.validator import SyncResidualValidator
+
+        logging.basicConfig(
+            level=logging.WARNING,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+        r2_cfg = R2Config.from_env(args.r2_env) if getattr(args, "r2_env", None) else R2Config.from_env()
+        sub_cfg = (
+            R2Config.from_submissions_env(args.submissions_r2_env)
+            if getattr(args, "submissions_r2_env", None)
+            else R2Config.from_submissions_env()
+        )
+        pub_store = R2ArtifactStore(r2_cfg)
+        sub_store = R2SubmissionsStore(sub_cfg)
+        r2_pub = StreamR2Publisher(public_store=pub_store, submissions_store=sub_store)
+        site_pub = (
+            SiteDashboardPublisher.from_env(args.site_r2_env)
+            if getattr(args, "site_r2_env", None)
+            else None
+        )
+        keypair = _load_keypair(None, args.keyfile)
+        chain_client = StreamChainClient(
+            ws_url=args.ws_url,
+            netuid=DEFAULT_NETUID,
+            mecid=DEFAULT_MECID,
+            channel=DEFAULT_CHANNEL,
+        )
+        val = SyncResidualValidator(
+            work_dir=args.work_dir,
+            scale=args.scale,
+            genesis_dir=args.genesis_dir,
+            eval_pool_dir=args.eval_pool_dir,
+            chain_client=chain_client,
+            r2_pub=r2_pub,
+            site_pub=site_pub,
+            keypair=keypair,
+            carryover_stream_db=args.carryover_stream_db,
+            submission_window_blocks=args.window_blocks,
+            num_gpus=args.num_gpus,
+            enable_live_weights=bool(args.enable_live_weights),
+            public_base_url=r2_cfg.public_base_url or DEFAULT_R2_PUBLIC_URL,
+        )
+        val.run_forever()
+        return 0
 
     if args.cmd == "update-house-momentum":
         from teutonic_m1.protocol import house_momentum as _hm
