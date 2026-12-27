@@ -1553,14 +1553,18 @@ class StreamStateDB:
                     base_params.append(int(max_block_number))
                 # 1. Prioritize unscored ready updates in FIFO order (oldest unscored first)
                 #    so all GPUs clear any first-score backlog in parallel.
+                #    Batch 0 of seq needs seq-1's crown verdict (K_seq), so only heads whose
+                #    predecessor is resolved (or the first head after a reset) are eligible.
                 unscored_rows = self._conn.execute(
                     "SELECT u.seq FROM stream_updates u"
                     " LEFT JOIN stream_scores s ON s.seq = u.seq"
+                    " LEFT JOIN stream_scores prev ON prev.seq = u.seq - 1"
                     " WHERE COALESCE(u.entry_type, 'update') = 'update'"
                     " AND u.seq > ?" + ready_sql +
                     " AND s.seq IS NULL"
+                    " AND (u.seq = ? OR (prev.king_seq IS NOT NULL AND prev.crowned IS NOT NULL))"
                     " ORDER BY u.seq ASC LIMIT ?",
-                    tuple(base_params + [n]),
+                    tuple(base_params + [int(last_reset) + 1, n]),
                 ).fetchall()
                 target = [int(r["seq"]) for r in unscored_rows]
                 # 2. Fill remaining slots with the most recent scored updates (pure FIFO).
