@@ -33,7 +33,7 @@ def _worker_main(
     device = f"cuda:{gpu_id}"
     model_cfg = get_config(scale)
     t0 = time.monotonic()
-    fp32_base = load_safetensors_as_fp32(checkpoint_dir, device=device)
+    fp32_base = load_safetensors_as_fp32(checkpoint_dir, model_cfg, device=device)
     evaluator = PyTorchLoopedQwenEvaluator(
         model_cfg,
         device=device,
@@ -167,7 +167,7 @@ def _worker_main(
                 new_dir = str(msg["checkpoint_dir"])
                 del fp32_base
                 torch.cuda.empty_cache()
-                fp32_base = load_safetensors_as_fp32(new_dir, device=device)
+                fp32_base = load_safetensors_as_fp32(new_dir, model_cfg, device=device)
                 evaluator.sync_from_fp32(fp32_base)
                 res_q.put(
                     {
