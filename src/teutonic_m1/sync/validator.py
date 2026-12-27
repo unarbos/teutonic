@@ -1108,7 +1108,7 @@ class SyncResidualValidator:
                     self._refresh_presigned(force=False)
                     self._scan_and_stage_commits(ep, now_block)
 
-                    if ep["status"] == "open" and now_block >= int(ep["close_block"]) + 1:
+                    if ep["status"] in ("open", "evaluating") and now_block >= int(ep["close_block"]) + 1:
                         ep = self._evaluate_and_close_epoch(ep, now_block)
                     else:
                         self._publish_dashboard(ep, now_block, force=False)
