@@ -834,6 +834,8 @@ def _apply_section_inplace(
 
     if sec.index_mode == TEU2_INDEX_DENSE:
         cuda_int4 = (not is_cpu) and (sec.dtype == TEU2_DTYPE_INT4_BLOCK)
+        cuda_int8 = (not is_cpu) and (sec.dtype == TEU2_DTYPE_INT8_BLOCK)
+        cuda_block = cuda_int4 or cuda_int8
         scales_cuda = (
             torch.from_numpy(
                 np.array(
@@ -841,9 +843,15 @@ def _apply_section_inplace(
                     copy=True,
                 )
             ).to(device=tensor.device, dtype=torch.float32)
-            if cuda_int4
+            if cuda_block
             else None
         )
+        # Dense GPU undo patches: snapshot the whole tensor once before and once after the
+        # chunk loop instead of two synchronous GPU->CPU copies per 8M-element chunk.
+        bulk_patch = bool(return_patch) and (not is_cpu) and n == numel
+        if bulk_patch:
+            assert patch_old is not None
+            patch_old[:] = flat.detach().cpu().numpy()
         t_scale_f = float(t_scale)
         has_t_scale = t_scale != np.float32(1.0)
         for start in range(0, numel, _SECTION_CHUNK_ELEMS):
@@ -867,7 +875,29 @@ def _apply_section_inplace(
                     patch_new[start:end] = new_c
                 w_np[start:end] = new_c
             else:
-                if cuda_int4:
+                if cuda_int8:
+                    assert scales_cuda is not None
+                    q_np = np.frombuffer(
+                        raw, dtype=np.int8, count=cnt, offset=sec.values_offset + start
+                    )
+                    q_t = torch.from_numpy(np.array(q_np, copy=True)).to(device=tensor.device)
+                    sb = sec.scale_block
+                    first_blk = start // sb
+                    last_blk = (start + cnt - 1) // sb
+                    if first_blk == last_blk:
+                        val_t = q_t.to(torch.float32) * scales_cuda[first_blk]
+                    elif (start % sb) == 0 and (cnt % sb) == 0:
+                        n_blk = cnt // sb
+                        val_t = (
+                            q_t.reshape(n_blk, sb).to(torch.float32)
+                            * scales_cuda[first_blk : first_blk + n_blk, None]
+                        ).reshape(-1)
+                    else:
+                        blk_idx = torch.arange(start, start + cnt, device=tensor.device, dtype=torch.long) // sb
+                        val_t = q_t.to(torch.float32) * scales_cuda[blk_idx]
+                    if has_t_scale:
+                        val_t = val_t * t_scale_f
+                elif cuda_int4:
                     assert scales_cuda is not None
                     byte_start = start // 2
                     byte_end = (start + cnt + 1) // 2
@@ -905,11 +935,14 @@ def _apply_section_inplace(
                     old64 = old_t.to(dtype=torch.float64)
                     new64 = new_t.to(dtype=torch.float64)
                     delta_sq += float(torch.sum((new64 - old64) * (new64 + old64)).item())
-                if return_patch:
+                if return_patch and not bulk_patch:
                     assert patch_old is not None and patch_new is not None
                     patch_old[start:end] = old_t.detach().cpu().numpy()
                     patch_new[start:end] = new_t.detach().cpu().numpy()
                 flat[start:end] = new_t
+        if bulk_patch:
+            assert patch_new is not None
+            patch_new[:] = flat.detach().cpu().numpy()
     else:
         gdt = _gap_dtype(sec.index_mode)
         elem_sz = gdt.itemsize
