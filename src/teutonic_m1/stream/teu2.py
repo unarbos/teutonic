@@ -1496,6 +1496,7 @@ def apply_teu2_to_state(
     max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
     max_workers: int = 8,
     fast_cache: bool = False,
+    max_k_per_chunk: Optional[int] = DEFAULT_SPARSE_MAX_K_PER_CHUNK,
 ) -> int:
     """Apply a validated TEU2 update in-place to an fp32 state_dict deterministically.
 
@@ -1520,6 +1521,7 @@ def apply_teu2_to_state(
             model_config,
             max_total_entries=max_total_entries,
             validate_values=False,
+            max_k_per_chunk=max_k_per_chunk,
         )
         if not sections:
             return 0

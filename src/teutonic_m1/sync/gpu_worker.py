@@ -17,7 +17,8 @@ from teutonic_m1.stream.master import (
     load_safetensors_as_fp32,
 )
 from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
-from teutonic_m1.stream.teu2 import apply_teu2_to_state, clear_fast_delta_cache
+from teutonic_m1.stream.teu2 import clear_fast_delta_cache
+from teutonic_m1.sync.updates import apply_update
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +84,7 @@ def _worker_main(
                 alpha = float(msg["alpha"])
                 seqs = msg["seqs"]
                 evaluator.sync_from_fp32(fp32_base)
-                apply_teu2_to_state(
-                    path,
-                    evaluator._param_map,
-                    model_cfg,
-                    global_scale=alpha,
-                    max_workers=4,
-                    fast_cache=True,
-                )
+                apply_update(path, evaluator._param_map, model_cfg, alpha=alpha)
                 mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
                 res_q.put(
                     {
@@ -123,14 +117,7 @@ def _worker_main(
             elif op == "commit_delta":
                 path = msg["path"]
                 alpha = float(msg["alpha"])
-                modified = apply_teu2_to_state(
-                    path,
-                    fp32_base,
-                    model_cfg,
-                    global_scale=alpha,
-                    max_workers=4,
-                    fast_cache=True,
-                )
+                modified = apply_update(path, fp32_base, model_cfg, alpha=alpha)
                 res_q.put(
                     {
                         "gpu_id": gpu_id,

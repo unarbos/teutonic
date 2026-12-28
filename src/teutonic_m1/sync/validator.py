@@ -54,7 +54,8 @@ from teutonic_m1.stream.r2_stream import (
 )
 
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
-from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache, validate_teu2_sparse_full_model
+from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
+from teutonic_m1.sync.updates import validate_sync_update
 from teutonic_m1.sync.gpu_worker import SyncGpuPool
 from teutonic_m1.sync.state_db import SyncStateDB, compute_credit, utc_now_iso
 
@@ -251,6 +252,12 @@ class SyncResidualValidator:
             if r.get("id") == RUN_ID:
                 r["status"] = "live"
                 found_r6 = True
+                cfg = r.get("config")
+                if isinstance(cfg, dict):
+                    cfg["format"] = "teu2-any-or-lora-safetensors"
+                    cfg["update_policy"] = "unrestricted_v1"
+                    for k in ("chunk_size", "max_k_per_chunk", "min_tensor_coverage"):
+                        cfg.pop(k, None)
         if not found_r6:
             runs_list.append(
                 {
@@ -263,11 +270,8 @@ class SyncResidualValidator:
                     "end_time": None,
                     "config": {
                         "mode": "sync_residual",
-                        "format": "teu2-sparse-10pct",
-                        "update_policy": "sparse_10pct_v1",
-                        "chunk_size": DEFAULT_SPARSE_CHUNK_SIZE,
-                        "max_k_per_chunk": DEFAULT_SPARSE_MAX_K_PER_CHUNK,
-                        "min_tensor_coverage": DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
+                        "format": "teu2-any-or-lora-safetensors",
+                        "update_policy": "unrestricted_v1",
                         "norm_cap_ratio": None,
                         "submission_window_blocks": self.submission_window_blocks,
                         "eval_seqs_split_a": DEFAULT_EVAL_SEQS,
@@ -341,12 +345,10 @@ class SyncResidualValidator:
             "channel": DEFAULT_CHANNEL,
             "netuid": DEFAULT_NETUID,
             "format": {
-                "wire": "TEU2",
-                "index_mode": 3,
-                "dtype": 4,
-                "chunk_size": DEFAULT_SPARSE_CHUNK_SIZE,
-                "max_k_per_chunk": DEFAULT_SPARSE_MAX_K_PER_CHUNK,
-                "min_tensor_coverage": DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
+                "wire": ["TEU2", "lora_safetensors"],
+                "update_policy": "unrestricted_v1",
+                "teu2": "any supported index_mode/dtype/sparsity, any non-empty subset of canonical tensors",
+                "lora_safetensors": "base_model.model.<module>.lora_A.weight [r,in] + .lora_B.weight [out,r] (or <param>.lora_A/.lora_B); additive delta.<param>, <param>.delta or <param>; scale = lora_alpha/r from metadata, else 1.0",
                 "norm_cap_ratio": None,
                 "max_update_bytes": DEFAULT_MAX_UPDATE_BYTES,
             },
@@ -680,14 +682,10 @@ class SyncResidualValidator:
             )
             return
 
-        ok, reason, stats = validate_teu2_sparse_full_model(
+        ok, reason, stats = validate_sync_update(
             dest,
             self.model_config,
-            chunk_size=DEFAULT_SPARSE_CHUNK_SIZE,
-            max_k_per_chunk=DEFAULT_SPARSE_MAX_K_PER_CHUNK,
-            min_tensor_coverage=DEFAULT_SPARSE_MIN_TENSOR_COVERAGE,
             max_update_bytes=DEFAULT_MAX_UPDATE_BYTES,
-            max_workers=8,
         )
         if not ok:
             dest.unlink(missing_ok=True)
@@ -698,9 +696,10 @@ class SyncResidualValidator:
             return
 
         logger.warning(
-            "Validated ep=%d uid=%d size=%.1f MB nonzero_tensors=%s",
+            "Validated ep=%d uid=%d format=%s size=%.1f MB tensors=%s",
             ep,
             sub["uid"],
+            stats.get("format"),
             size_bytes / (1024 * 1024),
             stats.get("nonzero_tensors"),
         )
