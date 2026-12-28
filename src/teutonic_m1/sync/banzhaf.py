@@ -10,12 +10,16 @@ import numpy as np
 
 
 FIRST_EPOCH = 3
+# Epochs 0-2 were scored with Fisher shares live and later backfilled to Banzhaf credit.
+BACKFILLED_EPOCHS = frozenset({0, 1, 2})
 CREDIT_RULE = "max(0, mean_B - 2*SE_B) * banzhaf_share"
 EXACT_LIMIT = 4
 
 
 def credit_rule(epoch: int) -> str:
-    return CREDIT_RULE if epoch >= FIRST_EPOCH else "max(0, mean_B - 2*SE_B) * fisher_share"
+    if epoch >= FIRST_EPOCH or epoch in BACKFILLED_EPOCHS:
+        return CREDIT_RULE
+    return "max(0, mean_B - 2*SE_B) * fisher_share"
 
 
 def masks_for(n: int, seed: int) -> list[int]:
