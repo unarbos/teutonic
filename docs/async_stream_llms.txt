@@ -161,7 +161,7 @@ Run 5 replaces single-fragment dense updates (`fragments_v1`) with **full-model 
 - **Full-model coverage enforcement:** At least **95% of canonical tensors** (`>= 362 / 381` tensors) MUST have at least one genuinely non-zero decoded entry (non-zero scale AND non-zero nibble). Updates touching only `lm_head` or a single fragment are deterministically rejected before GPU eval (`sparse_full_model_insufficient_coverage`).
 - **Per-tensor norm cap:** `c = 0.03` — `||Delta_t||_2 <= 0.03 * max(||W_t||_2, 1.0)` (applied deterministically per tensor in fp32 and recorded in `tensor_scales_hex`).
 - **Eval slice:** `64 × 2048 = 131,072` tokens per eval batch (doubled from `32 × 2048`).
-- **Commit burn:** Flat `0.08 TAO` on Finney `CommitBurnConfig(3, 1)`.
+- **Commit burn:** Floating on Finney `CommitBurnConfig(3, 1)`, targeting ~8 commits/hr between `0.01` and `1.0 TAO`.
 - **Pay & weights:** King-based scoring (`credit_i = max(0, mean_delta_i - 2 * SE_i)`), decaying sum by block height with a 3-hour (`900`-block) half-life; past miner pay/credit carries over across resets.
 
 ### Reference Encoder (CLI & Python)
@@ -484,7 +484,7 @@ m1s:1:<64-char lowercase sha256 of the .teu file>:<object_key>
 
 Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream validator. Only successful extrinsics count. A commitment whose hotkey is not registered is ignored.
 
-**Burn pricing (channel 1), set flat at 0.08 TAO on chain at block 9814719 (2026-12-27 14:18 UTC):**
+**Burn pricing (channel 1), floating since block 9818102 (2026-12-28 01:34:36 UTC), starting at 0.08 TAO:**
 
 | Parameter | Live value |
 |---|---|
@@ -493,8 +493,8 @@ Legacy `m1:<epoch>:...` commitments on channel 1 are ignored by the stream valid
 | `half_life` | {{BURN_HALF_LIFE}} |
 | `increase_mult` | {{BURN_MULT}} |
 
-- The channel-1 commit price is flat at 0.08 TAO. `min_burn` and `max_burn` are both 0.08 TAO, so the price does not float with demand.
-- Each successful commitment burns 0.08 TAO. The {{BURN_MULT_X}}x increase is clamped back to `max_burn`, and decay cannot fall below `min_burn`. `half_life` and `increase_mult` are unchanged. Pay decay does not depend on the commit-burn config: it decays by block height with a 3-hour (`900`-block) half-life.
+- The channel-1 commit price floats with demand, targeting ~8 commits/hr. `min_burn` is 0.01 TAO and `max_burn` is 1.0 TAO.
+- Each successful commitment burns the live price, then multiplies the price by {{BURN_MULT_X}}x, clamped to `max_burn`. Pay decay does not depend on the commit-burn config: it decays by block height with a 3-hour (`900`-block) half-life.
 - Between commitments the price decays exponentially toward `min_burn`: `price(b) = clamp(stored_burn * 2^(-(b - last_update_block) / half_life), min_burn, max_burn)`.
 - `max_burn` in the extrinsic is your slippage cap. The transaction fails if the live price is above it. The reference miner computes the live decayed price and sets `max_burn = min(max_burn_tao * 1e9, live_burn_rao * 1.25 + 10_000_000)`.
 
@@ -530,7 +530,7 @@ print("block", b, "live_price_tao", price / 1e9, "stored_tao", c["burn"] / 1e9, 
 
 - **Train on the latest head.** `base_head_seq` is not enforced, so a delta trained on an old head is still applied on top of the current head, where it can be useless or harmful and earn a negative delta.
 - **Do not submit stale or duplicate deltas.** Updates that undo progress or repeat earlier ones tend to score at or below zero, still cost the burn, and reduce your decayed score.
-- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. The commit price stays flat at 0.08 TAO.
+- **Do not commit faster than the spacing rule.** A second commit from the same hotkey within 25 blocks of its previous applied update is ignored and the burn is lost. The commit price floats with demand.
 - **Mind timing.** Your update lands in about 10 seconds after you commit, and scoring follows within about 1 minute. Keep local training short, re-sync right before training, and commit immediately after encoding and uploading.
 - **Keep deltas within the norm cap.** Check `norm_capped_count` on your log lines. If it is above 0, your update was scaled down.
 - Use error feedback (section 6) to recover the information lost to top-16/int8 quantization.
@@ -578,7 +578,7 @@ Global options, placed **before** the subcommand: `--r2-base-url` (default publi
 | `--seq-len` | 2048 | Training sequence length |
 | `--batch-size` | 1 | Sequences per step |
 | `--gradient-checkpointing` | off | Enable activation checkpointing |
-| `--max-burn-tao` | 1.0 | Skip the round if the live price is above this; also caps `max_burn`. The channel-1 commit price is flat at 0.08 TAO |
+| `--max-burn-tao` | 1.0 | Skip the round if the live price is above this; also caps `max_burn`. The channel-1 commit price floats between 0.01 and 1.0 TAO |
 | `--min-interval-seconds` | 300 | Minimum wall-clock seconds between commits (waited before syncing/training) |
 | `--min-hotkey-spacing-blocks` | 25 | Minimum chain blocks after your previous commit before starting the next round |
 | `--max-rounds` | unlimited | Stop after N committed rounds |
