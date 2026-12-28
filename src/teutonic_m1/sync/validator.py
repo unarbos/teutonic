@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -56,19 +57,19 @@ from teutonic_m1.stream.r2_stream import (
 
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
 from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
+from teutonic_m1.sync.fisher import DEFAULT_FISHER_REL_RIDGE, solve_fisher_merge
 from teutonic_m1.sync.updates import validate_sync_update
 from teutonic_m1.sync.gpu_worker import SyncGpuPool
 from teutonic_m1.sync.state_db import SyncStateDB, compute_credit, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-RUN_ID = "run-0006"
+RUN_ID = "run-0007"
 DEFAULT_SUBMISSION_WINDOW_BLOCKS = 150
-SCREEN_ALPHAS: tuple[float, ...] = (0.25, 0.5, 1.0)
-LINE_SEARCH_ALPHAS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5)
-LINE_SEARCH_DOUBLE_ALPHAS: tuple[float, ...] = (2.0, 3.0, 4.0)
+FISHER_LINE_SEARCH_ALPHAS: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)
 
 SYNC_LATEST_KEY = f"sync/{RUN_ID}/latest.json"
+SYNC_TOP_LATEST_KEY = "sync/latest.json"
 SYNC_EPOCHS_JSONL_KEY = f"sync/{RUN_ID}/epochs.jsonl"
 SYNC_PRESIGNED_KEY = f"sync/{RUN_ID}/presigned/manifest.json"
 
@@ -166,7 +167,7 @@ def commit_slot_reject_reason(uid: int, object_key: str) -> Optional[str]:
 
 
 class SyncResidualValidator:
-    """SN3 Run 6 Sync SparseLoCo + Greedy Sequential Residual Validator."""
+    """SN3 Run 7 Sync Token-Level Fisher Gram-Matrix Joint Merge & Scoring Validator."""
 
     def __init__(
         self,
@@ -210,9 +211,29 @@ class SyncResidualValidator:
 
         self.db = SyncStateDB(self.work_dir / "sync_state.db")
         if carryover_stream_db is not None and Path(carryover_stream_db).is_file():
-            n_imp = self.db.import_stream_carryover(carryover_stream_db, source_run="run-0005")
-            if n_imp > 0:
-                logger.warning("Imported %d Run 5 carryover score rows from %s", n_imp, carryover_stream_db)
+            cpath = Path(carryover_stream_db)
+            is_sync_db = False
+            try:
+                _c = sqlite3.connect(f"file:{cpath}?mode=ro", uri=True, timeout=10.0)
+                try:
+                    is_sync_db = (
+                        _c.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_submissions'"
+                        ).fetchone()
+                        is not None
+                    )
+                finally:
+                    _c.close()
+            except Exception:
+                is_sync_db = False
+            if is_sync_db:
+                n_imp = self.db.import_sync_carryover(cpath, source_run="run-0006")
+                if n_imp > 0:
+                    logger.warning("Imported %d Run 6 carryover score rows from %s", n_imp, cpath)
+            else:
+                n_imp = self.db.import_stream_carryover(cpath, source_run="run-0005")
+                if n_imp > 0:
+                    logger.warning("Imported %d Run 5 carryover score rows from %s", n_imp, cpath)
 
         self._last_presigned_ts = 0.0
         self._last_dashboard_ts = 0.0
@@ -255,22 +276,22 @@ class SyncResidualValidator:
             existing = {}
         runs_list = list(existing.get("runs") or [])
         now_iso = utc_now_iso()
-        found_r6 = False
+        found_cur = False
         for r in runs_list:
-            if r.get("id") == "run-0005" and r.get("status") != "archived":
+            if r.get("id") != RUN_ID and r.get("status") == "live":
                 r["status"] = "archived"
                 r["end_block"] = int(run_start_block)
                 r["end_time"] = now_iso
             if r.get("id") == RUN_ID:
                 r["status"] = "live"
-                found_r6 = True
+                found_cur = True
                 cfg = r.get("config")
                 if isinstance(cfg, dict):
                     cfg["format"] = "teu2-any-or-lora-safetensors"
                     cfg["update_policy"] = "unrestricted_v1"
                     for k in ("chunk_size", "max_k_per_chunk", "min_tensor_coverage"):
                         cfg.pop(k, None)
-        if not found_r6:
+        if not found_cur:
             runs_list.append(
                 {
                     "id": RUN_ID,
@@ -292,10 +313,10 @@ class SyncResidualValidator:
                         "max_update_bytes": DEFAULT_MAX_UPDATE_BYTES,
                         "checkpoint_prefix": GENESIS_CHECKPOINT_PREFIX,
                         "scoring": {
-                            "rule": "greedy_sequential_residual",
-                            "screen_alphas": list(SCREEN_ALPHAS),
-                            "line_search_alphas": list(LINE_SEARCH_ALPHAS),
-                            "credit": "max(0, mean_B - 2*SE_B)",
+                            "rule": "token_fisher_gram_nnls",
+                            "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
+                            "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
+                            "credit": "max(0, mean_B - 2*SE_B) * share_k",
                             "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
                             "pay_carryover": True,
                         },
@@ -365,17 +386,18 @@ class SyncResidualValidator:
                 "max_update_bytes": DEFAULT_MAX_UPDATE_BYTES,
             },
             "eval": {
-                "method": "greedy_sequential_residual",
+                "method": "token_fisher_gram_nnls",
                 "split_a_seqs": DEFAULT_EVAL_SEQS,
                 "split_b_seqs": DEFAULT_EVAL_SEQS,
                 "seq_len": DEFAULT_EVAL_SEQ_LEN,
-                "screen_alphas": list(SCREEN_ALPHAS),
-                "line_search_alphas": list(LINE_SEARCH_ALPHAS),
-                "credit_rule": "max(0, mean_B - 2*SE_B)",
+                "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
+                "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
+                "credit_rule": "max(0, mean_B - 2*SE_B) * share_k",
                 "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
             },
         }
         self.r2_pub.publish_json(SYNC_LATEST_KEY, payload)
+        self.r2_pub.publish_json(SYNC_TOP_LATEST_KEY, payload)
 
     def _publish_epochs_jsonl(self) -> None:
         if self.r2_pub.public_store is None:
@@ -387,7 +409,7 @@ class SyncResidualValidator:
             rec = dict(ep)
             rec["submissions"] = [
                 {
-                    k: s[k]
+                    k: s.get(k)
                     for k in (
                         "epoch",
                         "block_number",
@@ -410,6 +432,8 @@ class SyncResidualValidator:
                         "delta_loss_b",
                         "se_b",
                         "credit",
+                        "fisher_weight",
+                        "fisher_share",
                         "rank_order",
                         "eval_seconds",
                         "evaluated_at_utc",
@@ -820,15 +844,18 @@ class SyncResidualValidator:
         L_A0 = float(base_res["loss_a"])
         L_B0 = float(base_res["loss_b"])
         bpb_B0 = _compute_bpb(L_B0, seqs_b, self.tokenizer)
-        ell_B = np.array(base_res["per_seq_b"], dtype=np.float64)
+        ell_A0 = np.array(base_res["per_seq_a"], dtype=np.float64)
+        tok_A0 = np.asarray(base_res["per_tok_a"], dtype=np.float64)
+        ell_B0 = np.array(base_res["per_seq_b"], dtype=np.float64)
         tokens_b = int(base_res["tokens_b"])
 
         logger.warning(
-            "Epoch %d baseline: L_A0=%.5f L_B0=%.5f BPB_B0=%.5f (%.1fs)",
+            "Epoch %d baseline: L_A0=%.5f L_B0=%.5f BPB_B0=%.5f N_tok_A=%d (%.1fs)",
             epoch_id,
             L_A0,
             L_B0,
             bpb_B0,
+            int(tok_A0.size),
             base_res.get("seconds", 0.0),
         )
 
@@ -837,6 +864,7 @@ class SyncResidualValidator:
         accepted_count = 0
 
         if dedup_valid:
+            t_eval_start = time.monotonic()
             self._eval_status = {
                 "phase": "screening",
                 "epoch": epoch_id,
@@ -844,183 +872,254 @@ class SyncResidualValidator:
             }
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
 
-            # Alpha-major order: with one submission per GPU, each GPU screens all
-            # SCREEN_ALPHAS of the same file, so the decoded delta is reused.
-            screen_trials = []
-            for a in SCREEN_ALPHAS:
-                for idx, s in enumerate(dedup_valid):
-                    screen_trials.append((str(s["local_path"]), float(a), (idx, float(a))))
-            screen_results = self.gpu_pool.eval_trials_parallel(screen_trials, seqs_a)
+            # Step 1: Standalone Split-A screen at alpha=1.0 (returns per-seq and per-token losses).
+            screen_trials = [
+                (str(s["local_path"]), 1.0, idx)
+                for idx, s in enumerate(dedup_valid)
+            ]
+            screen_results = self.gpu_pool.eval_trials_parallel(
+                screen_trials, seqs_a, return_per_token=True
+            )
+            res_by_idx = {int(idx): res for idx, res in screen_results}
 
-            best_screen: dict[int, tuple[float, float]] = {}
-            for (idx, a), res in screen_results:
-                gain = L_A0 - float(res["mean_loss"])
-                if idx not in best_screen or gain > best_screen[idx][0]:
-                    best_screen[idx] = (gain, a)
+            kept_subs: list[dict[str, Any]] = []
+            kept_v_tok: list[np.ndarray] = []
+            kept_vbar_seq: list[float] = []
+            kept_la_standalone: list[float] = []
+            kept_screen_secs: list[float] = []
 
-            survivors: list[tuple[float, float, dict[str, Any]]] = []
             for idx, s in enumerate(dedup_valid):
-                gain, a = best_screen.get(idx, (-1e9, 1.0))
-                if gain > 0.0:
-                    survivors.append((gain, a, s))
+                res = res_by_idx[idx]
+                seq_a_i = np.array(res["per_seq"], dtype=np.float64)
+                tok_a_i = np.asarray(res["per_tok"], dtype=np.float64)
+                la_i = float(res["mean_loss"])
+                sec_i = float(res.get("seconds", 0.0))
+                v_seq = ell_A0 - seq_a_i
+                vbar_seq = float(np.mean(v_seq))
+                se_seq = (
+                    float(np.std(v_seq, ddof=1) / math.sqrt(max(1, len(v_seq))))
+                    if len(v_seq) > 1
+                    else 0.0
+                )
+                if vbar_seq > 2.0 * se_seq and tok_a_i.shape == tok_A0.shape:
+                    kept_subs.append(s)
+                    kept_v_tok.append(tok_A0 - tok_a_i)
+                    kept_vbar_seq.append(vbar_seq)
+                    kept_la_standalone.append(la_i)
+                    kept_screen_secs.append(sec_i)
                 else:
                     self.db.update_submission(
                         epoch_id,
                         int(s["block_number"]),
                         int(s["extrinsic_index"]),
-                        status="screened_out",
-                        screen_alpha=a,
-                        screen_gain_a=gain,
-                        credit=0.0,
-                        evaluated_at_utc=utc_now_iso(),
-                    )
-            survivors.sort(key=lambda t: t[0], reverse=True)
-            logger.warning(
-                "Epoch %d screen complete: %d/%d survivors",
-                epoch_id,
-                len(survivors),
-                len(dedup_valid),
-            )
-
-            for rank, (scr_gain, scr_alpha, s) in enumerate(survivors, start=1):
-                t_sub = time.monotonic()
-                blk = int(s["block_number"])
-                ext = int(s["extrinsic_index"])
-                path = str(s["local_path"])
-                self._eval_status = {
-                    "phase": "greedy_residual",
-                    "epoch": epoch_id,
-                    "rank": rank,
-                    "total_survivors": len(survivors),
-                    "uid": int(s["uid"]),
-                }
-                self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
-
-                grid_trials = [(path, float(a), float(a)) for a in LINE_SEARCH_ALPHAS]
-                grid_res = self.gpu_pool.eval_trials_parallel(grid_trials, seqs_a)
-                best_a, best_r = min(grid_res, key=lambda kv: float(kv[1]["mean_loss"]))
-                best_la = float(best_r["mean_loss"])
-                best_gpu = int(best_r["gpu_id"])
-                best_gpu_overwritten = False
-
-                if best_a == LINE_SEARCH_ALPHAS[-1] and best_la < L_A:
-                    dbl_trials = [(path, float(a), float(a)) for a in LINE_SEARCH_DOUBLE_ALPHAS]
-                    dbl_res = self.gpu_pool.eval_trials_parallel(dbl_trials, seqs_a)
-                    da, dr = min(dbl_res, key=lambda kv: float(kv[1]["mean_loss"]))
-                    if float(dr["mean_loss"]) < best_la:
-                        best_a = da
-                        best_la = float(dr["mean_loss"])
-                        best_gpu = int(dr["gpu_id"])
-                    elif best_gpu in {int(r["gpu_id"]) for _, r in dbl_res}:
-                        best_gpu_overwritten = True
-
-                if best_la >= L_A:
-                    self.db.update_submission(
-                        epoch_id,
-                        blk,
-                        ext,
                         status="discarded",
-                        screen_alpha=scr_alpha,
-                        screen_gain_a=scr_gain,
+                        screen_alpha=1.0,
+                        screen_gain_a=vbar_seq,
                         line_alpha=0.0,
-                        loss_a_before=L_A,
-                        loss_a_after=best_la,
-                        loss_b_before=L_B,
-                        loss_b_after=L_B,
+                        loss_a_before=L_A0,
+                        loss_a_after=la_i,
+                        loss_b_before=L_B0,
+                        loss_b_after=L_B0,
                         delta_loss_b=0.0,
                         se_b=0.0,
                         credit=0.0,
-                        rank_order=rank,
-                        eval_seconds=round(time.monotonic() - t_sub, 2),
+                        fisher_weight=0.0,
+                        fisher_share=0.0,
+                        eval_seconds=round(sec_i, 2),
                         evaluated_at_utc=utc_now_iso(),
                     )
                     logger.warning(
-                        "Epoch %d rank %d uid=%d: no Split-A gain (best_la=%.5f >= L_A=%.5f), discarded",
+                        "Epoch %d uid=%d DISCARDED (failed Split-A 2*SE): vbar=%.5f SE=%.5f",
                         epoch_id,
-                        rank,
                         s["uid"],
-                        best_la,
-                        L_A,
+                        vbar_seq,
+                        se_seq,
                     )
-                    continue
 
-                if best_gpu_overwritten:
-                    res_b = self.gpu_pool.eval_trials_parallel([(path, best_a, best_a)], seqs_b)[0][1]
+            logger.warning(
+                "Epoch %d Split-A 2*SE screen complete: %d/%d kept",
+                epoch_id,
+                len(kept_subs),
+                len(dedup_valid),
+            )
+
+            if kept_subs:
+                # Step 2: Token-level Fisher Gram-matrix NNLS solve
+                fisher = solve_fisher_merge(kept_v_tok, rel_ridge=DEFAULT_FISHER_REL_RIDGE)
+                if not fisher.valid:
+                    for k, s in enumerate(kept_subs):
+                        self.db.update_submission(
+                            epoch_id,
+                            int(s["block_number"]),
+                            int(s["extrinsic_index"]),
+                            status="discarded",
+                            screen_alpha=1.0,
+                            screen_gain_a=kept_vbar_seq[k],
+                            line_alpha=0.0,
+                            loss_a_before=L_A0,
+                            loss_a_after=kept_la_standalone[k],
+                            loss_b_before=L_B0,
+                            loss_b_after=L_B0,
+                            delta_loss_b=0.0,
+                            se_b=0.0,
+                            credit=0.0,
+                            fisher_weight=0.0,
+                            fisher_share=0.0,
+                            eval_seconds=round(kept_screen_secs[k], 2),
+                            evaluated_at_utc=utc_now_iso(),
+                        )
+                    logger.warning("Epoch %d Fisher NNLS returned no positive weights; discarding all", epoch_id)
                 else:
+                    self._eval_status = {
+                        "phase": "fisher_merge",
+                        "epoch": epoch_id,
+                        "kept_candidates": len(kept_subs),
+                    }
+                    self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+                    weighted_paths = [
+                        (str(s["local_path"]), float(w))
+                        for s, w in zip(kept_subs, fisher.w_norm)
+                        if float(w) > 0.0
+                    ]
+                    logger.warning(
+                        "Epoch %d Fisher NNLS solved (M=%d, eps=%.3e): %s",
+                        epoch_id,
+                        len(kept_subs),
+                        fisher.eps,
+                        ", ".join(
+                            f"uid={s['uid']}:w={w:.3f}/sh={sh:.3f}"
+                            for s, w, sh in zip(kept_subs, fisher.w_norm, fisher.share)
+                        ),
+                    )
+
+                    # Step 3: Joint Merge + Split-A 1D Line Search (parallel across GPUs)
+                    grid_res = self.gpu_pool.eval_merged_trials_parallel(
+                        weighted_paths, FISHER_LINE_SEARCH_ALPHAS, seqs_a
+                    )
+                    best_a, best_r = min(grid_res, key=lambda kv: float(kv[1]["mean_loss"]))
+                    best_la = float(best_r["mean_loss"])
+                    best_gpu = int(best_r["gpu_id"])
+
+                    # Step 4: Paired Split-B 2*SE Gate on the winning merged model
                     res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
-                ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
-                d = ell_B - ell_B_new
-                mu = float(np.mean(d))
-                se = float(np.std(d, ddof=1) / math.sqrt(max(1, len(d)))) if len(d) > 1 else 0.0
-                cred = compute_credit(mu, se)
-                new_lb = float(res_b["mean_loss"])
+                    ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
+                    d_b = ell_B0 - ell_B_new
+                    dLB = float(np.mean(d_b))
+                    se_b = (
+                        float(np.std(d_b, ddof=1) / math.sqrt(max(1, len(d_b))))
+                        if len(d_b) > 1
+                        else 0.0
+                    )
+                    total_credit = compute_credit(dLB, se_b)
+                    new_lb = float(res_b["mean_loss"])
+                    total_eval_s = round(time.monotonic() - t_eval_start, 2)
 
-                if cred > 0.0:
-                    self.gpu_pool.commit_delta_all(path, best_a)
-                    prev_la, prev_lb = L_A, L_B
-                    L_A = best_la
-                    L_B = new_lb
-                    ell_B = ell_B_new
-                    accepted_count += 1
-                    self.db.update_submission(
-                        epoch_id,
-                        blk,
-                        ext,
-                        status="accepted",
-                        screen_alpha=scr_alpha,
-                        screen_gain_a=scr_gain,
-                        line_alpha=best_a,
-                        loss_a_before=prev_la,
-                        loss_a_after=L_A,
-                        loss_b_before=prev_lb,
-                        loss_b_after=L_B,
-                        delta_loss_b=mu,
-                        se_b=se,
-                        credit=cred,
-                        rank_order=rank,
-                        eval_seconds=round(time.monotonic() - t_sub, 2),
-                        evaluated_at_utc=utc_now_iso(),
+                    # Rank kept candidates by share descending
+                    order = sorted(
+                        range(len(kept_subs)),
+                        key=lambda k: (float(fisher.share[k]), float(fisher.w_norm[k])),
+                        reverse=True,
                     )
-                    logger.warning(
-                        "Epoch %d rank %d uid=%d ACCEPTED: alpha*=%.2f dB=+%.5f SE=%.5f credit=%.5f L_B=%.5f",
-                        epoch_id,
-                        rank,
-                        s["uid"],
-                        best_a,
-                        mu,
-                        se,
-                        cred,
-                        L_B,
-                    )
-                else:
-                    self.db.update_submission(
-                        epoch_id,
-                        blk,
-                        ext,
-                        status="discarded",
-                        screen_alpha=scr_alpha,
-                        screen_gain_a=scr_gain,
-                        line_alpha=best_a,
-                        loss_a_before=L_A,
-                        loss_a_after=best_la,
-                        loss_b_before=L_B,
-                        loss_b_after=new_lb,
-                        delta_loss_b=mu,
-                        se_b=se,
-                        credit=0.0,
-                        rank_order=rank,
-                        eval_seconds=round(time.monotonic() - t_sub, 2),
-                        evaluated_at_utc=utc_now_iso(),
-                    )
-                    logger.warning(
-                        "Epoch %d rank %d uid=%d DISCARDED (failed 2*SE): alpha*=%.2f dB=%.5f SE=%.5f",
-                        epoch_id,
-                        rank,
-                        s["uid"],
-                        best_a,
-                        mu,
-                        se,
-                    )
+                    rank_by_k = {k: r for r, k in enumerate(order, start=1)}
+
+                    if total_credit > 0.0:
+                        self.gpu_pool.commit_merged_all(weighted_paths, best_a)
+                        L_A = best_la
+                        L_B = new_lb
+                        for k, s in enumerate(kept_subs):
+                            blk = int(s["block_number"])
+                            ext = int(s["extrinsic_index"])
+                            wk = float(fisher.w_norm[k])
+                            shk = float(fisher.share[k])
+                            if shk > 0.0:
+                                cred_k = total_credit * shk
+                                accepted_count += 1
+                                self.db.update_submission(
+                                    epoch_id,
+                                    blk,
+                                    ext,
+                                    status="accepted",
+                                    screen_alpha=1.0,
+                                    screen_gain_a=kept_vbar_seq[k],
+                                    line_alpha=best_a * wk,
+                                    loss_a_before=L_A0,
+                                    loss_a_after=L_A,
+                                    loss_b_before=L_B0,
+                                    loss_b_after=L_B,
+                                    delta_loss_b=dLB,
+                                    se_b=se_b,
+                                    credit=cred_k,
+                                    fisher_weight=wk,
+                                    fisher_share=shk,
+                                    rank_order=rank_by_k[k],
+                                    eval_seconds=total_eval_s,
+                                    evaluated_at_utc=utc_now_iso(),
+                                )
+                                logger.warning(
+                                    "Epoch %d uid=%d ACCEPTED: alpha*=%.2f w=%.3f share=%.3f dLB=+%.5f SE_B=%.5f credit=%.5f L_B=%.5f",
+                                    epoch_id,
+                                    s["uid"],
+                                    best_a,
+                                    wk,
+                                    shk,
+                                    dLB,
+                                    se_b,
+                                    cred_k,
+                                    L_B,
+                                )
+                            else:
+                                self.db.update_submission(
+                                    epoch_id,
+                                    blk,
+                                    ext,
+                                    status="discarded",
+                                    screen_alpha=1.0,
+                                    screen_gain_a=kept_vbar_seq[k],
+                                    line_alpha=0.0,
+                                    loss_a_before=L_A0,
+                                    loss_a_after=L_A,
+                                    loss_b_before=L_B0,
+                                    loss_b_after=L_B,
+                                    delta_loss_b=dLB,
+                                    se_b=se_b,
+                                    credit=0.0,
+                                    fisher_weight=wk,
+                                    fisher_share=0.0,
+                                    rank_order=rank_by_k[k],
+                                    eval_seconds=total_eval_s,
+                                    evaluated_at_utc=utc_now_iso(),
+                                )
+                    else:
+                        for k, s in enumerate(kept_subs):
+                            self.db.update_submission(
+                                epoch_id,
+                                int(s["block_number"]),
+                                int(s["extrinsic_index"]),
+                                status="discarded",
+                                screen_alpha=1.0,
+                                screen_gain_a=kept_vbar_seq[k],
+                                line_alpha=0.0,
+                                loss_a_before=L_A0,
+                                loss_a_after=best_la,
+                                loss_b_before=L_B0,
+                                loss_b_after=new_lb,
+                                delta_loss_b=dLB,
+                                se_b=se_b,
+                                credit=0.0,
+                                fisher_weight=float(fisher.w_norm[k]),
+                                fisher_share=float(fisher.share[k]),
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                        logger.warning(
+                            "Epoch %d joint merge DISCARDED (failed Split-B 2*SE): alpha*=%.2f dLB=%.5f SE_B=%.5f",
+                            epoch_id,
+                            best_a,
+                            dLB,
+                            se_b,
+                        )
 
         final_bpb_b = _compute_bpb(L_B, seqs_b, self.tokenizer)
 
@@ -1111,6 +1210,8 @@ class SyncResidualValidator:
         start_blk = int(self.db.get_meta("run_start_block") or ep["open_block"])
         start_time = str(self.db.get_meta("run_start_time") or ep["opened_at_utc"])
         self._publish_runs_index(start_blk, start_time)
+        self._publish_latest_manifest(ep, start_blk)
+        self._publish_epochs_jsonl()
         self._refresh_presigned(force=True)
 
         self.gpu_pool = SyncGpuPool(

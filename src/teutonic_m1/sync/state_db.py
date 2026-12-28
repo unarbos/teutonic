@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS sync_submissions (
     delta_loss_b REAL,
     se_b REAL,
     credit REAL DEFAULT 0.0,
+    fisher_weight REAL,
+    fisher_share REAL,
     rank_order INTEGER,
     eval_seconds REAL,
     created_at_utc TEXT NOT NULL,
@@ -129,6 +131,13 @@ class SyncStateDB:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA busy_timeout=60000;")
         self._conn.executescript(_SCHEMA_SQL)
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(sync_submissions)").fetchall()
+        }
+        for col_name, col_type in (("fisher_weight", "REAL"), ("fisher_share", "REAL")):
+            if col_name not in existing_cols:
+                self._conn.execute(f"ALTER TABLE sync_submissions ADD COLUMN {col_name} {col_type}")
 
     def close(self) -> None:
         with self._lock:
@@ -197,6 +206,87 @@ class SyncStateDB:
                             delta,
                             se,
                             cred,
+                        ),
+                    )
+                    if cur.rowcount > 0:
+                        imported += 1
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return imported
+
+    def import_sync_carryover(self, prev_sync_db_path: str | Path, source_run: str = "run-0006") -> int:
+        """Import accepted credits from a previous sync_state.db so 3h miner pay decays seamlessly."""
+        src = Path(prev_sync_db_path)
+        if not src.is_file():
+            return 0
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30.0)
+        src_conn.row_factory = sqlite3.Row
+        try:
+            rows = src_conn.execute(
+                """
+                SELECT s.rowid AS rid, s.uid, s.hotkey, e.close_block AS block_number,
+                       COALESCE(s.delta_loss_b, 0.0) AS delta_loss,
+                       COALESCE(s.se_b, 0.0) AS se,
+                       s.credit
+                FROM sync_submissions s
+                JOIN sync_epochs e ON e.epoch = s.epoch
+                WHERE s.status = 'accepted' AND s.credit > 0
+                ORDER BY e.epoch ASC, s.block_number ASC, s.extrinsic_index ASC
+                """
+            ).fetchall()
+            prev_carry = src_conn.execute(
+                """
+                SELECT source_run, seq, uid, hotkey, block_number, delta_loss, se, credit
+                FROM sync_carryover_scores
+                WHERE credit > 0
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        finally:
+            src_conn.close()
+
+        imported = 0
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                for r in prev_carry:
+                    cur = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sync_carryover_scores
+                            (source_run, seq, uid, hotkey, block_number, delta_loss, se, credit)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(r["source_run"]),
+                            int(r["seq"]),
+                            int(r["uid"]),
+                            str(r["hotkey"]),
+                            int(r["block_number"]),
+                            float(r["delta_loss"]),
+                            float(r["se"]),
+                            float(r["credit"]),
+                        ),
+                    )
+                    if cur.rowcount > 0:
+                        imported += 1
+                for r in rows:
+                    cur = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sync_carryover_scores
+                            (source_run, seq, uid, hotkey, block_number, delta_loss, se, credit)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            source_run,
+                            int(r["rid"]),
+                            int(r["uid"]),
+                            str(r["hotkey"]),
+                            int(r["block_number"]),
+                            float(r["delta_loss"]),
+                            float(r["se"]),
+                            float(r["credit"]),
                         ),
                     )
                     if cur.rowcount > 0:

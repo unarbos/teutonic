@@ -196,6 +196,75 @@ class PyTorchLoopedQwenEvaluator:
         mean_loss = total_loss_sum / max(1, total_tokens)
         return mean_loss, per_seq, total_tokens
 
+    @torch.no_grad()
+    def evaluate_sequences_with_tokens(
+        self,
+        token_sequences: Sequence[Sequence[int]],
+        *,
+        should_preempt: Optional[Callable[[], bool]] = None,
+    ) -> tuple[float, list[float], int, np.ndarray]:
+        """Compute token-weighted mean NLL, per-sequence NLLs, and concatenated float32 per-token NLLs."""
+        per_seq: list[float] = []
+        tok_chunks: list[np.ndarray] = []
+        total_loss_sum = 0.0
+        total_tokens = 0
+
+        seqs = list(token_sequences)
+        for start in range(0, len(seqs), self.batch_size):
+            if should_preempt is not None and should_preempt():
+                raise PreemptedError("Preempted before mini-batch")
+            batch = seqs[start : start + self.batch_size]
+            same_len = all(len(s) == len(batch[0]) for s in batch)
+            if same_len and len(batch) > 1:
+                input_ids = torch.tensor(batch, dtype=torch.long, device=self.device)
+                out = self.model(input_ids=input_ids, use_cache=False)
+                logits = out.logits[:, :-1, :].float()
+                targets = input_ids[:, 1:]
+                nll = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    reduction="none",
+                ).reshape(targets.shape)
+                nll_np = nll.cpu().numpy().astype(np.float32, copy=False)
+                for i in range(nll.size(0)):
+                    seq_n = int(nll.size(1))
+                    seq_sum = float(nll[i].sum().item())
+                    per_seq.append(seq_sum / max(1, seq_n))
+                    tok_chunks.append(nll_np[i])
+                    total_loss_sum += seq_sum
+                    total_tokens += seq_n
+            else:
+                for seq in batch:
+                    if should_preempt is not None and should_preempt():
+                        raise PreemptedError("Preempted before sequence")
+                    if len(seq) < 2:
+                        per_seq.append(0.0)
+                        continue
+                    input_ids = torch.tensor([seq], dtype=torch.long, device=self.device)
+                    out = self.model(input_ids=input_ids, use_cache=False)
+                    logits = out.logits[:, :-1, :].float()
+                    targets = input_ids[:, 1:]
+                    nll = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        targets.reshape(-1),
+                        reduction="none",
+                    )
+                    nll_np = nll.cpu().numpy().astype(np.float32, copy=False)
+                    loss_sum = float(nll.sum().item())
+                    n_tok = int(targets.numel())
+                    per_seq.append(loss_sum / max(1, n_tok))
+                    tok_chunks.append(nll_np)
+                    total_loss_sum += loss_sum
+                    total_tokens += n_tok
+
+        mean_loss = total_loss_sum / max(1, total_tokens)
+        per_tok = (
+            np.concatenate(tok_chunks, axis=0).astype(np.float32, copy=False)
+            if tok_chunks
+            else np.zeros((0,), dtype=np.float32)
+        )
+        return mean_loss, per_seq, total_tokens, per_tok
+
 
 class StreamScorerWorker:
     """Detached GPU scorer worker with immediate preemption and continuous refinement."""

@@ -62,7 +62,7 @@ def _worker_main(
                 evaluator.sync_from_fp32(fp32_base)
                 seqs_a = msg["seqs_a"]
                 seqs_b = msg["seqs_b"]
-                la, per_a, tok_a = evaluator.evaluate_sequences(seqs_a)
+                la, per_a, tok_a, per_tok_a = evaluator.evaluate_sequences_with_tokens(seqs_a)
                 lb, per_b, tok_b = evaluator.evaluate_sequences(seqs_b)
                 res_q.put(
                     {
@@ -72,6 +72,7 @@ def _worker_main(
                         "op": op,
                         "loss_a": la,
                         "per_seq_a": per_a,
+                        "per_tok_a": per_tok_a,
                         "tokens_a": tok_a,
                         "loss_b": lb,
                         "per_seq_b": per_b,
@@ -83,8 +84,37 @@ def _worker_main(
                 path = msg["path"]
                 alpha = float(msg["alpha"])
                 seqs = msg["seqs"]
+                return_per_token = bool(msg.get("return_per_token", False))
                 evaluator.sync_from_fp32(fp32_base)
                 apply_update(path, evaluator._param_map, model_cfg, alpha=alpha)
+                if return_per_token:
+                    mean_loss, per_seq, total_tok, per_tok = evaluator.evaluate_sequences_with_tokens(seqs)
+                else:
+                    mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
+                    per_tok = None
+                out_msg: dict[str, Any] = {
+                    "gpu_id": gpu_id,
+                    "req_id": req_id,
+                    "ok": True,
+                    "op": op,
+                    "alpha": alpha,
+                    "mean_loss": mean_loss,
+                    "per_seq": per_seq,
+                    "total_tokens": total_tok,
+                    "seconds": round(time.monotonic() - ts, 2),
+                }
+                if per_tok is not None:
+                    out_msg["per_tok"] = per_tok
+                res_q.put(out_msg)
+            elif op == "eval_merged_trial":
+                weighted_paths = msg["weighted_paths"]
+                alpha = float(msg["alpha"])
+                seqs = msg["seqs"]
+                evaluator.sync_from_fp32(fp32_base)
+                for p, w in weighted_paths:
+                    wf = float(w)
+                    if wf != 0.0:
+                        apply_update(p, evaluator._param_map, model_cfg, alpha=alpha * wf)
                 mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
                 res_q.put(
                     {
@@ -96,6 +126,24 @@ def _worker_main(
                         "mean_loss": mean_loss,
                         "per_seq": per_seq,
                         "total_tokens": total_tok,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
+            elif op == "commit_merged":
+                weighted_paths = msg["weighted_paths"]
+                alpha = float(msg["alpha"])
+                modified = 0
+                for p, w in weighted_paths:
+                    wf = float(w)
+                    if wf != 0.0:
+                        modified += apply_update(p, fp32_base, model_cfg, alpha=alpha * wf)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "modified": modified,
                         "seconds": round(time.monotonic() - ts, 2),
                     }
                 )
@@ -282,6 +330,8 @@ class SyncGpuPool:
         self,
         trials: Sequence[tuple[str, float, Any]],
         seqs: Sequence[Sequence[int]],
+        *,
+        return_per_token: bool = False,
     ) -> list[tuple[Any, dict[str, Any]]]:
         """Run (path, alpha, tag) trials across all GPUs in parallel.
 
@@ -332,6 +382,7 @@ class SyncGpuPool:
                                 "path": str(path),
                                 "alpha": float(alpha),
                                 "seqs": seqs_list,
+                                "return_per_token": bool(return_per_token),
                             }
                         )
                         in_flight[gid] = (pending_idx, tag, req_id)
@@ -368,6 +419,92 @@ class SyncGpuPool:
             raise first_error
 
         return [r for r in results if r is not None]
+
+    def eval_merged_trials_parallel(
+        self,
+        weighted_paths: Sequence[tuple[str, float]],
+        alphas: Sequence[float],
+        seqs: Sequence[Sequence[int]],
+    ) -> list[tuple[float, dict[str, Any]]]:
+        """Run 1D line search over alphas for a joint weighted merge across all GPUs in parallel."""
+        seqs_list = list(seqs)
+        wp_list = [(str(p), float(w)) for p, w in weighted_paths if float(w) != 0.0]
+        alpha_list = [float(a) for a in alphas]
+        results: list[Optional[tuple[float, dict[str, Any]]]] = [None] * len(alpha_list)
+        next_idx = 0
+        in_flight: dict[int, tuple[int, float, int]] = {}
+        first_error: Optional[RuntimeError] = None
+
+        while (next_idx < len(alpha_list) and first_error is None) or in_flight:
+            if first_error is None:
+                for gid in range(self.num_gpus):
+                    if gid not in in_flight and next_idx < len(alpha_list):
+                        idx = next_idx
+                        next_idx += 1
+                        a = alpha_list[idx]
+                        req_id = self._next_id()
+                        self._cmd_qs[gid].put(
+                            {
+                                "op": "eval_merged_trial",
+                                "req_id": req_id,
+                                "weighted_paths": wp_list,
+                                "alpha": a,
+                                "seqs": seqs_list,
+                            }
+                        )
+                        in_flight[gid] = (idx, a, req_id)
+
+            progressed = False
+            for gid in list(in_flight.keys()):
+                try:
+                    res = self._res_qs[gid].get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                idx, a, expected_req_id = in_flight[gid]
+                if res.get("req_id") != expected_req_id:
+                    logger.warning(
+                        "Discarding stale GPU %d response req_id=%s (expected %s, op=%s)",
+                        gid,
+                        res.get("req_id"),
+                        expected_req_id,
+                        res.get("op"),
+                    )
+                    progressed = True
+                    continue
+                in_flight.pop(gid)
+                if not res.get("ok"):
+                    if first_error is None:
+                        first_error = RuntimeError(f"eval_merged_trial failed on GPU {gid} (alpha={a}): {res}")
+                else:
+                    results[idx] = (a, res)
+                progressed = True
+            if not progressed:
+                time.sleep(0.05)
+
+        if first_error is not None:
+            raise first_error
+
+        return [r for r in results if r is not None]
+
+    def commit_merged_all(self, weighted_paths: Sequence[tuple[str, float]], alpha: float) -> None:
+        wp_list = [(str(p), float(w)) for p, w in weighted_paths if float(w) != 0.0]
+        req_id = self._next_id()
+        for gid in range(self.num_gpus):
+            self._cmd_qs[gid].put(
+                {
+                    "op": "commit_merged",
+                    "req_id": req_id,
+                    "weighted_paths": wp_list,
+                    "alpha": float(alpha),
+                }
+            )
+        first_error: Optional[RuntimeError] = None
+        for gid in range(self.num_gpus):
+            res = self._get_response(gid, req_id, timeout=600)
+            if not res.get("ok") and first_error is None:
+                first_error = RuntimeError(f"commit_merged failed on GPU {gid}: {res}")
+        if first_error is not None:
+            raise first_error
 
     def commit_delta_all(self, path: str | Path, alpha: float) -> None:
         req_id = self._next_id()
