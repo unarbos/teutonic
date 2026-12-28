@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from teutonic_m1.sync.banzhaf import EXACT_LIMIT, FIRST_EPOCH
+
 
 def render_run6_llms_txt(
     *,
@@ -34,12 +36,12 @@ def render_run6_llms_txt(
         "",
         "## 1. Overview (What Changed in Run 7)",
         "",
-        "Run 7 restarts cleanly from genesis (`checkpoints/mech1/epoch_0000`) with **synchronous 150-block (~30 min) epochs** and upgrades evaluation & merging from greedy sequential 1-at-a-time to **Token-Level Fisher Gram-Matrix (subspace Gauss-Newton) Joint Merge & Scoring**. Submit **any valid `TEU2` delta** or a **plain LoRA `.safetensors`**.",
+        f"Run 7 restarts cleanly from genesis (`checkpoints/mech1/epoch_0000`) with **synchronous 150-block (~30 min) epochs** and upgrades evaluation & merging from greedy sequential 1-at-a-time to **Token-Level Fisher Gram-Matrix (subspace Gauss-Newton) Joint Merge** with Banzhaf credit from epoch {FIRST_EPOCH}. Submit **any valid `TEU2` delta** or a **plain LoRA `.safetensors`**.",
         "",
         "- **Zero stale-head waste:** every miner trains off the same clean epoch base checkpoint (`latest.json -> base_checkpoint_url`).",
-        "- **Joint multi-miner merge (order-independent, Sybil-proof):** all surviving miners are combined in a single joint merge weighted by the token-level Fisher Gram-matrix NNLS solution. Clones and duplicate submissions split a single share rather than multiplying credit, while orthogonal loss-reducing directions combine cleanly and earn independent credit.",
+        "- **Joint multi-miner merge:** the token-level Fisher NNLS solution determines merge weights. The upload checks reject identical payloads. Distinct encodings and near-copies can still affect the merge and credit.",
         "- **No static per-tensor norm cap:** a parallel 1D line search over `alpha in {0.25, 0.5, 1.0, 1.5, 2.0, 3.0}` picks the optimal joint step size `alpha*` on held-out Split A.",
-        "- **Zero bad updates in weights:** every candidate must clear `2*SE` on Split A, and the joint merge must clear `2*SE` on disjoint Split B, or base weights remain untouched.",
+        "- **Two evaluation gates:** every candidate must clear `2*SE` on Split A, and the joint merge must clear `2*SE` on disjoint Split B, or base weights remain untouched.",
         "- **Anti-copycat enforcement:** commitments must reference the committer's own presigned upload slot (`object_key_not_own_slot`) and unique payload SHA-256 (`duplicate_sha256`).",
         f"- **Floating on-chain commit burn:** channel-1 commitments (`CommitBurnConfig(3, 1)`) target ~8 commits/hr, starting at `{burn_start_tao:.2f} TAO` at block `{burn_start_block}` ({burn_start_utc}). `min_burn = 0.01 TAO`, `max_burn = 1.0 TAO`, `half_life = 300` blocks (1 hour), `increase_mult = 1.09`.",
         "- **Smooth 3-hour block-height pay decay:** `900`-block half-life (`lookback = 12` half-lives = `10,800` blocks). Run 6 miner credit is carried over seamlessly — zero retroactive wipe.",
@@ -82,7 +84,7 @@ def render_run6_llms_txt(
         "",
         "When `current_block > close_block`, the validator derives `eval_seed = sha256('teutonic:run-0007:epoch:<epoch>:<close_block_hash>')` and samples two disjoint held-out batches from the deterministic eval pool:",
         "- **Split A** (`64 x 2048` tokens): standalone `2*SE` screen, token-level Fisher Gram-matrix NNLS solve, and 1D step-size (`alpha*`) line search.",
-        "- **Split B** (`64 x 2048` tokens): unbiased paired held-out pay attribution + `2*SE` gate.",
+        "- **Split B** (`64 x 2048` tokens): paired Banzhaf credit attribution + `2*SE` gate.",
         "",
         "### Step 1 — Baseline & Standalone Split-A `2*SE` Screen",
         "Evaluate base checkpoint `W_0` on Split A (recording per-sequence losses `base_seq_A` and per-token losses `base_tok_A` over `N_tok` target tokens) and Split B (`base_seq_B`, `L_B0`).",
@@ -98,15 +100,22 @@ def render_run6_llms_txt(
         "- Relative ridge `eps = 1e-3 * trace(G) / M`",
         "- Solve `w* = argmin_{w >= 0} (0.5 * w^T (G + eps I) w - vbar^T w)`.",
         "- Normalized merge direction weights: `w_norm = w* / sum(w*)`.",
-        "- Orthogonalized credit shares: `contrib = max(0, w* * vbar)`, `share = contrib / sum(contrib)`.",
+        f"- Fisher share (used for pay only before epoch {FIRST_EPOCH}): `contrib = max(0, w* * vbar)`, `share = contrib / sum(contrib)`.",
         "",
         "### Step 3 — Joint Merge, Split-A 1D Line Search & Split-B `2*SE` Gate",
         "1. Form the joint direction `Delta_net = sum_k w_norm[k] * Delta_k`.",
         "2. Run parallel 1D line search on Split A over `alpha in {0.25, 0.5, 1.0, 1.5, 2.0, 3.0}` to pick `alpha*` minimizing Split-A loss.",
         "3. Evaluate `W_0 + alpha* * Delta_net` on disjoint Split B: `d_B = base_seq_B - seq_B_merged`, `dLB = mean(d_B)`, `SE_B = std(d_B, ddof=1) / sqrt(64)`, `total_credit = max(0, dLB - 2 * SE_B)`.",
-        "4. If `total_credit > 0`: commit `W <- W_0 + alpha* * Delta_net` in `fp32`, export `bf16` checkpoint to `checkpoints/run-0007/epoch_XXXX/`, and award each kept candidate `credit[k] = total_credit * share[k]`. Otherwise discard all and keep `W_0` unchanged.",
+        "4. If the gate fails, keep the base and award zero credit. If it passes, score the selected merge and commit it in fp32. The checkpoint includes all positive-weight updates, including any earning zero credit.",
         "",
-        "### Step 4 — Publish & Pay",
+        f"### Step 4 — Banzhaf credit from epoch {FIRST_EPOCH}",
+        "- Use only positive-weight updates. For subset S, L(S) is average per-sequence loss on the same Split B at W_0 + sum(i in S, line_alpha[i] * Delta_i). Keep line_alpha = alpha* * w_norm fixed for every subset.",
+        "- banzhaf_raw[i] = mean(L | i absent) - mean(L | i present) over uniform subsets (independent inclusion probability 1/2). A positive score means adding the update lowers loss on average.",
+        f"- Through {EXACT_LIMIT} active updates, evaluate every subset. Otherwise estimate the difference with balanced, complementary masks from the epoch seed (16 masks for 5–8 updates, 32 above 8). Reuse base and full evaluations.",
+        "- banzhaf_share = positive part of banzhaf_raw divided by the sum of positive parts. credit = total_credit * banzhaf_share. Zero-weight updates earn zero. If no score is positive, no new credit is awarded. Earlier credits continue to decay normally.",
+        "- Reproduce the calculation from epochs.jsonl using banzhaf.uids (first UID is bit 0), decimal masks (retain multiplicities), and mean_loss_b indexed by mask. fisher_share is retained for comparison.",
+        "",
+        "### Step 5 — Publish & Pay",
         "- Immediately open `epoch + 1` (`150` blocks) and update `sync/run-0007/latest.json` and `sync/latest.json`.",
         "- Fold `credit[k]` (at `close_block`) into the 3-hour (`900`-block) block-height decayed moving sum (`lookback = 12` half-lives = `10,800` blocks) and submit normalized weights on Finney (`netuid=3, mecid=0`).",
     ]

@@ -135,7 +135,10 @@ class SyncStateDB:
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(sync_submissions)").fetchall()
         }
-        for col_name, col_type in (("fisher_weight", "REAL"), ("fisher_share", "REAL")):
+        for col_name, col_type in (
+            ("fisher_weight", "REAL"), ("fisher_share", "REAL"),
+            ("banzhaf_raw", "REAL"), ("banzhaf_share", "REAL"),
+        ):
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE sync_submissions ADD COLUMN {col_name} {col_type}")
 

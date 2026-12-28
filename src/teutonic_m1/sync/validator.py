@@ -57,6 +57,7 @@ from teutonic_m1.stream.r2_stream import (
 
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
 from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
+from teutonic_m1.sync import banzhaf
 from teutonic_m1.sync.fisher import DEFAULT_FISHER_REL_RIDGE, solve_fisher_merge
 from teutonic_m1.sync.updates import validate_sync_update
 from teutonic_m1.sync.gpu_worker import SyncGpuPool
@@ -316,7 +317,6 @@ class SyncResidualValidator:
                             "rule": "token_fisher_gram_nnls",
                             "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
                             "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
-                            "credit": "max(0, mean_B - 2*SE_B) * share_k",
                             "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
                             "pay_carryover": True,
                         },
@@ -324,6 +324,10 @@ class SyncResidualValidator:
                     "data_prefix": f"sync/{RUN_ID}/",
                 }
             )
+        for run in runs_list:
+            if run.get("id") == RUN_ID:
+                scoring = run.setdefault("config", {}).setdefault("scoring", {})
+                scoring.update(credit=banzhaf.CREDIT_RULE, banzhaf_from_epoch=banzhaf.FIRST_EPOCH)
         payload = {
             "schema_version": 1,
             "updated_at_utc": now_iso,
@@ -392,7 +396,9 @@ class SyncResidualValidator:
                 "seq_len": DEFAULT_EVAL_SEQ_LEN,
                 "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
                 "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
-                "credit_rule": "max(0, mean_B - 2*SE_B) * share_k",
+                "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
+                "banzhaf_from_epoch": banzhaf.FIRST_EPOCH,
+                "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
                 "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
             },
         }
@@ -407,6 +413,10 @@ class SyncResidualValidator:
         for ep in epochs:
             subs = self.db.list_submissions(epoch=int(ep["epoch"]))
             rec = dict(ep)
+            rec["credit_rule"] = banzhaf.credit_rule(int(ep["epoch"]))
+            audit = self.db.get_meta(f"banzhaf:{ep['epoch']}")
+            if audit and ep["status"] == "published":
+                rec["banzhaf"] = json.loads(audit)
             rec["submissions"] = [
                 {
                     k: s.get(k)
@@ -434,6 +444,8 @@ class SyncResidualValidator:
                         "credit",
                         "fisher_weight",
                         "fisher_share",
+                        "banzhaf_raw",
+                        "banzhaf_share",
                         "rank_order",
                         "eval_seconds",
                         "evaluated_at_utc",
@@ -536,6 +548,7 @@ class SyncResidualValidator:
                     "latest_loss_b": latest_loss,
                     "latest_bpb_b": latest_bpb,
                     "eval_progress": dict(self._eval_status),
+                    "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
                     "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
                 },
                 "epochs": [
@@ -593,6 +606,10 @@ class SyncResidualValidator:
                             "delta_loss_b",
                             "se_b",
                             "credit",
+                            "fisher_weight",
+                            "fisher_share",
+                            "banzhaf_raw",
+                            "banzhaf_share",
                             "rank_order",
                             "eval_seconds",
                             "evaluated_at_utc",
@@ -1002,7 +1019,11 @@ class SyncResidualValidator:
                     best_gpu = int(best_r["gpu_id"])
 
                     # Step 4: Paired Split-B 2*SE Gate on the winning merged model
-                    res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
+                    if self.gpu_pool.num_gpus < len(FISHER_LINE_SEARCH_ALPHAS):
+                        # Another trial may have overwritten the winning GPU's model.
+                        res_b = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [best_a], seqs_b)[0][1]
+                    else:
+                        res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
                     ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
                     d_b = ell_B0 - ell_B_new
                     dLB = float(np.mean(d_b))
@@ -1013,12 +1034,31 @@ class SyncResidualValidator:
                     )
                     total_credit = compute_credit(dLB, se_b)
                     new_lb = float(res_b["mean_loss"])
+                    shares = fisher.share
+                    raw = None
+                    if total_credit > 0.0 and epoch_id >= banzhaf.FIRST_EPOCH:
+                        active = np.flatnonzero(fisher.w_norm > 0.0)
+                        self._eval_status = {"phase": "banzhaf", "epoch": epoch_id, "active": len(active)}
+                        self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
+                        # Complete and validate attribution before mutating any worker's base.
+                        result = banzhaf.attribute(
+                            weighted_paths, best_a, eval_seed, ell_B0, ell_B_new,
+                            lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
+                        )
+                        shares = np.zeros_like(fisher.share)
+                        raw = np.zeros_like(fisher.share)
+                        shares[active] = result.share
+                        raw[active] = result.raw
+                        audit = dict(result.audit, uids=[int(kept_subs[i]["uid"]) for i in active])
+                        self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                        logger.warning("Epoch %d Banzhaf %s: %d active, %d masks, total share %.4f",
+                                       epoch_id, audit["method"], len(active), len(audit["masks"]), shares.sum())
                     total_eval_s = round(time.monotonic() - t_eval_start, 2)
 
                     # Rank kept candidates by share descending
                     order = sorted(
                         range(len(kept_subs)),
-                        key=lambda k: (float(fisher.share[k]), float(fisher.w_norm[k])),
+                        key=lambda k: (float(shares[k]), float(fisher.w_norm[k])),
                         reverse=True,
                     )
                     rank_by_k = {k: r for r, k in enumerate(order, start=1)}
@@ -1031,64 +1071,35 @@ class SyncResidualValidator:
                             blk = int(s["block_number"])
                             ext = int(s["extrinsic_index"])
                             wk = float(fisher.w_norm[k])
-                            shk = float(fisher.share[k])
-                            if shk > 0.0:
-                                cred_k = total_credit * shk
-                                accepted_count += 1
-                                self.db.update_submission(
-                                    epoch_id,
-                                    blk,
-                                    ext,
-                                    status="accepted",
-                                    screen_alpha=1.0,
-                                    screen_gain_a=kept_vbar_seq[k],
-                                    line_alpha=best_a * wk,
-                                    loss_a_before=L_A0,
-                                    loss_a_after=L_A,
-                                    loss_b_before=L_B0,
-                                    loss_b_after=L_B,
-                                    delta_loss_b=dLB,
-                                    se_b=se_b,
-                                    credit=cred_k,
-                                    fisher_weight=wk,
-                                    fisher_share=shk,
-                                    rank_order=rank_by_k[k],
-                                    eval_seconds=total_eval_s,
-                                    evaluated_at_utc=utc_now_iso(),
-                                )
+                            shk = float(shares[k])
+                            # Inclusion in the checkpoint and positive credit are distinct.
+                            merged = wk > 0.0 if raw is not None else shk > 0.0
+                            accepted_count += int(merged)
+                            self.db.update_submission(
+                                epoch_id, blk, ext,
+                                status="accepted" if merged else "discarded",
+                                screen_alpha=1.0,
+                                screen_gain_a=kept_vbar_seq[k],
+                                line_alpha=best_a * wk if merged else 0.0,
+                                loss_a_before=L_A0,
+                                loss_a_after=L_A,
+                                loss_b_before=L_B0,
+                                loss_b_after=L_B,
+                                delta_loss_b=dLB,
+                                se_b=se_b,
+                                credit=total_credit * shk,
+                                fisher_weight=wk,
+                                fisher_share=float(fisher.share[k]),
+                                banzhaf_raw=float(raw[k]) if raw is not None else None,
+                                banzhaf_share=shk if raw is not None else None,
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                            if merged:
                                 logger.warning(
                                     "Epoch %d uid=%d ACCEPTED: alpha*=%.2f w=%.3f share=%.3f dLB=+%.5f SE_B=%.5f credit=%.5f L_B=%.5f",
-                                    epoch_id,
-                                    s["uid"],
-                                    best_a,
-                                    wk,
-                                    shk,
-                                    dLB,
-                                    se_b,
-                                    cred_k,
-                                    L_B,
-                                )
-                            else:
-                                self.db.update_submission(
-                                    epoch_id,
-                                    blk,
-                                    ext,
-                                    status="discarded",
-                                    screen_alpha=1.0,
-                                    screen_gain_a=kept_vbar_seq[k],
-                                    line_alpha=0.0,
-                                    loss_a_before=L_A0,
-                                    loss_a_after=L_A,
-                                    loss_b_before=L_B0,
-                                    loss_b_after=L_B,
-                                    delta_loss_b=dLB,
-                                    se_b=se_b,
-                                    credit=0.0,
-                                    fisher_weight=wk,
-                                    fisher_share=0.0,
-                                    rank_order=rank_by_k[k],
-                                    eval_seconds=total_eval_s,
-                                    evaluated_at_utc=utc_now_iso(),
+                                    epoch_id, s["uid"], best_a, wk, shk, dLB, se_b, total_credit * shk, L_B,
                                 )
                     else:
                         for k, s in enumerate(kept_subs):

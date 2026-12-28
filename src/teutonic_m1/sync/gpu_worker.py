@@ -427,21 +427,37 @@ class SyncGpuPool:
         seqs: Sequence[Sequence[int]],
     ) -> list[tuple[float, dict[str, Any]]]:
         """Run 1D line search over alphas for a joint weighted merge across all GPUs in parallel."""
+        paths = [(str(p), float(w)) for p, w in weighted_paths if float(w) != 0.0]
+        return self._eval_weighted_jobs([(paths, float(a)) for a in alphas], seqs)
+
+    def eval_subsets_parallel(
+        self,
+        subsets: Sequence[Sequence[tuple[str, float]]],
+        alpha: float,
+        seqs: Sequence[Sequence[int]],
+    ) -> list[list[float]]:
+        """Evaluate each subset from the same unmodified FP32 base."""
+        trials = self._eval_weighted_jobs([(paths, alpha) for paths in subsets], seqs)
+        return [result["per_seq"] for _, result in trials]
+
+    def _eval_weighted_jobs(
+        self,
+        jobs: Sequence[tuple[Sequence[tuple[str, float]], float]],
+        seqs: Sequence[Sequence[int]],
+    ) -> list[tuple[float, dict[str, Any]]]:
         seqs_list = list(seqs)
-        wp_list = [(str(p), float(w)) for p, w in weighted_paths if float(w) != 0.0]
-        alpha_list = [float(a) for a in alphas]
-        results: list[Optional[tuple[float, dict[str, Any]]]] = [None] * len(alpha_list)
+        results: list[Optional[tuple[float, dict[str, Any]]]] = [None] * len(jobs)
         next_idx = 0
         in_flight: dict[int, tuple[int, float, int]] = {}
         first_error: Optional[RuntimeError] = None
 
-        while (next_idx < len(alpha_list) and first_error is None) or in_flight:
+        while (next_idx < len(jobs) and first_error is None) or in_flight:
             if first_error is None:
                 for gid in range(self.num_gpus):
-                    if gid not in in_flight and next_idx < len(alpha_list):
+                    if gid not in in_flight and next_idx < len(jobs):
                         idx = next_idx
                         next_idx += 1
-                        a = alpha_list[idx]
+                        wp_list, a = jobs[idx]
                         req_id = self._next_id()
                         self._cmd_qs[gid].put(
                             {
