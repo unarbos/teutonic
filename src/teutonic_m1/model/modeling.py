@@ -8,6 +8,7 @@ from typing import Optional, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from transformers import AutoModelForCausalLM, DynamicCache, GenerationMixin, PreTrainedModel
 from transformers.cache_utils import Cache
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -309,6 +310,34 @@ class LoopedQwenModel(LoopedQwenPreTrainedModel):
         self.gradient_checkpointing = False
         self.post_init()
 
+    def _run_layer(
+        self,
+        layer: nn.Module,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        past_key_values: Optional[Cache],
+        slot: int,
+    ) -> torch.Tensor:
+        """Apply one decoder layer, recomputing it in backward when gradient checkpointing is on."""
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return torch.utils.checkpoint.checkpoint(
+                layer,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                past_key_values,
+                slot,
+                use_reentrant=False,
+            )
+        return layer(
+            hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            cache_slot_idx=slot,
+        )
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
 
@@ -367,12 +396,13 @@ class LoopedQwenModel(LoopedQwenPreTrainedModel):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
             slot = self.config.kv_slot_prelude(i)
-            hidden_states = layer(
+            hidden_states = self._run_layer(
+                layer,
                 hidden_states,
-                position_embeddings=position_embeddings,
-                attention_mask=causal_mask,
-                past_key_values=past_key_values,
-                cache_slot_idx=slot,
+                position_embeddings,
+                causal_mask,
+                past_key_values,
+                slot,
             )
 
         prelude_states = hidden_states
@@ -392,12 +422,13 @@ class LoopedQwenModel(LoopedQwenPreTrainedModel):
                 if output_hidden_states:
                     all_hidden_states += (hidden_states,)
                 slot = self.config.kv_slot_core(loop_idx, core_idx)
-                hidden_states = layer(
+                hidden_states = self._run_layer(
+                    layer,
                     hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=causal_mask,
-                    past_key_values=past_key_values,
-                    cache_slot_idx=slot,
+                    position_embeddings,
+                    causal_mask,
+                    past_key_values,
+                    slot,
                 )
 
         # 3. Coda layers
@@ -405,12 +436,13 @@ class LoopedQwenModel(LoopedQwenPreTrainedModel):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
             slot = self.config.kv_slot_coda(i)
-            hidden_states = layer(
+            hidden_states = self._run_layer(
+                layer,
                 hidden_states,
-                position_embeddings=position_embeddings,
-                attention_mask=causal_mask,
-                past_key_values=past_key_values,
-                cache_slot_idx=slot,
+                position_embeddings,
+                causal_mask,
+                past_key_values,
+                slot,
             )
 
         hidden_states = self.norm(hidden_states)

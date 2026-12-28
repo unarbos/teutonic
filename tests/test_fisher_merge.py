@@ -25,8 +25,13 @@ def test_fisher_single_candidate() -> None:
     v1 = np.array([0.1, 0.2, 0.05, 0.15], dtype=np.float64)
     res = solve_fisher_merge([v1])
     assert res.valid
-    np.testing.assert_allclose(res.w_norm, [1.0], atol=1e-12)
+    # Single candidate applies its Fisher coefficient directly (line search picks alpha).
+    g = float(np.mean(v1 * v1))
+    np.testing.assert_allclose(res.w_norm, [float(v1.mean()) / (g * 1.001)], rtol=1e-12)
     np.testing.assert_allclose(res.share, [1.0], atol=1e-12)
+    # Rescaling the candidate by c divides its coefficient by c.
+    res_half = solve_fisher_merge([0.5 * v1])
+    np.testing.assert_allclose(0.5 * res_half.w_norm, res.w_norm, rtol=1e-12)
 
 
 def test_fisher_sybil_invariance_exact_and_ridged() -> None:
@@ -65,8 +70,54 @@ def test_fisher_sybil_invariance_exact_and_ridged() -> None:
     assert cos_sim_r > 0.999999, f"ridged merged direction shifted: cos={cos_sim_r}"
 
 
+def _scale_case():
+    rng = np.random.default_rng(7)
+    n_tok = 4096
+    common = rng.normal(0.05, 0.2, size=n_tok)
+    v1 = common + rng.normal(0.08, 0.3, size=n_tok)
+    v2 = 0.3 * common + rng.normal(0.06, 0.25, size=n_tok)
+    v3 = rng.normal(0.04, 0.3, size=n_tok)
+    return v1, v2, v3
+
+
+def test_fisher_per_candidate_scale_invariance() -> None:
+    v1, v2, v3 = _scale_case()
+    base = solve_fisher_merge([v1, v2, v3])
+    assert base.valid
+    base_applied = np.stack([v1, v2, v3], axis=1) @ base.w_norm
+    for c in (0.5, 0.1, 0.01, 10.0, 100.0):
+        res = solve_fisher_merge([c * v1, v2, v3])
+        assert res.valid
+        # Applied update w_k * Delta_k is unchanged by rescaling candidate 1 by c.
+        applied = np.stack([c * v1, v2, v3], axis=1) @ res.w_norm
+        np.testing.assert_allclose(applied, base_applied, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(res.w_norm[0] * c, base.w_norm[0], rtol=1e-9)
+        np.testing.assert_allclose(res.w_norm[1:], base.w_norm[1:], rtol=1e-9)
+        # Fisher shares are unchanged too.
+        np.testing.assert_allclose(res.share, base.share, rtol=1e-9, atol=1e-12)
+
+
+def test_fisher_ridge_robust_to_loss_spike() -> None:
+    v1, v2, v3 = _scale_case()
+    rng = np.random.default_rng(11)
+    base = solve_fisher_merge([v1, v2, v3])
+    spike = rng.normal(0.0, 1.0, size=v1.size)
+    spike[: v1.size // 4] -= 400.0  # huge loss spike on a quarter of the tokens
+    poisoned = solve_fisher_merge([v1, v2, v3, spike])
+    assert base.valid and poisoned.valid
+    # eps is unchanged by the spike, and the honest coefficients barely move.
+    np.testing.assert_allclose(poisoned.eps, base.eps, rtol=1e-12)
+    np.testing.assert_allclose(poisoned.w_norm[:3], base.w_norm, rtol=1e-3)
+    # The old mean-diagonal ridge would have been inflated by the spike.
+    V = np.stack([v1, v2, v3, spike], axis=1)
+    G = (V.T @ V) / V.shape[0]
+    assert 1e-3 * np.trace(G) / 4 > 100 * poisoned.eps
+
+
 if __name__ == "__main__":
     test_nnls_kkt_optimality_random_spd()
     test_fisher_single_candidate()
     test_fisher_sybil_invariance_exact_and_ridged()
+    test_fisher_per_candidate_scale_invariance()
+    test_fisher_ridge_robust_to_loss_spike()
     print("ALL FISHER MERGE TESTS PASSED")

@@ -119,7 +119,9 @@ def test_epoch_credit_publishing_and_decay(tmp_path):
     assert new_ep["epoch"] == bz.FIRST_EPOCH + 1
     jobs, a, seqs = v.gpu_pool.eval_subsets_parallel.call_args.args
     assert seqs == [[i] for i in range(64, 128)]
-    assert [job[0][1] for job in jobs] == pytest.approx([.5, .5])
+    # Symmetric candidates get equal Fisher coefficients, applied directly (not normalized to sum 1).
+    w_jobs = [job[0][1] for job in jobs]
+    assert w_jobs[0] == pytest.approx(w_jobs[1]) and w_jobs[0] > 0
     v.gpu_pool.commit_merged_all.assert_called_once_with(jobs[0] + jobs[1], a)
     ep = json.loads((tmp_path / "epochs.jsonl").read_text())
     assert ep["banzhaf"]["uids"] == [101, 102]

@@ -945,7 +945,7 @@ class SyncResidualValidator:
         if dedup_valid:
             t_eval_start = time.monotonic()
             self._eval_status = {
-                "phase": "screening",
+                "phase": "split_a_measurement",
                 "epoch": epoch_id,
                 "candidates": len(dedup_valid),
             }

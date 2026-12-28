@@ -93,10 +93,15 @@ def solve_fisher_merge(
 ) -> FisherSolveResult:
     """Solve token-level Fisher Gram-matrix NNLS for joint merge weights and credit shares.
 
+    Scale invariant: rescaling any candidate's delta by c > 0 divides its
+    coefficient by c, leaving the applied update and the credit shares unchanged.
+    ``w_norm`` holds the applied coefficients (not normalized to sum to 1).
+
     Args:
         v_tok_list: Sequence of M 1D arrays, each of shape (N_tok,), where
             v_tok_list[k] = base_tok_A - cand_k_tok_A.
-        rel_ridge: Relative ridge multiplier on trace(G) / M.
+        rel_ridge: Relative ridge multiplier on the median diagonal of the
+            per-candidate scale-normalized Gram matrix.
     """
     m = len(v_tok_list)
     if m == 0:
@@ -111,44 +116,56 @@ def solve_fisher_merge(
 
     G = (V.T @ V) / float(n_tok)
     vbar = V.mean(axis=0)
-    tr = float(np.trace(G))
-    eps = float(rel_ridge) * tr / float(m) if tr > 0.0 else 1e-9
 
-    if m == 1:
-        if float(vbar[0]) <= 0.0:
-            z = np.zeros((1,), dtype=np.float64)
-            return FisherSolveResult(w_star=z, w_norm=z, share=z, vbar=vbar, eps=eps, valid=False)
-        w_star = np.array([float(vbar[0]) / float(G[0, 0] + eps)], dtype=np.float64)
-        ones = np.ones((1,), dtype=np.float64)
+    # Solve in per-candidate scale-normalized coordinates u_k = w_k * n_k, where
+    # n_k = sqrt(G_kk) is the RMS token loss drop of candidate k. Rescaling a
+    # candidate's delta by c > 0 scales n_k by c and leaves the normalized system
+    # unchanged, so the applied update w_k * Delta_k is invariant to it.
+    norms = np.sqrt(np.maximum(np.diag(G), 0.0))
+    live = norms > 0.0
+    safe = np.where(live, norms, 1.0)
+    G_hat = G / np.outer(safe, safe)
+    b_hat = np.where(live, vbar / safe, 0.0)
+    # Robust ridge from the median normalized diagonal (1.0 for every nonzero
+    # candidate), so one huge-loss-spike submission cannot inflate eps.
+    eps = float(rel_ridge) * float(np.median(np.diag(G_hat)[live])) if np.any(live) else 1e-9
+
+    def finish(w_star: np.ndarray, valid_direction: bool) -> FisherSolveResult:
+        w_sum = float(w_star.sum())
+        if not valid_direction or not np.isfinite(w_sum) or w_sum <= 0.0:
+            z = np.zeros((m,), dtype=np.float64)
+            return FisherSolveResult(w_star=w_star, w_norm=z, share=z, vbar=vbar, eps=eps, valid=False)
+        # Apply the Fisher coefficients directly (the Split-A line search picks
+        # the step size) instead of normalizing by sum(w*), which is scale dependent.
+        w_norm = w_star.copy()
+        contrib = np.maximum(0.0, w_star * vbar)
+        c_sum = float(contrib.sum())
+        if not np.isfinite(c_sum) or c_sum <= 0.0:
+            z = np.zeros((m,), dtype=np.float64)
+            return FisherSolveResult(w_star=w_star, w_norm=w_norm, share=z, vbar=vbar, eps=eps, valid=False)
+        share = contrib / c_sum
         return FisherSolveResult(
             w_star=w_star,
-            w_norm=ones,
-            share=ones.copy(),
+            w_norm=w_norm,
+            share=share,
             vbar=vbar,
             eps=eps,
             valid=True,
         )
 
-    A = G + eps * np.eye(m, dtype=np.float64)
-    w_star = nnls_qp(A, vbar)
-    w_sum = float(w_star.sum())
-    if not np.isfinite(w_sum) or w_sum <= 0.0:
-        z = np.zeros((m,), dtype=np.float64)
-        return FisherSolveResult(w_star=w_star, w_norm=z, share=z, vbar=vbar, eps=eps, valid=False)
+    if m == 1:
+        if float(vbar[0]) <= 0.0 or not bool(live[0]):
+            return finish(np.zeros((1,), dtype=np.float64), False)
+        u = float(b_hat[0]) / float(G_hat[0, 0] + eps)
+        return finish(np.array([u / float(safe[0])], dtype=np.float64), True)
 
-    w_norm = w_star / w_sum
-    contrib = np.maximum(0.0, w_star * vbar)
-    c_sum = float(contrib.sum())
-    if not np.isfinite(c_sum) or c_sum <= 0.0:
-        z = np.zeros((m,), dtype=np.float64)
-        return FisherSolveResult(w_star=w_star, w_norm=w_norm, share=z, vbar=vbar, eps=eps, valid=False)
-
-    share = contrib / c_sum
-    return FisherSolveResult(
-        w_star=w_star,
-        w_norm=w_norm,
-        share=share,
-        vbar=vbar,
-        eps=eps,
-        valid=True,
-    )
+    A = G_hat + eps * np.eye(m, dtype=np.float64)
+    # Zero-norm candidates carry no direction: keep them out of the solve.
+    dead = ~live
+    if np.any(dead):
+        A[dead, :] = 0.0
+        A[:, dead] = 0.0
+        A[dead, dead] = 1.0
+    u_star = nnls_qp(A, b_hat)
+    u_star[dead] = 0.0
+    return finish(u_star / safe, True)
