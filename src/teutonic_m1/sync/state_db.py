@@ -318,12 +318,16 @@ class SyncStateDB:
             )
 
     def has_earlier_commit_with_sha(self, sha256_hex: str, block_number: int, extrinsic_index: int) -> bool:
-        """True if any submission (any epoch, any hotkey) committed this sha256 at an earlier (block, idx)."""
+        """True if any non-rejected submission (any epoch, any hotkey) committed this sha256 at an earlier (block, idx).
+
+        Rejected commits (download_failed, wrong slot, ...) don't claim the sha256, so the owner can retry.
+        """
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT 1 FROM sync_submissions
                 WHERE sha256_hex = ?
+                  AND status != 'rejected'
                   AND (block_number < ? OR (block_number = ? AND extrinsic_index < ?))
                 LIMIT 1
                 """,

@@ -28,3 +28,13 @@ def test_earliest_sha_wins(tmp_path):
     assert db.has_earlier_commit_with_sha("aa", 200, 0)
     assert db.has_earlier_commit_with_sha("aa", 100, 6)
     assert not db.has_earlier_commit_with_sha("bb", 300, 0)
+
+
+def test_rejected_commit_does_not_claim_sha(tmp_path):
+    db = SyncStateDB(tmp_path / "s.db")
+    _ins(db, 24, 100, 0, 1288, "cc")  # front-run copy / early commit
+    db.update_submission(24, 100, 0, status="rejected", reject_reason="object_key_not_own_slot")
+    _ins(db, 24, 101, 0, 666, "cc")
+    assert not db.has_earlier_commit_with_sha("cc", 101, 0)
+    _ins(db, 24, 102, 0, 7, "cc")
+    assert db.has_earlier_commit_with_sha("cc", 102, 0)  # owner's pending/accepted commit still blocks copies
