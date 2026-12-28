@@ -49,7 +49,7 @@ def test_sparse_10pct_teu2_unchanged(tmp_path):
     path = tmp_path / "s.teu"
     encode_sparse_bitmap_teu2(_delta(), CFG, path)
     ok_old, _, _ = validate_teu2_sparse_full_model(path, CFG)
-    ok, reason, stats = validate_sync_update(path, CFG)
+    ok, reason, stats = validate_sync_update(path, CFG, allow_teu2=True)
     assert ok_old and ok, reason
     assert stats["format"] == "teu2"
     for alpha in (0.35, 1.0):
@@ -68,7 +68,7 @@ def test_unrestricted_teu2_partial_layers(tmp_path, dtype):
     encode_teu2(_delta(names=names), CFG, path, dtype=dtype)
     ok_old, _, _ = validate_teu2_sparse_full_model(path, CFG)
     assert not ok_old  # old policy rejected partial / non-bitmap layouts
-    ok, reason, stats = validate_sync_update(path, CFG)
+    ok, reason, stats = validate_sync_update(path, CFG, allow_teu2=True)
     assert ok, reason
     base = _state()
     snap = _clone(base)
@@ -86,7 +86,7 @@ def test_unrestricted_teu2_partial_layers(tmp_path, dtype):
 def test_dense_k_above_10pct_accepted(tmp_path):
     path = tmp_path / "dense.teu"
     encode_sparse_bitmap_teu2(_delta(), CFG, path, max_k_per_chunk=4096)
-    ok, reason, _ = validate_sync_update(path, CFG)
+    ok, reason, _ = validate_sync_update(path, CFG, allow_teu2=True)
     assert ok, reason
     st = _state()
     apply_update(path, st, CFG, alpha=1.0)
@@ -97,10 +97,10 @@ def _lora_file(tmp_path, name, extra=None, metadata=None, plain=False):
     out, inf = dict(SPECS)[q]
     r = 4
     g = torch.Generator().manual_seed(3)
-    a = torch.randn(r, inf, generator=g) * 0.05
-    b = torch.randn(out, r, generator=g) * 0.05
+    a = (torch.randn(r, inf, generator=g) * 0.05).to(torch.bfloat16)
+    b = (torch.randn(out, r, generator=g) * 0.05).to(torch.bfloat16)
     norm = next(n for n, s in SPECS if len(s) == 1)
-    d = torch.randn(dict(SPECS)[norm], generator=g) * 0.01
+    d = (torch.randn(dict(SPECS)[norm], generator=g) * 0.01).to(torch.bfloat16)
     if plain:
         tensors = {f"{q}.lora_A": a, f"{q}.lora_B": b, f"{norm}.delta": d}
     else:
@@ -130,8 +130,8 @@ def test_lora_apply_revert_merge(tmp_path, plain, metadata):
     snap = _clone(base)
     merged = _clone(base)
     apply_update(path, base, CFG, alpha=alpha)
-    exp_q = snap[q] + alpha * scale * (b @ a)
-    exp_n = snap[norm] + alpha * d
+    exp_q = snap[q] + alpha * scale * (b.float() @ a.float())
+    exp_n = snap[norm] + alpha * d.float()
     assert torch.allclose(base[q], exp_q, atol=1e-6)
     assert torch.allclose(base[norm], exp_n, atol=1e-6)
     others = [n for n, _ in SPECS if n not in (q, norm)]
@@ -152,8 +152,8 @@ def test_lora_embedding_layout(tmp_path):
     v, h = dict(SPECS)[e]
     r = 2
     g = torch.Generator().manual_seed(5)
-    ea = torch.randn(r, v, generator=g) * 0.05  # lora_embedding_A [r, V]
-    eb = torch.randn(h, r, generator=g) * 0.05  # lora_embedding_B [H, r]
+    ea = (torch.randn(r, v, generator=g) * 0.05).to(torch.bfloat16)  # lora_embedding_A [r, V]
+    eb = (torch.randn(h, r, generator=g) * 0.05).to(torch.bfloat16)  # lora_embedding_B [H, r]
     path = tmp_path / "emb.safetensors"
     save_file({"base_model.model.model.embed_tokens.lora_embedding_A": ea,
                "base_model.model.model.embed_tokens.lora_embedding_B": eb}, str(path))
@@ -162,7 +162,7 @@ def test_lora_embedding_layout(tmp_path):
     st = _state()
     snap = _clone(st)
     apply_update(path, st, CFG, alpha=1.0)
-    assert torch.allclose(st[e], snap[e] + (eb @ ea).T, atol=1e-6)
+    assert torch.allclose(st[e], snap[e] + (eb.float() @ ea.float()).T, atol=1e-6)
 
 
 def test_invalid_files_rejected(tmp_path):

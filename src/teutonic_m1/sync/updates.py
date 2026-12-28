@@ -1,8 +1,10 @@
-"""SN3 Run 6 update loader: any valid TEU2 delta or a plain LoRA .safetensors adapter.
+"""SN3 Run 8 update loader: BF16 LoRA (rank <= 64) .safetensors + small-param direct deltas.
 
-The sparse_10pct_v1 restriction (index_mode=3, dtype=4, k<=408, >=95% coverage) is lifted.
-Both formats are applied as W += alpha * dW and share one code path for eval trials and
-the final checkpoint merge, so evaluation and merge stay identical.
+Large 2D matrices may only be submitted as BF16 LoRA pairs (rank <= 64; lower ranks and subsets
+allowed). Direct BF16 deltas are permitted only for the small normalization, loop-modulation, and
+prelude-reinjection parameters. TEU2 and dense large-matrix deltas are rejected.
+
+Weighted products B_i A_i are merged as dense deltas without truncating the aggregate to rank 64.
 """
 
 from __future__ import annotations
@@ -32,12 +34,41 @@ from teutonic_m1.stream.teu2 import (
 FORMAT_TEU2 = "teu2"
 FORMAT_LORA = "lora_safetensors"
 
+RUN8_MAX_LORA_RANK = 64
+# Full rank-64 BF16 LoRA across all 240 large 2D matrices + all 141 small params on 35B
+# is 400,474,112 elements * 2 bytes = 800,948,224 bytes (~763.84 MiB) + ~100 KiB header.
+RUN8_MAX_UPDATE_BYTES = 800 * 1024 * 1024  # 800 MiB (838,860,800 bytes)
+
 _LORA_PLAIN_SUFFIXES = ((".lora_A", "A"), (".lora_B", "B"))
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
+# Small normalization, loop-modulation, and reinjection parameters eligible for direct BF16 deltas.
+_SMALL_DIRECT_DELTA_EXACT = frozenset(
+    {
+        "model.norm.weight",
+        "model.prelude_reinjection_gate",
+        "model.loop_adaln_norm.weight",
+        "model.loop_adaln_scale",
+        "model.loop_adaln_shift",
+    }
+)
+_SMALL_DIRECT_DELTA_SUFFIXES = (
+    ".input_layernorm.weight",
+    ".post_attention_layernorm.weight",
+    ".post_self_attn_layernorm.weight",
+    ".post_mlp_layernorm.weight",
+)
+
+
+def is_small_direct_delta_param(param_name: str) -> bool:
+    """Return True iff canonical param_name is an allowed small direct-delta parameter."""
+    return param_name in _SMALL_DIRECT_DELTA_EXACT or param_name.endswith(
+        _SMALL_DIRECT_DELTA_SUFFIXES
+    )
+
 
 class UpdateValidationError(ValueError):
-    """Raised when a submitted update is not an acceptable TEU2 or LoRA file."""
+    """Raised when a submitted update does not satisfy the sync update policy."""
 
 
 def detect_update_format(path: Union[str, Path]) -> str:
@@ -121,7 +152,10 @@ def load_lora_update(
     path: Union[str, Path],
     model_config: Any,
     *,
-    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_update_bytes: int = RUN8_MAX_UPDATE_BYTES,
+    max_lora_rank: Optional[int] = RUN8_MAX_LORA_RANK,
+    bf16_only: bool = True,
+    small_params_only_for_direct_deltas: bool = True,
 ) -> dict[str, Any]:
     """Parse and strictly validate a LoRA .safetensors update. Returns a plan dict."""
     from safetensors import safe_open
@@ -132,6 +166,12 @@ def load_lora_update(
         raise UpdateValidationError(f"update_too_large:{size}")
     header, meta = _read_safetensors_header(p)
     specs = _canonical_specs(model_config)
+
+    if bf16_only:
+        for key, entry in header.items():
+            hdr_dtype = entry.get("dtype") if isinstance(entry, dict) else None
+            if hdr_dtype != "BF16":
+                raise UpdateValidationError(f"unsupported_dtype:{key}:{hdr_dtype}")
 
     pairs: dict[str, dict[str, str]] = {}
     emb: dict[str, bool] = {}
@@ -171,7 +211,7 @@ def load_lora_update(
     if not pairs and not additive:
         raise UpdateValidationError("empty_update")
 
-    plan_pairs: list[tuple[str, str, str, int]] = []
+    plan_pairs: list[tuple[str, str, str, int, bool]] = []
     for target, sides in pairs.items():
         if "A" not in sides or "B" not in sides:
             raise UpdateValidationError(f"incomplete_lora_pair:{target}")
@@ -196,22 +236,27 @@ def load_lora_update(
                 raise UpdateValidationError(f"bad_lora_shape:{target}")
         if not (1 <= r <= min(out_f, in_f)):
             raise UpdateValidationError(f"bad_lora_rank:{target}")
+        if max_lora_rank is not None and r > int(max_lora_rank):
+            raise UpdateValidationError(f"lora_rank_exceeds_max:{target}:{r}>{max_lora_rank}")
         plan_pairs.append((target, sides["A"], sides["B"], r, bool(emb.get(target))))
 
     for target, key in additive.items():
+        if small_params_only_for_direct_deltas and not is_small_direct_delta_param(target):
+            raise UpdateValidationError(f"dense_delta_not_allowed:{target}")
         shp = tuple(int(x) for x in header[key].get("shape", []))
         if shp != tuple(specs[target]):
             raise UpdateValidationError(f"bad_delta_shape:{target}")
 
     global_scale, alpha = _lora_scale(meta)
 
+    allowed_dtypes = (torch.bfloat16,) if bf16_only else _FLOAT_DTYPES
     tensors: dict[str, torch.Tensor] = {}
     any_nonzero = False
     try:
         with safe_open(str(p), framework="pt", device="cpu") as f:
             for key in header:
                 t = f.get_tensor(key)
-                if t.dtype not in _FLOAT_DTYPES:
+                if t.dtype not in allowed_dtypes:
                     raise UpdateValidationError(f"unsupported_dtype:{key}:{t.dtype}")
                 t = t.to(torch.float32).contiguous()
                 if not bool(torch.isfinite(t).all()):
@@ -247,12 +292,18 @@ def validate_sync_update(
     path: Union[str, Path],
     model_config: Any,
     *,
-    max_update_bytes: int = DEFAULT_MAX_UPDATE_BYTES,
+    max_update_bytes: int = RUN8_MAX_UPDATE_BYTES,
+    max_lora_rank: Optional[int] = RUN8_MAX_LORA_RANK,
+    allow_teu2: bool = False,
+    bf16_only: bool = True,
+    small_params_only_for_direct_deltas: bool = True,
 ) -> tuple[bool, Optional[str], dict[str, Any]]:
-    """Accept any structurally valid TEU2 (no k / layout / coverage policy) or a valid LoRA file."""
+    """Validate a Run 8 BF16 LoRA (rank <= 64) + small-param direct-delta safetensors file."""
     p = Path(path)
     fmt = detect_update_format(p)
     if fmt == FORMAT_TEU2:
+        if not allow_teu2:
+            return False, "invalid_format:teu2_not_allowed", {"format": FORMAT_TEU2}
         try:
             with _open_decompressed_teu2(p, max_update_bytes=max_update_bytes) as raw:
                 header, sections, specs = _parse_and_validate_payload(
@@ -275,7 +326,14 @@ def validate_sync_update(
             "total_entries": int(header.total_entries),
         }
     try:
-        plan = load_lora_update(p, model_config, max_update_bytes=max_update_bytes)
+        plan = load_lora_update(
+            p,
+            model_config,
+            max_update_bytes=max_update_bytes,
+            max_lora_rank=max_lora_rank,
+            bf16_only=bf16_only,
+            small_params_only_for_direct_deltas=small_params_only_for_direct_deltas,
+        )
     except UpdateValidationError as exc:
         return False, f"invalid_lora:{exc}", {"format": FORMAT_LORA}
     except Exception as exc:  # noqa: BLE001
@@ -299,7 +357,15 @@ def _cached_lora_plan(path: Union[str, Path], model_config: Any) -> dict[str, An
     key = _file_key(path)
     if key is not None and _LORA_CACHE["key"] == key:
         return _LORA_CACHE["plan"]
-    plan = load_lora_update(path, model_config)
+    # Already validated at staging time; keep apply path permissive for replay compatibility.
+    plan = load_lora_update(
+        path,
+        model_config,
+        max_update_bytes=DEFAULT_MAX_UPDATE_BYTES,
+        max_lora_rank=None,
+        bf16_only=False,
+        small_params_only_for_direct_deltas=False,
+    )
     _LORA_CACHE["key"] = key
     _LORA_CACHE["plan"] = plan
     return plan
@@ -349,7 +415,7 @@ def apply_update(
     *,
     alpha: float = 1.0,
 ) -> int:
-    """Apply alpha * dW of a TEU2 or LoRA update in place (eval trials and merge)."""
+    """Apply alpha * dW of an update in place (eval trials and dense FP32 merge)."""
     if detect_update_format(path) == FORMAT_TEU2:
         return apply_teu2_to_state(
             path,

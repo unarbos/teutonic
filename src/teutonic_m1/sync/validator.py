@@ -59,15 +59,20 @@ STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
 from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
 from teutonic_m1.sync import banzhaf
 from teutonic_m1.sync.fisher import DEFAULT_FISHER_REL_RIDGE, solve_fisher_merge
-from teutonic_m1.sync.updates import validate_sync_update
+from teutonic_m1.sync.updates import (
+    RUN8_MAX_LORA_RANK,
+    RUN8_MAX_UPDATE_BYTES,
+    validate_sync_update,
+)
 from teutonic_m1.sync.gpu_worker import SyncGpuPool
 from teutonic_m1.sync.state_db import SyncStateDB, compute_credit, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-RUN_ID = "run-0007"
+RUN_ID = "run-0008"
 DEFAULT_SUBMISSION_WINDOW_BLOCKS = 150
 FISHER_LINE_SEARCH_ALPHAS: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)
+ALL_LINE_SEARCH_ALPHAS: tuple[float, ...] = (0.0,) + FISHER_LINE_SEARCH_ALPHAS
 
 SYNC_LATEST_KEY = f"sync/{RUN_ID}/latest.json"
 SYNC_TOP_LATEST_KEY = "sync/latest.json"
@@ -75,9 +80,9 @@ SYNC_EPOCHS_JSONL_KEY = f"sync/{RUN_ID}/epochs.jsonl"
 SYNC_PRESIGNED_KEY = f"sync/{RUN_ID}/presigned/manifest.json"
 
 
-def _derive_epoch_eval_seed(epoch: int, close_block_hash: str) -> int:
+def _derive_epoch_eval_seed(epoch: int, close_block_hash: str, run_id: str = RUN_ID) -> int:
     h = hashlib.sha256(
-        f"teutonic:{RUN_ID}:epoch:{int(epoch)}:{str(close_block_hash).lower()}".encode("utf-8")
+        f"teutonic:{run_id}:epoch:{int(epoch)}:{str(close_block_hash).lower()}".encode("utf-8")
     ).digest()
     return int.from_bytes(h[:8], "big")
 
@@ -168,7 +173,7 @@ def commit_slot_reject_reason(uid: int, object_key: str) -> Optional[str]:
 
 
 class SyncResidualValidator:
-    """SN3 Run 7 Sync Token-Level Fisher Gram-Matrix Joint Merge & Scoring Validator."""
+    """SN3 Run 8 Sync LoRA-64 BF16 + Token-Level Fisher Merge + Split-B Banzhaf Validator."""
 
     def __init__(
         self,
@@ -181,12 +186,21 @@ class SyncResidualValidator:
         r2_pub: StreamR2Publisher,
         site_pub: Optional[SiteDashboardPublisher],
         keypair: Any,
+        run_id: str = RUN_ID,
+        genesis_checkpoint_prefix: str = GENESIS_CHECKPOINT_PREFIX,
+        max_update_bytes: int = RUN8_MAX_UPDATE_BYTES,
+        max_lora_rank: int = RUN8_MAX_LORA_RANK,
         carryover_stream_db: Optional[Path] = None,
         submission_window_blocks: int = DEFAULT_SUBMISSION_WINDOW_BLOCKS,
         num_gpus: int = 8,
         enable_live_weights: bool = True,
         public_base_url: str = DEFAULT_R2_PUBLIC_URL,
     ) -> None:
+        self.run_id = str(run_id)
+        self.genesis_checkpoint_prefix = str(genesis_checkpoint_prefix).strip("/")
+        self.max_update_bytes = int(max_update_bytes)
+        self.max_lora_rank = int(max_lora_rank)
+
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir = self.work_dir / "staging"
@@ -228,13 +242,13 @@ class SyncResidualValidator:
             except Exception:
                 is_sync_db = False
             if is_sync_db:
-                n_imp = self.db.import_sync_carryover(cpath, source_run="run-0006")
+                n_imp = self.db.import_sync_carryover(cpath, source_run=None)
                 if n_imp > 0:
-                    logger.warning("Imported %d Run 6 carryover score rows from %s", n_imp, cpath)
+                    logger.warning("Imported %d sync carryover score rows from %s", n_imp, cpath)
             else:
                 n_imp = self.db.import_stream_carryover(cpath, source_run="run-0005")
                 if n_imp > 0:
-                    logger.warning("Imported %d Run 5 carryover score rows from %s", n_imp, cpath)
+                    logger.warning("Imported %d stream carryover score rows from %s", n_imp, cpath)
 
         self._last_presigned_ts = 0.0
         self._last_dashboard_ts = 0.0
@@ -242,6 +256,34 @@ class SyncResidualValidator:
         self._last_weights_block = 0
         self._eval_status: dict[str, Any] = {"phase": "idle"}
         self.gpu_pool: Optional[SyncGpuPool] = None
+
+    @property
+    def _run_id(self) -> str:
+        return str(getattr(self, "run_id", RUN_ID))
+
+    @property
+    def _genesis_prefix(self) -> str:
+        return str(getattr(self, "genesis_checkpoint_prefix", GENESIS_CHECKPOINT_PREFIX)).strip("/")
+
+    @property
+    def _max_update_bytes(self) -> int:
+        return int(getattr(self, "max_update_bytes", RUN8_MAX_UPDATE_BYTES))
+
+    @property
+    def _max_lora_rank(self) -> int:
+        return int(getattr(self, "max_lora_rank", RUN8_MAX_LORA_RANK))
+
+    @property
+    def _sync_latest_key(self) -> str:
+        return f"sync/{self._run_id}/latest.json"
+
+    @property
+    def _sync_epochs_jsonl_key(self) -> str:
+        return f"sync/{self._run_id}/epochs.jsonl"
+
+    @property
+    def _sync_presigned_key(self) -> str:
+        return f"sync/{self._run_id}/presigned/manifest.json"
 
     def _ensure_epoch_initialized(self) -> dict[str, Any]:
         ep = self.db.get_latest_epoch()
@@ -252,16 +294,16 @@ class SyncResidualValidator:
             epoch=0,
             open_block=now_block,
             close_block=now_block + self.submission_window_blocks,
-            base_checkpoint_prefix=GENESIS_CHECKPOINT_PREFIX,
+            base_checkpoint_prefix=self._genesis_prefix,
             base_checkpoint_local_dir=str(self.genesis_dir),
         )
         self.db.set_meta("last_scanned_block", str(now_block - 1))
-        self.db.set_meta("run_id", RUN_ID)
+        self.db.set_meta("run_id", self._run_id)
         self.db.set_meta("run_start_block", str(now_block))
         self.db.set_meta("run_start_time", utc_now_iso())
         logger.warning(
             "Initialized %s Epoch 0: open_block=%d close_block=%d base=%s",
-            RUN_ID,
+            self._run_id,
             ep["open_block"],
             ep["close_block"],
             ep["base_checkpoint_prefix"],
@@ -278,24 +320,27 @@ class SyncResidualValidator:
         runs_list = list(existing.get("runs") or [])
         now_iso = utc_now_iso()
         found_cur = False
+        run_id = self._run_id
         for r in runs_list:
-            if r.get("id") != RUN_ID and r.get("status") == "live":
+            if r.get("id") != run_id and r.get("status") == "live":
                 r["status"] = "archived"
                 r["end_block"] = int(run_start_block)
                 r["end_time"] = now_iso
-            if r.get("id") == RUN_ID:
+            if r.get("id") == run_id:
                 r["status"] = "live"
                 found_cur = True
                 cfg = r.get("config")
                 if isinstance(cfg, dict):
-                    cfg["format"] = "teu2-any-or-lora-safetensors"
-                    cfg["update_policy"] = "unrestricted_v1"
+                    cfg["format"] = "lora-bf16-safetensors"
+                    cfg["update_policy"] = "lora_r64_bf16_v1"
+                    cfg["max_lora_rank"] = self._max_lora_rank
+                    cfg["max_update_bytes"] = self._max_update_bytes
                     for k in ("chunk_size", "max_k_per_chunk", "min_tensor_coverage"):
                         cfg.pop(k, None)
         if not found_cur:
             runs_list.append(
                 {
-                    "id": RUN_ID,
+                    "id": run_id,
                     "status": "live",
                     "mode": "sync_residual",
                     "start_block": int(run_start_block),
@@ -304,34 +349,43 @@ class SyncResidualValidator:
                     "end_time": None,
                     "config": {
                         "mode": "sync_residual",
-                        "format": "teu2-any-or-lora-safetensors",
-                        "update_policy": "unrestricted_v1",
+                        "format": "lora-bf16-safetensors",
+                        "update_policy": "lora_r64_bf16_v1",
+                        "max_lora_rank": self._max_lora_rank,
                         "norm_cap_ratio": None,
                         "submission_window_blocks": self.submission_window_blocks,
                         "eval_seqs_split_a": DEFAULT_EVAL_SEQS,
                         "eval_seqs_split_b": DEFAULT_EVAL_SEQS,
                         "eval_seq_len": DEFAULT_EVAL_SEQ_LEN,
-                        "max_update_bytes": DEFAULT_MAX_UPDATE_BYTES,
-                        "checkpoint_prefix": GENESIS_CHECKPOINT_PREFIX,
+                        "max_update_bytes": self._max_update_bytes,
+                        "checkpoint_prefix": self._genesis_prefix,
                         "scoring": {
                             "rule": "token_fisher_gram_nnls",
                             "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
-                            "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
+                            "split_a_screen": False,
+                            "split_b_veto": False,
+                            "line_search_alphas": list(ALL_LINE_SEARCH_ALPHAS),
                             "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
                             "pay_carryover": True,
                         },
                     },
-                    "data_prefix": f"sync/{RUN_ID}/",
+                    "data_prefix": f"sync/{run_id}/",
                 }
             )
         for run in runs_list:
-            if run.get("id") == RUN_ID:
+            if run.get("id") == run_id:
                 scoring = run.setdefault("config", {}).setdefault("scoring", {})
-                scoring.update(credit=banzhaf.CREDIT_RULE, banzhaf_from_epoch=banzhaf.FIRST_EPOCH)
+                scoring.update(
+                    credit=banzhaf.CREDIT_RULE,
+                    banzhaf_from_epoch=banzhaf.FIRST_EPOCH,
+                    split_a_screen=False,
+                    split_b_veto=False,
+                    line_search_alphas=list(ALL_LINE_SEARCH_ALPHAS),
+                )
         payload = {
             "schema_version": 1,
             "updated_at_utc": now_iso,
-            "current": RUN_ID,
+            "current": run_id,
             "runs": runs_list,
         }
         self.r2_pub.publish_json(STREAM_RUNS_INDEX_KEY, payload)
@@ -347,10 +401,10 @@ class SyncResidualValidator:
                 hotkeys_by_uid,
                 slots_per_uid=DEFAULT_PRESIGNED_SLOTS_PER_UID,
                 ttl_seconds=DEFAULT_PRESIGNED_TTL_SECONDS,
-                max_bytes=DEFAULT_MAX_UPDATE_BYTES,
+                max_bytes=self._max_update_bytes,
             )
             if manifest is not None and self.r2_pub.public_store is not None:
-                self.r2_pub.publish_json(SYNC_PRESIGNED_KEY, manifest)
+                self.r2_pub.publish_json(self._sync_presigned_key, manifest)
             self._last_presigned_ts = now
             logger.warning("Published presigned manifest for %d UIDs", len(hotkeys_by_uid))
         except Exception as exc:
@@ -363,7 +417,7 @@ class SyncResidualValidator:
         base_url = f"{self.public_base_url}/{prefix}"
         payload = {
             "schema_version": 2,
-            "run_id": RUN_ID,
+            "run_id": self._run_id,
             "mode": "sync_residual",
             "updated_at_utc": utc_now_iso(),
             "current_block": int(current_block),
@@ -377,17 +431,19 @@ class SyncResidualValidator:
             "base_checkpoint_url": base_url,
             "base_checkpoint_manifest_url": f"{base_url}/checkpoint_manifest.json",
             "presigned_manifest_url": f"{self.public_base_url}/{STREAM_PRESIGNED_MANIFEST_KEY}",
-            "sync_presigned_manifest_url": f"{self.public_base_url}/{SYNC_PRESIGNED_KEY}",
+            "sync_presigned_manifest_url": f"{self.public_base_url}/{self._sync_presigned_key}",
+            "epochs_jsonl_url": f"{self.public_base_url}/{self._sync_epochs_jsonl_key}",
             "commit_prefix": "m1s:1:",
             "channel": DEFAULT_CHANNEL,
             "netuid": DEFAULT_NETUID,
             "format": {
-                "wire": ["TEU2", "lora_safetensors"],
-                "update_policy": "unrestricted_v1",
-                "teu2": "any supported index_mode/dtype/sparsity, any non-empty subset of canonical tensors",
-                "lora_safetensors": "base_model.model.<module>.lora_A.weight [r,in] + .lora_B.weight [out,r] (or <param>.lora_A/.lora_B); additive delta.<param>, <param>.delta or <param>; scale = lora_alpha/r from metadata, else 1.0",
+                "wire": ["lora_safetensors"],
+                "dtype": "bf16",
+                "max_lora_rank": self._max_lora_rank,
+                "update_policy": "lora_r64_bf16_v1",
+                "lora_safetensors": "BF16 safetensors only: rank <= 64 LoRA pairs for large 2D matrices (no TEU2, no dense large-matrix deltas); direct BF16 deltas allowed only for small normalization, loop-modulation, and reinjection parameters; scale = lora_alpha/r from metadata, else 1.0",
                 "norm_cap_ratio": None,
-                "max_update_bytes": DEFAULT_MAX_UPDATE_BYTES,
+                "max_update_bytes": self._max_update_bytes,
             },
             "eval": {
                 "method": "token_fisher_gram_nnls",
@@ -395,14 +451,16 @@ class SyncResidualValidator:
                 "split_b_seqs": DEFAULT_EVAL_SEQS,
                 "seq_len": DEFAULT_EVAL_SEQ_LEN,
                 "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
-                "line_search_alphas": list(FISHER_LINE_SEARCH_ALPHAS),
+                "split_a_screen": False,
+                "split_b_veto": False,
+                "line_search_alphas": list(ALL_LINE_SEARCH_ALPHAS),
                 "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
                 "banzhaf_from_epoch": banzhaf.FIRST_EPOCH,
                 "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
                 "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
             },
         }
-        self.r2_pub.publish_json(SYNC_LATEST_KEY, payload)
+        self.r2_pub.publish_json(self._sync_latest_key, payload)
         self.r2_pub.publish_json(SYNC_TOP_LATEST_KEY, payload)
 
     def _publish_epochs_jsonl(self) -> None:
@@ -459,7 +517,7 @@ class SyncResidualValidator:
         tmp.write_bytes(body)
         self.r2_pub.public_store.upload_file(
             tmp,
-            SYNC_EPOCHS_JSONL_KEY,
+            self._sync_epochs_jsonl_key,
             content_type="application/x-ndjson",
             cache_control="no-cache, must-revalidate",
         )
@@ -525,7 +583,7 @@ class SyncResidualValidator:
             payload = {
                 "schema_version": 2,
                 "mode": "sync_residual",
-                "run_id": RUN_ID,
+                "run_id": self._run_id,
                 "updated_at_utc": utc_now_iso(),
                 "network": {
                     "netuid": DEFAULT_NETUID,
@@ -727,7 +785,7 @@ class SyncResidualValidator:
         dest = self.staging_dir / f"ep{ep:04d}_b{blk}_i{ext}_{expected_sha[:12]}.teu"
 
         try:
-            self.r2_pub.download_submission(key, dest, max_bytes=DEFAULT_MAX_UPDATE_BYTES)
+            self.r2_pub.download_submission(key, dest, max_bytes=self._max_update_bytes)
         except Exception as exc:
             logger.warning("Download failed for ep=%d uid=%d key=%s: %s", ep, sub["uid"], key, exc)
             self.db.update_submission(ep, blk, ext, status="rejected", reject_reason=f"download_failed:{type(exc).__name__}")
@@ -745,7 +803,11 @@ class SyncResidualValidator:
         ok, reason, stats = validate_sync_update(
             dest,
             self.model_config,
-            max_update_bytes=DEFAULT_MAX_UPDATE_BYTES,
+            max_update_bytes=self._max_update_bytes,
+            max_lora_rank=self._max_lora_rank,
+            allow_teu2=False,
+            bf16_only=True,
+            small_params_only_for_direct_deltas=True,
         )
         if not ok:
             dest.unlink(missing_ok=True)
@@ -809,7 +871,7 @@ class SyncResidualValidator:
         epoch_id = int(ep["epoch"])
         close_block = int(ep["close_block"])
         close_block_hash = str(self.chain.get_block_hash(close_block))
-        eval_seed = _derive_epoch_eval_seed(epoch_id, close_block_hash)
+        eval_seed = _derive_epoch_eval_seed(epoch_id, close_block_hash, run_id=self._run_id)
 
         self.db.update_epoch(
             epoch_id,
@@ -905,6 +967,8 @@ class SyncResidualValidator:
             kept_la_standalone: list[float] = []
             kept_screen_secs: list[float] = []
 
+            # Step 1 (Run 8): No standalone Split-A 2*SE screen; feed every valid candidate's
+            # per-token loss drops into the token-level Fisher NNLS solve.
             for idx, s in enumerate(dedup_valid):
                 res = res_by_idx[idx]
                 seq_a_i = np.array(res["per_seq"], dtype=np.float64)
@@ -913,12 +977,7 @@ class SyncResidualValidator:
                 sec_i = float(res.get("seconds", 0.0))
                 v_seq = ell_A0 - seq_a_i
                 vbar_seq = float(np.mean(v_seq))
-                se_seq = (
-                    float(np.std(v_seq, ddof=1) / math.sqrt(max(1, len(v_seq))))
-                    if len(v_seq) > 1
-                    else 0.0
-                )
-                if vbar_seq > 2.0 * se_seq and tok_a_i.shape == tok_A0.shape:
+                if tok_a_i.shape == tok_A0.shape and bool(np.isfinite(tok_a_i).all()):
                     kept_subs.append(s)
                     kept_v_tok.append(tok_A0 - tok_a_i)
                     kept_vbar_seq.append(vbar_seq)
@@ -931,10 +990,10 @@ class SyncResidualValidator:
                         int(s["extrinsic_index"]),
                         status="discarded",
                         screen_alpha=1.0,
-                        screen_gain_a=vbar_seq,
+                        screen_gain_a=vbar_seq if math.isfinite(vbar_seq) else 0.0,
                         line_alpha=0.0,
                         loss_a_before=L_A0,
-                        loss_a_after=la_i,
+                        loss_a_after=la_i if math.isfinite(la_i) else L_A0,
                         loss_b_before=L_B0,
                         loss_b_after=L_B0,
                         delta_loss_b=0.0,
@@ -946,15 +1005,13 @@ class SyncResidualValidator:
                         evaluated_at_utc=utc_now_iso(),
                     )
                     logger.warning(
-                        "Epoch %d uid=%d DISCARDED (failed Split-A 2*SE): vbar=%.5f SE=%.5f",
+                        "Epoch %d uid=%d DISCARDED (non-finite or mismatched Split-A token losses)",
                         epoch_id,
                         s["uid"],
-                        vbar_seq,
-                        se_seq,
                     )
 
             logger.warning(
-                "Epoch %d Split-A 2*SE screen complete: %d/%d kept",
+                "Epoch %d Split-A token-drop measurement complete: %d/%d candidates fed to Fisher NNLS",
                 epoch_id,
                 len(kept_subs),
                 len(dedup_valid),
@@ -985,7 +1042,7 @@ class SyncResidualValidator:
                             eval_seconds=round(kept_screen_secs[k], 2),
                             evaluated_at_utc=utc_now_iso(),
                         )
-                    logger.warning("Epoch %d Fisher NNLS returned no positive weights; discarding all", epoch_id)
+                    logger.warning("Epoch %d Fisher NNLS returned no valid direction; no step", epoch_id)
                 else:
                     self._eval_status = {
                         "phase": "fisher_merge",
@@ -1010,98 +1067,26 @@ class SyncResidualValidator:
                         ),
                     )
 
-                    # Step 3: Joint Merge + Split-A 1D Line Search (parallel across GPUs)
+                    # Step 3: Split-A 1D Line Search over {0, 0.25, 0.5, 1, 1.5, 2, 3}.
+                    # Alpha 0 is the unchanged base (loss L_A0) and wins ties.
                     grid_res = self.gpu_pool.eval_merged_trials_parallel(
                         weighted_paths, FISHER_LINE_SEARCH_ALPHAS, seqs_a
                     )
-                    best_a, best_r = min(grid_res, key=lambda kv: float(kv[1]["mean_loss"]))
+                    best_a, best_r = min(
+                        grid_res,
+                        key=lambda kv: (float(kv[1]["mean_loss"]), float(kv[0])),
+                    )
                     best_la = float(best_r["mean_loss"])
                     best_gpu = int(best_r["gpu_id"])
 
-                    # Step 4: Paired Split-B 2*SE Gate on the winning merged model
-                    if self.gpu_pool.num_gpus < len(FISHER_LINE_SEARCH_ALPHAS):
-                        # Another trial may have overwritten the winning GPU's model.
-                        res_b = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [best_a], seqs_b)[0][1]
-                    else:
-                        res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
-                    ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
-                    d_b = ell_B0 - ell_B_new
-                    dLB = float(np.mean(d_b))
-                    se_b = (
-                        float(np.std(d_b, ddof=1) / math.sqrt(max(1, len(d_b))))
-                        if len(d_b) > 1
-                        else 0.0
-                    )
-                    total_credit = compute_credit(dLB, se_b)
-                    new_lb = float(res_b["mean_loss"])
-                    shares = fisher.share
-                    raw = None
-                    if total_credit > 0.0 and epoch_id >= banzhaf.FIRST_EPOCH:
-                        active = np.flatnonzero(fisher.w_norm > 0.0)
-                        self._eval_status = {"phase": "banzhaf", "epoch": epoch_id, "active": len(active)}
-                        self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
-                        # Complete and validate attribution before mutating any worker's base.
-                        result = banzhaf.attribute(
-                            weighted_paths, best_a, eval_seed, ell_B0, ell_B_new,
-                            lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
+                    if not math.isfinite(best_la) or best_la >= L_A0:
+                        total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                        order = sorted(
+                            range(len(kept_subs)),
+                            key=lambda k: (float(fisher.share[k]), float(fisher.w_norm[k])),
+                            reverse=True,
                         )
-                        shares = np.zeros_like(fisher.share)
-                        raw = np.zeros_like(fisher.share)
-                        shares[active] = result.share
-                        raw[active] = result.raw
-                        audit = dict(result.audit, uids=[int(kept_subs[i]["uid"]) for i in active])
-                        self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
-                        logger.warning("Epoch %d Banzhaf %s: %d active, %d masks, total share %.4f",
-                                       epoch_id, audit["method"], len(active), len(audit["masks"]), shares.sum())
-                    total_eval_s = round(time.monotonic() - t_eval_start, 2)
-
-                    # Rank kept candidates by share descending
-                    order = sorted(
-                        range(len(kept_subs)),
-                        key=lambda k: (float(shares[k]), float(fisher.w_norm[k])),
-                        reverse=True,
-                    )
-                    rank_by_k = {k: r for r, k in enumerate(order, start=1)}
-
-                    if total_credit > 0.0:
-                        self.gpu_pool.commit_merged_all(weighted_paths, best_a)
-                        L_A = best_la
-                        L_B = new_lb
-                        for k, s in enumerate(kept_subs):
-                            blk = int(s["block_number"])
-                            ext = int(s["extrinsic_index"])
-                            wk = float(fisher.w_norm[k])
-                            shk = float(shares[k])
-                            # Inclusion in the checkpoint and positive credit are distinct.
-                            merged = wk > 0.0 if raw is not None else shk > 0.0
-                            accepted_count += int(merged)
-                            self.db.update_submission(
-                                epoch_id, blk, ext,
-                                status="accepted" if merged else "discarded",
-                                screen_alpha=1.0,
-                                screen_gain_a=kept_vbar_seq[k],
-                                line_alpha=best_a * wk if merged else 0.0,
-                                loss_a_before=L_A0,
-                                loss_a_after=L_A,
-                                loss_b_before=L_B0,
-                                loss_b_after=L_B,
-                                delta_loss_b=dLB,
-                                se_b=se_b,
-                                credit=total_credit * shk,
-                                fisher_weight=wk,
-                                fisher_share=float(fisher.share[k]),
-                                banzhaf_raw=float(raw[k]) if raw is not None else None,
-                                banzhaf_share=shk if raw is not None else None,
-                                rank_order=rank_by_k[k],
-                                eval_seconds=total_eval_s,
-                                evaluated_at_utc=utc_now_iso(),
-                            )
-                            if merged:
-                                logger.warning(
-                                    "Epoch %d uid=%d ACCEPTED: alpha*=%.2f w=%.3f share=%.3f dLB=+%.5f SE_B=%.5f credit=%.5f L_B=%.5f",
-                                    epoch_id, s["uid"], best_a, wk, shk, dLB, se_b, total_credit * shk, L_B,
-                                )
-                    else:
+                        rank_by_k = {k: r for r, k in enumerate(order, start=1)}
                         for k, s in enumerate(kept_subs):
                             self.db.update_submission(
                                 epoch_id,
@@ -1112,11 +1097,11 @@ class SyncResidualValidator:
                                 screen_gain_a=kept_vbar_seq[k],
                                 line_alpha=0.0,
                                 loss_a_before=L_A0,
-                                loss_a_after=best_la,
+                                loss_a_after=L_A0,
                                 loss_b_before=L_B0,
-                                loss_b_after=new_lb,
-                                delta_loss_b=dLB,
-                                se_b=se_b,
+                                loss_b_after=L_B0,
+                                delta_loss_b=0.0,
+                                se_b=0.0,
                                 credit=0.0,
                                 fisher_weight=float(fisher.w_norm[k]),
                                 fisher_share=float(fisher.share[k]),
@@ -1125,19 +1110,118 @@ class SyncResidualValidator:
                                 evaluated_at_utc=utc_now_iso(),
                             )
                         logger.warning(
-                            "Epoch %d joint merge DISCARDED (failed Split-B 2*SE): alpha*=%.2f dLB=%.5f SE_B=%.5f",
+                            "Epoch %d line search chose alpha*=0.0 (best nonzero alpha=%.2f had L_A=%.5f >= L_A0=%.5f); no step",
                             epoch_id,
                             best_a,
-                            dLB,
-                            se_b,
+                            best_la,
+                            L_A0,
                         )
+                    else:
+                        # Step 4: Independent Split-B payment (no Split-B acceptance veto).
+                        # Commit any valid nonzero winning step even when Split B awards zero credit.
+                        if self.gpu_pool.num_gpus < len(FISHER_LINE_SEARCH_ALPHAS):
+                            # Another trial may have overwritten the winning GPU's model.
+                            res_b = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [best_a], seqs_b)[0][1]
+                        else:
+                            res_b = self.gpu_pool.eval_loaded(best_gpu, seqs_b)
+                        ell_B_new = np.array(res_b["per_seq"], dtype=np.float64)
+                        d_b = ell_B0 - ell_B_new
+                        dLB = float(np.mean(d_b))
+                        se_b = (
+                            float(np.std(d_b, ddof=1) / math.sqrt(max(1, len(d_b))))
+                            if len(d_b) > 1
+                            else 0.0
+                        )
+                        total_credit = compute_credit(dLB, se_b)
+                        new_lb = float(res_b["mean_loss"])
+                        shares = np.zeros_like(fisher.share)
+                        raw = None
+                        if total_credit > 0.0 and epoch_id >= banzhaf.FIRST_EPOCH:
+                            active = np.flatnonzero(fisher.w_norm > 0.0)
+                            self._eval_status = {"phase": "banzhaf", "epoch": epoch_id, "active": len(active)}
+                            self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
+                            # Complete and validate attribution before mutating any worker's base.
+                            result = banzhaf.attribute(
+                                weighted_paths, best_a, eval_seed, ell_B0, ell_B_new,
+                                lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
+                            )
+                            shares = np.zeros_like(fisher.share)
+                            raw = np.zeros_like(fisher.share)
+                            shares[active] = result.share
+                            raw[active] = result.raw
+                            audit = dict(result.audit, uids=[int(kept_subs[i]["uid"]) for i in active])
+                            self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                            logger.warning(
+                                "Epoch %d Banzhaf %s: %d active, %d masks, total share %.4f",
+                                epoch_id,
+                                audit["method"],
+                                len(active),
+                                len(audit["masks"]),
+                                shares.sum(),
+                            )
+                        total_eval_s = round(time.monotonic() - t_eval_start, 2)
+
+                        order = sorted(
+                            range(len(kept_subs)),
+                            key=lambda k: (float(shares[k]), float(fisher.w_norm[k])),
+                            reverse=True,
+                        )
+                        rank_by_k = {k: r for r, k in enumerate(order, start=1)}
+
+                        # Unconditionally commit the positive Split-A step.
+                        self.gpu_pool.commit_merged_all(weighted_paths, best_a)
+                        L_A = best_la
+                        L_B = new_lb
+                        for k, s in enumerate(kept_subs):
+                            blk = int(s["block_number"])
+                            ext = int(s["extrinsic_index"])
+                            wk = float(fisher.w_norm[k])
+                            shk = float(shares[k])
+                            merged = wk > 0.0
+                            accepted_count += int(merged)
+                            self.db.update_submission(
+                                epoch_id,
+                                blk,
+                                ext,
+                                status="accepted" if merged else "discarded",
+                                screen_alpha=1.0,
+                                screen_gain_a=kept_vbar_seq[k],
+                                line_alpha=best_a * wk if merged else 0.0,
+                                loss_a_before=L_A0,
+                                loss_a_after=L_A,
+                                loss_b_before=L_B0,
+                                loss_b_after=L_B,
+                                delta_loss_b=dLB,
+                                se_b=se_b,
+                                credit=total_credit * shk if total_credit > 0.0 else 0.0,
+                                fisher_weight=wk,
+                                fisher_share=float(fisher.share[k]),
+                                banzhaf_raw=float(raw[k]) if raw is not None else None,
+                                banzhaf_share=shk if raw is not None else None,
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                            if merged:
+                                logger.warning(
+                                    "Epoch %d uid=%d ACCEPTED: alpha*=%.2f w=%.3f share=%.3f dLB=%+.5f SE_B=%.5f credit=%.5f L_B=%.5f",
+                                    epoch_id,
+                                    s["uid"],
+                                    best_a,
+                                    wk,
+                                    shk,
+                                    dLB,
+                                    se_b,
+                                    total_credit * shk if total_credit > 0.0 else 0.0,
+                                    L_B,
+                                )
 
         final_bpb_b = _compute_bpb(L_B, seqs_b, self.tokenizer)
 
         if accepted_count > 0:
             self._eval_status = {"phase": "publishing_checkpoint", "epoch": epoch_id}
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
-            ckpt_prefix = f"checkpoints/{RUN_ID}/epoch_{epoch_id:04d}"
+            ckpt_prefix = f"checkpoints/{self._run_id}/epoch_{epoch_id:04d}"
             ckpt_dir = self.checkpoints_dir / f"epoch_{epoch_id:04d}"
             self.gpu_pool.save_checkpoint(
                 ckpt_dir,
@@ -1186,7 +1270,7 @@ class SyncResidualValidator:
 
         ep_final = self.db.get_epoch(epoch_id)
         if self.r2_pub.public_store is not None and ep_final is not None:
-            self.r2_pub.publish_json(f"sync/{RUN_ID}/epochs/epoch_{epoch_id:04d}.json", ep_final)
+            self.r2_pub.publish_json(f"sync/{self._run_id}/epochs/epoch_{epoch_id:04d}.json", ep_final)
         self._publish_epochs_jsonl()
 
         now_block = int(self.chain.current_block())

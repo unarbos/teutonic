@@ -145,15 +145,16 @@ def test_merged_but_harmful_gets_zero(tmp_path):
     assert b["status"] == "accepted" and b["line_alpha"] > 0
 
 
-@pytest.mark.parametrize("epoch,full", [(bz.FIRST_EPOCH - 1, 9), (bz.FIRST_EPOCH, 11)])
-def test_prior_epoch_and_failed_gate(tmp_path, epoch, full):
-    v, ep = validator(tmp_path, epoch, full)
+def test_positive_step_zero_split_b_credit_still_commits(tmp_path):
+    v, ep = validator(tmp_path, bz.FIRST_EPOCH, full=11)
     v._evaluate_and_close_epoch(ep, 251)
     v.gpu_pool.eval_subsets_parallel.assert_not_called()
-    assert v.gpu_pool.commit_merged_all.called == (full < 10)
-    for s in v.db.list_submissions(epoch=epoch):
+    assert v.gpu_pool.commit_merged_all.called
+    for s in v.db.list_submissions(epoch=bz.FIRST_EPOCH):
+        assert s["status"] == "accepted"
+        assert s["line_alpha"] > 0
         assert s["banzhaf_raw"] is None
-        assert s["credit"] == pytest.approx(.5 if full < 10 else 0)
+        assert s["credit"] == pytest.approx(0.0)
 
 
 def test_missing_trial_stops_before_commit(tmp_path):
@@ -166,7 +167,7 @@ def test_missing_trial_stops_before_commit(tmp_path):
 
 
 def test_upgrade_is_additive_and_idempotent(tmp_path):
-    v, ep = validator(tmp_path, bz.FIRST_EPOCH - 1)
+    v, ep = validator(tmp_path, 0, full=11)
     v._evaluate_and_close_epoch(ep, 251)
     before = v.db.get_all_pay_events()
     for field in ("banzhaf_share", "banzhaf_raw"):
@@ -175,7 +176,7 @@ def test_upgrade_is_additive_and_idempotent(tmp_path):
     for _ in range(2):
         db = SyncStateDB(tmp_path / "db")
         assert db.get_all_pay_events() == before
-        assert db.get_latest_epoch()["epoch"] == bz.FIRST_EPOCH
+        assert db.get_latest_epoch()["epoch"] == 1
         assert all(s["banzhaf_raw"] is None for s in db.list_submissions(epoch=ep["epoch"]))
         db.close()
 

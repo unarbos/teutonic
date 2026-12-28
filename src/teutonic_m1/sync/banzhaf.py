@@ -9,9 +9,8 @@ from typing import Sequence
 import numpy as np
 
 
-FIRST_EPOCH = 3
-# Epochs 0-2 were scored with Fisher shares live and later backfilled to Banzhaf credit.
-BACKFILLED_EPOCHS = frozenset({0, 1, 2})
+FIRST_EPOCH = 0
+BACKFILLED_EPOCHS: frozenset[int] = frozenset()
 CREDIT_RULE = "max(0, mean_B - 2*SE_B) * banzhaf_share"
 EXACT_LIMIT = 4
 

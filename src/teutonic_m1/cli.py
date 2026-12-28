@@ -1136,14 +1136,18 @@ def _build_validator_parser() -> argparse.ArgumentParser:
 
     register_validator_stream_subparsers(sub)
 
-    p_sync = sub.add_parser("sync-run", help="Run SN3 Run 6 Sync Greedy Sequential Residual validator")
+    p_sync = sub.add_parser("sync-run", help="Run SN3 Sync Fisher Merge + Banzhaf validator")
+    p_sync.add_argument("--run-id", type=str, default="run-0008")
     p_sync.add_argument("--work-dir", type=Path, required=True)
     p_sync.add_argument("--scale", type=str, default="35b")
     p_sync.add_argument("--genesis-dir", type=Path, default=Path("/root/genesis/epoch_0000"))
+    p_sync.add_argument("--genesis-prefix", type=str, default="checkpoints/mech1/epoch_0000")
     p_sync.add_argument("--eval-pool-dir", type=Path, default=Path("/root/eval_pool"))
-    p_sync.add_argument("--carryover-stream-db", type=Path, default=Path("/root/stream_work/stream_state.db"))
+    p_sync.add_argument("--carryover-stream-db", type=Path, default=Path("/root/sync_work/sync_state.db"))
     p_sync.add_argument("--window-blocks", type=int, default=150)
     p_sync.add_argument("--num-gpus", type=int, default=8)
+    p_sync.add_argument("--max-update-bytes", type=int, default=None)
+    p_sync.add_argument("--max-lora-rank", type=int, default=None)
     p_sync.add_argument("--keyfile", type=Path, required=True)
     p_sync.add_argument("--enable-live-weights", action="store_true")
     p_sync.add_argument("--ws-url", type=str, default=FINNEY_WS_URL)
@@ -2287,10 +2291,17 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             mecid=DEFAULT_MECID,
             channel=DEFAULT_CHANNEL,
         )
+        val_kwargs = {}
+        if args.max_update_bytes is not None:
+            val_kwargs["max_update_bytes"] = int(args.max_update_bytes)
+        if args.max_lora_rank is not None:
+            val_kwargs["max_lora_rank"] = int(args.max_lora_rank)
         val = SyncResidualValidator(
+            run_id=args.run_id,
             work_dir=args.work_dir,
             scale=args.scale,
             genesis_dir=args.genesis_dir,
+            genesis_checkpoint_prefix=args.genesis_prefix,
             eval_pool_dir=args.eval_pool_dir,
             chain_client=chain_client,
             r2_pub=r2_pub,
@@ -2301,6 +2312,7 @@ def validator_main(argv: Optional[Sequence[str]] = None) -> int:
             num_gpus=args.num_gpus,
             enable_live_weights=bool(args.enable_live_weights),
             public_base_url=r2_cfg.public_base_url or DEFAULT_R2_PUBLIC_URL,
+            **val_kwargs,
         )
         val.run_forever()
         return 0

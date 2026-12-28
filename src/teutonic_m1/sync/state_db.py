@@ -219,14 +219,21 @@ class SyncStateDB:
                 raise
         return imported
 
-    def import_sync_carryover(self, prev_sync_db_path: str | Path, source_run: str = "run-0006") -> int:
-        """Import accepted credits from a previous sync_state.db so 3h miner pay decays seamlessly."""
+    def import_sync_carryover(
+        self, prev_sync_db_path: str | Path, source_run: Optional[str] = None
+    ) -> int:
+        """Import accepted credits and prior carryover from a previous sync_state.db."""
         src = Path(prev_sync_db_path)
         if not src.is_file():
             return 0
         src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30.0)
         src_conn.row_factory = sqlite3.Row
         try:
+            if not source_run:
+                meta_row = src_conn.execute(
+                    "SELECT value FROM sync_meta WHERE key = 'run_id'"
+                ).fetchone()
+                source_run = str(meta_row["value"]) if meta_row is not None else "prev-sync"
             rows = src_conn.execute(
                 """
                 SELECT s.rowid AS rid, s.uid, s.hotkey, e.close_block AS block_number,
@@ -454,7 +461,7 @@ class SyncStateDB:
         events: list[dict[str, Any]] = []
         with self._lock:
             carry = self._conn.execute(
-                "SELECT seq, uid, hotkey, block_number, delta_loss, se, credit FROM sync_carryover_scores ORDER BY seq ASC"
+                "SELECT source_run, seq, uid, hotkey, block_number, delta_loss, se, credit FROM sync_carryover_scores ORDER BY id ASC"
             ).fetchall()
             for r in carry:
                 events.append(
@@ -482,7 +489,7 @@ class SyncStateDB:
             for idx, r in enumerate(r6, start=1):
                 events.append(
                     {
-                        "source": "run-0006",
+                        "source": self.get_meta("run_id") or "sync",
                         "seq": 1000000 + idx,
                         "epoch": int(r["epoch"]),
                         "uid": int(r["uid"]),
