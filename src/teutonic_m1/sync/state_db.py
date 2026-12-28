@@ -317,6 +317,20 @@ class SyncStateDB:
                 vals,
             )
 
+    def has_earlier_commit_with_sha(self, sha256_hex: str, block_number: int, extrinsic_index: int) -> bool:
+        """True if any submission (any epoch, any hotkey) committed this sha256 at an earlier (block, idx)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM sync_submissions
+                WHERE sha256_hex = ?
+                  AND (block_number < ? OR (block_number = ? AND extrinsic_index < ?))
+                LIMIT 1
+                """,
+                (str(sha256_hex).lower(), int(block_number), int(block_number), int(extrinsic_index)),
+            ).fetchone()
+            return row is not None
+
     def list_submissions(
         self,
         epoch: Optional[int] = None,

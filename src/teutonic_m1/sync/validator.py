@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -151,6 +152,17 @@ def compute_sync_decayed_weights(
             uid = int(hotkey_to_uid[hk])
             weights[uid] = weights.get(uid, 0.0) + (val / total)
     return scores, weights
+
+
+_SLOT_UID_RE = re.compile(r"_u(\d+)_s\d+_")
+
+
+def commit_slot_reject_reason(uid: int, object_key: str) -> Optional[str]:
+    """Reject commitments whose object key is not in the committer's own upload slot."""
+    m = _SLOT_UID_RE.search(str(object_key).rsplit("/", 1)[-1])
+    if m is None or int(m.group(1)) != int(uid):
+        return "object_key_not_own_slot"
+    return None
 
 
 class SyncResidualValidator:
@@ -664,6 +676,13 @@ class SyncResidualValidator:
         ext = int(sub["extrinsic_index"])
         key = str(sub["object_key"])
         expected_sha = str(sub["sha256_hex"]).lower()
+        reason = commit_slot_reject_reason(int(sub["uid"]), key)
+        if reason is None and self.db.has_earlier_commit_with_sha(expected_sha, blk, ext):
+            reason = "duplicate_sha256"
+        if reason is not None:
+            logger.warning("Rejected ep=%d uid=%d key=%s: %s", ep, sub["uid"], key, reason)
+            self.db.update_submission(ep, blk, ext, status="rejected", reject_reason=reason)
+            return
         dest = self.staging_dir / f"ep{ep:04d}_b{blk}_i{ext}_{expected_sha[:12]}.teu"
 
         try:
