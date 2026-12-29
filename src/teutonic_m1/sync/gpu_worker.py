@@ -19,7 +19,12 @@ from teutonic_m1.stream.master import (
 )
 from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
 from teutonic_m1.stream.teu2 import clear_fast_delta_cache
-from teutonic_m1.sync.updates import apply_merged_updates_from_fp32_base, apply_update, clear_lora_cache
+from teutonic_m1.sync.updates import (
+    _cached_lora_plan,
+    apply_merged_updates_from_fp32_base,
+    apply_update,
+    clear_lora_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +81,7 @@ def _worker_main(
         res_q.put({"gpu_id": gpu_id, "ok": False, "op": "ready", "error": f"{type(exc).__name__}: {exc}"})
         return
 
+    prefetch_epoch = None
     while True:
         msg = cmd_q.get()
         if msg is None or msg.get("op") == "shutdown":
@@ -83,6 +89,18 @@ def _worker_main(
             break
 
         op = msg["op"]
+        if op == "prefetch_lora":
+            # No model access, reply or changes to eligibility. Drop queued work if
+            # it has aged out. The regular load path retries any failed cache fill.
+            if time.monotonic() < msg["deadline"]:
+                try:
+                    if msg["epoch"] != prefetch_epoch:
+                        clear_lora_cache()
+                        prefetch_epoch = msg["epoch"]
+                    _cached_lora_plan(msg["path"], model_cfg)
+                except Exception:
+                    logger.warning("GPU %d LoRA prefetch failed, loading on demand", gpu_id, exc_info=True)
+            continue
         req_id = msg.get("req_id")
         ts = time.monotonic()
         try:
@@ -372,6 +390,14 @@ class SyncGpuPool:
                 expected_req_id,
                 res.get("op"),
             )
+
+    def prefetch_lora(self, epoch: int, path: Path, deadline: float) -> None:
+        """Best-effort cache warming in idle workers, without waiting in the scanner."""
+        for cq in self._cmd_qs:
+            try:
+                cq.put_nowait({"op": "prefetch_lora", "epoch": epoch, "path": str(path), "deadline": deadline})
+            except (queue.Full, OSError, ValueError):
+                logger.warning("Skipping LoRA prefetch on unavailable worker", exc_info=True)
 
     def eval_base(
         self, seqs_a: Sequence[Sequence[int]], seqs_b: Sequence[Sequence[int]]

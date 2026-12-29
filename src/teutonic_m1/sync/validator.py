@@ -941,6 +941,7 @@ class SyncResidualValidator:
             logger.warning("Weight submission failed: %s", exc)
 
     def _scan_and_stage_commits(self, current_epoch: dict[str, Any], current_block: int) -> None:
+        scan_started = time.monotonic()
         epoch_id = int(current_epoch["epoch"])
         open_block = int(current_epoch["open_block"])
         close_block = int(current_epoch["close_block"])
@@ -979,10 +980,28 @@ class SyncResidualValidator:
                 self.db.set_meta("last_scanned_block", str(blk))
 
         pending = self.db.list_submissions(epoch=epoch_id, status="pending")
+        # Preserve all validation and ownership checks. Use only the newest
+        # successful upload for each hotkey in this scan to warm the CPU cache.
+        staged: dict[str, Path] = {}
         for sub in pending:
-            self._download_and_validate_one(sub)
+            path = self._download_and_validate_one(sub)
+            if path is not None:
+                staged[str(sub["hotkey"])] = path
 
-    def _download_and_validate_one(self, sub: Mapping[str, Any]) -> None:
+        if (
+            staged and self._run_id == "run-0010" and self.gpu_pool is not None
+            and os.environ.get("TEUTONIC_RUN10_PREFETCH") == "1"
+            and current_epoch["status"] == "open" and close_block - current_block >= 3
+        ):
+            # Retain at least two blocks of slack. Never queue stale work on
+            # catch-up scans that took a long time to download the submissions.
+            deadline = scan_started + 12.0
+            for path in staged.values():
+                if time.monotonic() >= deadline:
+                    break
+                self.gpu_pool.prefetch_lora(epoch_id, path, deadline)
+
+    def _download_and_validate_one(self, sub: Mapping[str, Any]) -> Optional[Path]:
         ep = int(sub["epoch"])
         blk = int(sub["block_number"])
         ext = int(sub["extrinsic_index"])
@@ -1046,6 +1065,7 @@ class SyncResidualValidator:
             status="valid",
             local_path=str(dest),
         )
+        return dest
 
     def _upload_checkpoint_dir(self, local_dir: Path, r2_prefix: str) -> str:
         if self.r2_pub.public_store is None:
