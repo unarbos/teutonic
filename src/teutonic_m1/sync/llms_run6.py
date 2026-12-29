@@ -269,10 +269,10 @@ def render_run9_llms_txt(
 
 def render_run10_llms_txt(
     *,
-    public_base_url: str = DEFAULT_R2_PUBLIC_URL,
+    public_base_url: str = "https://data.teutonic.ai",
     run_id: str = "run-0010",
-    genesis_prefix: str = GENESIS_CHECKPOINT_PREFIX,
-    genesis_sha256: str = GENESIS_CHECKPOINT_SHA256,
+    genesis_prefix: str = "checkpoints/mech1/epoch_0000",
+    genesis_sha256: str = "093f6607422e2566bad1fe3be7bf3b77a1ae6206eb37249b7f8542230a83311c",
     window_blocks: int = 150,
     pay_half_life_blocks: float = 900.0,
     max_update_bytes: int = RUN8_MAX_UPDATE_BYTES,
