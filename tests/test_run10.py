@@ -322,7 +322,7 @@ def test_run10_carryover_from_run9(tmp_path: Path):
     db9.close()
 
     db10 = SyncStateDB(run10_db_path)
-    n_imp = db10.import_stream_carryover(run9_db_path)
+    n_imp = db10.import_sync_carryover(run9_db_path)
     assert n_imp >= 1
     events = db10.get_all_pay_events()
     assert any(e["hotkey"] == "hk_1289" and math.isclose(e["credit"], 0.6) for e in events)
@@ -401,7 +401,7 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
     gen_dir = tmp_path / "genesis"
     gen_dir.mkdir(exist_ok=True)
     with patch("teutonic_m1.sync.validator.EvalPoolReader", return_value=_FakeEvalPool()), \
-         patch.object(SyncResidualValidator, "_load_tokenizer", return_value=None):
+         patch("teutonic_m1.sync.validator._load_tokenizer", return_value=None):
         v = SyncResidualValidator(
             work_dir=tmp_path / "work",
             genesis_dir=gen_dir,
@@ -419,14 +419,18 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
 
 
 def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
-    cfg = _tiny_cfg()
     torch.manual_seed(99)
-    p10 = _write_lora_safetensors(tmp_path / "m10.safetensors", a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1, b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1, lora_alpha=4.0, rank=4)
-    p20 = _write_lora_safetensors(tmp_path / "m20.safetensors", a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1, b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1, lora_alpha=4.0, rank=4)
-    # Rescaled duplicate of p10 -> must be screened out before LOO!
     a10 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
     b10 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
     p10 = _write_lora_safetensors(tmp_path / "m10.safetensors", a_mat=a10, b_mat=b10, lora_alpha=4.0, rank=4)
+    p20 = _write_lora_safetensors(
+        tmp_path / "m20.safetensors",
+        a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1,
+        b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1,
+        lora_alpha=4.0,
+        rank=4,
+    )
+    # Rescaled duplicate of p10 -> must be screened out before LOO!
     p30 = _write_lora_safetensors(tmp_path / "m30.safetensors", a_mat=a10 * 0.25, b_mat=b10 * 4.0, lora_alpha=4.0, rank=4)
 
     class _MockGpuPool:
@@ -447,7 +451,6 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
             }
 
         def eval_subsets_parallel(self, jobs, alpha, seqs_a):
-            # Only 2 surviving players (uid 10, uid 20); full mask = 3, without_0 = 2, without_1 = 1
             out = []
             for mask, _wp in jobs:
                 if mask == 3:
@@ -491,6 +494,87 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
         (30, "hk30", 9829920, 1, p30),
     ]:
         v.db.insert_submission(
+            epoch=0,
+            block_number=blk,
+            extrinsic_index=idx,
+            uid=uid,
+            hotkey=hk,
+            sha256_hex=f"{uid:064x}",
+            object_key=f"submissions/u{uid}.safetensors",
+            commit_timestamp_utc="2026-12-29T00:00:00Z",
+        )
+        v.db.update_submission(0, blk, idx, status="valid", local_path=str(path))
+
+    v._publish_runs_index(9829850, "2026-12-29T00:00:00Z")
+    v._publish_latest_manifest(ep, 9829850)
+    v._evaluate_and_close_epoch(ep, 9830001)
+
+    assert pool.committed is not None
+    latest = v.r2_pub.public_store.jsons["sync/run-0010/latest.json"]
+    assert latest["run_id"] == "run-0010"
+    assert latest["eval"]["method"] == "loo_contribution_weighted_lora_merge"
+    assert latest["eval"]["split_a_seqs"] == 1024
+    assert latest["eval"]["split_a_seq_len"] == 1024
+    assert latest["eval"]["split_b_seqs"] == 64
+    assert latest["eval"]["split_b_seq_len"] == 2048
+    assert latest["eval"]["banzhaf"] is False
+    assert latest["eval"]["fisher"] is False
+
+    jsonl_bytes = v.r2_pub.public_store.files["sync/run-0010/epochs.jsonl"]
+    rec = json.loads(jsonl_bytes.decode("utf-8").splitlines()[0])
+    assert "loo" in rec
+    assert "banzhaf" not in rec
+    assert rec["loo"]["schema"] == "run10_split_a_loo_v1"
+    assert len(rec["loo"]["seq_ids_a"]) == 1024
+    assert len(rec["loo"]["seq_ids_b"]) == 64
+    assert "30" in rec["loo"]["screened_out"]
+    subs_by_uid = {s["uid"]: s for s in rec["submissions"]}
+    assert subs_by_uid[30]["status"] == "screened_out"
+    assert subs_by_uid[30]["credit"] == 0.0
+    assert math.isclose(subs_by_uid[10]["credit"], 0.8, abs_tol=1e-9)
+    assert math.isclose(subs_by_uid[20]["credit"], 0.2, abs_tol=1e-9)
+
+    dash_dir = Path("/workspace/teutonic-dashboard-v4")
+    if (dash_dir / "check_loo.py").is_file():
+        sys.path.insert(0, str(dash_dir))
+        import check_loo
+        msg = check_loo.verify_run10(rec)
+        assert "verified" in msg
+
+
+def test_run10_validator_nonfinite_coalition_advances_epoch(tmp_path: Path):
+    p10 = _write_lora_safetensors(
+        tmp_path / "nf10.safetensors",
+        a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1,
+        b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1,
+        lora_alpha=4.0,
+        rank=4,
+    )
+
+    class _NaNGpuPool:
+        def eval_base_parallel(self, seqs_a, seqs_b):
+            return {
+                "loss_a": 4.0,
+                "per_seq_a": [4.0] * len(seqs_a),
+                "per_tok_a": [],
+                "loss_b": 4.1,
+                "per_seq_b": [4.1] * len(seqs_b),
+                "tokens_b": len(seqs_b) * 3,
+                "seconds": 1.0,
+            }
+
+        def eval_subsets_parallel(self, jobs, alpha, seqs_a):
+            return [(jobs[0][0], {"mean_loss": float("nan"), "per_seq": [float("nan")] * len(seqs_a)})]
+
+    v = _make_run10_validator(tmp_path, _NaNGpuPool())
+    ep = v.db.open_epoch(
+        epoch=0,
+        open_block=9829850,
+        close_block=9830000,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path / "genesis"),
+    )
+    v.db.insert_submission(
         epoch=0,
         block_number=9829900,
         extrinsic_index=1,
