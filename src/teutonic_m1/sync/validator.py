@@ -269,8 +269,29 @@ class SyncResidualValidator:
     def _is_run9(self) -> bool:
         return self._run_id == "run-0009"
 
-    def _credit_rule(self, epoch: int) -> str:
+    def _get_loo_meta(self, epoch: int) -> Optional[str]:
+        v2 = self.db.get_meta(f"{loo.RUN10_META_KEY_PREFIX}:{epoch}")
+        if v2 is not None:
+            return v2
+        return self.db.get_meta(f"loo:{epoch}")
+
+    def _set_loo_meta(self, epoch: int, audit: dict[str, Any]) -> None:
+        self.db.set_meta(f"{loo.RUN10_META_KEY_PREFIX}:{epoch}", json.dumps(audit))
+
+    def _credit_rule(self, epoch: int, loo_audit: Optional[dict[str, Any]] = None) -> str:
         if self._is_run10:
+            audit_obj = loo_audit
+            if audit_obj is None and getattr(self, "db", None) is not None:
+                raw = self._get_loo_meta(epoch)
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            audit_obj = parsed
+                    except Exception:
+                        audit_obj = None
+            if isinstance(audit_obj, dict) and audit_obj.get("schema") == loo.RUN10_LOO_SCHEMA_V1:
+                return loo.RUN10_CREDIT_RULE_V1
             return loo.RUN10_CREDIT_RULE
         if self._is_run9:
             return banzhaf.RUN9_CREDIT_RULE
@@ -407,7 +428,8 @@ class SyncResidualValidator:
                         split_a_screen=False,
                         split_b_veto=False,
                         loo_split="split_a",
-                        coalition_rule="uniform_average_1_over_size",
+                        loo_schema=loo.RUN10_LOO_SCHEMA,
+                        coalition_rule=loo.RUN10_COALITION_RULE,
                         loo_z=loo.RUN10_Z,
                         loo_gain_scale=loo.RUN10_GAIN_SCALE,
                         cancellation_screen=True,
@@ -520,7 +542,8 @@ class SyncResidualValidator:
                     "split_a_screen": False,
                     "split_b_veto": False,
                     "loo_split": "split_a",
-                    "coalition_rule": "uniform_average_1_over_size",
+                    "loo_schema": loo.RUN10_LOO_SCHEMA,
+                    "coalition_rule": loo.RUN10_COALITION_RULE,
                     "loo_z": loo.RUN10_Z,
                     "loo_gain_scale": loo.RUN10_GAIN_SCALE,
                     "cancellation_screen": True,
@@ -578,7 +601,7 @@ class SyncResidualValidator:
             subs = self.db.list_submissions(epoch=int(ep["epoch"]))
             rec = dict(ep)
             rec["credit_rule"] = self._credit_rule(int(ep["epoch"]))
-            loo_audit = self.db.get_meta(f"loo:{ep['epoch']}")
+            loo_audit = self._get_loo_meta(int(ep["epoch"]))
             if loo_audit and ep["status"] == "published":
                 audit_obj = json.loads(loo_audit)
                 rec["loo"] = audit_obj
@@ -1131,10 +1154,10 @@ class SyncResidualValidator:
             if not active_subs:
                 total_eval_s = round(time.monotonic() - t_eval_start, 2)
                 audit = {
-                    "schema": "run10_split_a_loo_v1",
+                    "schema": loo.RUN10_LOO_SCHEMA,
                     "method": "exact_paired_loo",
                     "split": "split_a",
-                    "coalition_rule": "uniform_average_1_over_size",
+                    "coalition_rule": loo.RUN10_COALITION_RULE,
                     "gain_scale": float(loo.RUN10_GAIN_SCALE),
                     "z": float(loo.RUN10_Z),
                     "seed": int(eval_seed),
@@ -1157,7 +1180,7 @@ class SyncResidualValidator:
                         "se_b": 0.0,
                     },
                 }
-                self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                self._set_loo_meta(epoch_id, audit)
                 logger.warning("Epoch %d Run 10: all %d submissions screened out; holding base", epoch_id, len(dedup_valid))
             else:
                 self._eval_status = {
@@ -1187,10 +1210,10 @@ class SyncResidualValidator:
                 if nonfinite_loo_exc is not None or res10 is None:
                     total_eval_s = round(time.monotonic() - t_eval_start, 2)
                     audit = {
-                        "schema": "run10_split_a_loo_v1",
+                        "schema": loo.RUN10_LOO_SCHEMA,
                         "method": "exact_paired_loo",
                         "split": "split_a",
-                        "coalition_rule": "uniform_average_1_over_size",
+                        "coalition_rule": loo.RUN10_COALITION_RULE,
                         "gain_scale": float(loo.RUN10_GAIN_SCALE),
                         "z": float(loo.RUN10_Z),
                         "seed": int(eval_seed),
@@ -1216,7 +1239,7 @@ class SyncResidualValidator:
                             "se_b": 0.0,
                         },
                     }
-                    self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                    self._set_loo_meta(epoch_id, audit)
                     for k, s in enumerate(active_subs):
                         self.db.update_submission(
                             epoch_id,
@@ -1290,7 +1313,7 @@ class SyncResidualValidator:
                             "delta_loss_b": 0.0,
                             "se_b": 0.0,
                         }
-                        self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                        self._set_loo_meta(epoch_id, audit)
                         for k, s in enumerate(active_subs):
                             self.db.update_submission(
                                 epoch_id,
@@ -1352,7 +1375,7 @@ class SyncResidualValidator:
                                 "delta_loss_b": 0.0,
                                 "se_b": 0.0,
                             }
-                            self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                            self._set_loo_meta(epoch_id, audit)
                             for k, s in enumerate(active_subs):
                                 self.db.update_submission(
                                     epoch_id,
@@ -1401,7 +1424,7 @@ class SyncResidualValidator:
                                 "candidate_per_seq_b": [float(x) for x in ell_B_new],
                                 "candidate_mean_loss_a": new_la,
                             }
-                            self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                            self._set_loo_meta(epoch_id, audit)
                             self.gpu_pool.commit_merged_all(weighted_paths, 1.0)
                             L_A = new_la
                             L_B = new_lb
@@ -2109,7 +2132,7 @@ class SyncResidualValidator:
         if self.r2_pub.public_store is not None and ep_final is not None:
             ep_pub = dict(ep_final)
             ep_pub["credit_rule"] = self._credit_rule(epoch_id)
-            loo_raw = self.db.get_meta(f"loo:{epoch_id}")
+            loo_raw = self._get_loo_meta(epoch_id)
             if loo_raw:
                 audit_obj = json.loads(loo_raw)
                 ep_pub["loo"] = audit_obj

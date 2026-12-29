@@ -17,7 +17,7 @@ opposing/cancelling-adapter protections (d398791, d6e3661, b792b87):
 
 - Exact paired LOO on identical Split-A sequences (default 1024 seqs x 1024 tokens):
   - full = base + (1 / N) * sum_{j=1..N} dW_j
-  - without_i = base + (1 / (N - 1)) * sum_{j != i} dW_j  (or base when N == 1)
+  - without_i = base + (1 / N) * sum_{j != i} dW_j  (or base when N == 1; fixed 1/N denominator, mechanism-1 623f9c5)
   - g_{i, d} = loss_{without_i, d} - loss_{full, d}
   - s_i = max(0, mean_d(g_i) - 2 * SE_d(g_i))
   - w_i = s_i / max(0.05, sum_j s_j)
@@ -47,8 +47,18 @@ RUN10_EVAL_SEQS = 1024
 RUN10_EVAL_SEQ_LEN = 1024
 RUN10_SPLIT_B_SEQS = 64
 RUN10_SPLIT_B_SEQ_LEN = 2048
-RUN10_CREDIT_RULE = (
+RUN10_LOO_SCHEMA_V1 = "run10_split_a_loo_v1"
+RUN10_CREDIT_RULE_V1 = (
     "run10_split_a_loo_2se_v1: "
+    "s_i = max(0, mean_d(g_{i,d}) - 2*SE_d(g_{i,d})), "
+    "w_i = s_i / max(0.05, sum_j s_j)"
+)
+RUN10_LOO_SCHEMA = "run10_split_a_loo_v2"
+RUN10_COALITION_RULE = "fixed_denominator_1_over_n"
+RUN10_META_KEY_PREFIX = "loo_v2"
+RUN10_CREDIT_RULE = (
+    "run10_split_a_loo_2se_v2: "
+    "fixed 1/N LOO (without_i keeps 1/N on survivors), "
     "s_i = max(0, mean_d(g_{i,d}) - 2*SE_d(g_{i,d})), "
     "w_i = s_i / max(0.05, sum_j s_j)"
 )
@@ -401,10 +411,10 @@ def score_run10_loo(
     w = np.where(s > 0.0, s / denom, 0.0) if total_s > 0.0 else np.zeros(n, dtype=np.float64)
 
     audit: dict[str, Any] = {
-        "schema": "run10_split_a_loo_v1",
+        "schema": RUN10_LOO_SCHEMA,
         "method": "exact_paired_loo",
         "split": "split_a",
-        "coalition_rule": "uniform_average_1_over_size",
+        "coalition_rule": RUN10_COALITION_RULE,
         "gain_scale": float(gain_scale),
         "z": float(z),
         "seed": int(seed),
@@ -462,9 +472,9 @@ def evaluate_run10_loo(
     if base_vec.ndim != 1 or base_vec.size == 0 or not bool(np.isfinite(base_vec).all()):
         raise NonFiniteLooLossError("base Split-A loss vector is nonfinite or empty", label="base")
 
-    jobs: list[list[tuple[str, float]]] = [[(str(p), 1.0 / n) for p in paths]]
+    inv = 1.0 / n
+    jobs: list[list[tuple[str, float]]] = [[(str(p), inv) for p in paths]]
     if n > 1:
-        inv = 1.0 / (n - 1)
         for i in range(n):
             jobs.append([(str(paths[j]), inv) for j in range(n) if j != i])
 

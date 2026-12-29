@@ -87,7 +87,8 @@ def test_run10_single_miner():
     assert math.isclose(res.s[0], 0.10, abs_tol=1e-12)
     # sum(s) = 0.10 >= 0.05 -> w_0 = 0.10 / 0.10 = 1.0
     assert math.isclose(res.w[0], 1.0, abs_tol=1e-12)
-    assert res.audit["schema"] == "run10_split_a_loo_v1"
+    assert res.audit["schema"] == "run10_split_a_loo_v2"
+    assert res.audit["coalition_rule"] == "fixed_denominator_1_over_n"
     assert res.audit["seq_ids_a"] == list(range(16))
 
 
@@ -523,7 +524,12 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
     rec = json.loads(jsonl_bytes.decode("utf-8").splitlines()[0])
     assert "loo" in rec
     assert "banzhaf" not in rec
-    assert rec["loo"]["schema"] == "run10_split_a_loo_v1"
+    assert rec["loo"]["schema"] == "run10_split_a_loo_v2"
+    assert rec["loo"]["coalition_rule"] == "fixed_denominator_1_over_n"
+    assert latest["eval"]["coalition_rule"] == "fixed_denominator_1_over_n"
+    assert latest["eval"]["loo_schema"] == "run10_split_a_loo_v2"
+    assert v.db.get_meta("loo_v2:0") is not None
+    assert v.db.get_meta("loo:0") is None
     assert len(rec["loo"]["seq_ids_a"]) == 1024
     assert len(rec["loo"]["seq_ids_b"]) == 64
     assert "30" in rec["loo"]["screened_out"]
@@ -591,3 +597,132 @@ def test_run10_validator_nonfinite_coalition_advances_epoch(tmp_path: Path):
     assert rec["hold_reason"] == "nonfinite_coalition_loss"
     assert rec["accepted_submissions"] == 0
     assert rec["submissions"][0]["credit"] == 0.0
+
+
+def test_run10_fixed_denominator_job_weights():
+    """Verify evaluate_run10_loo uses fixed 1/N on full and all without_i survivors."""
+    base = np.full(16, 4.0, dtype=np.float64)
+    seen_jobs = []
+
+    def fake_eval(jobs, alpha):
+        assert alpha == 1.0
+        seen_jobs.extend(jobs)
+        return [[3.5] * 16] + [[3.6] * 16 for _ in range(len(jobs) - 1)]
+
+    paths = ["p0.safetensors", "p1.safetensors", "p2.safetensors", "p3.safetensors"]
+    res = loo.evaluate_run10_loo(
+        paths,
+        seed=7,
+        base_loss_a=base,
+        eval_subsets=fake_eval,
+        uids=[1, 2, 3, 4],
+    )
+    assert len(seen_jobs) == 5
+    assert seen_jobs[0] == [(p, 0.25) for p in paths]
+    for i in range(4):
+        expected = [(paths[j], 0.25) for j in range(4) if j != i]
+        assert seen_jobs[1 + i] == expected
+    assert res.audit["schema"] == "run10_split_a_loo_v2"
+    assert res.audit["coalition_rule"] == "fixed_denominator_1_over_n"
+    assert np.allclose(res.w, 0.25)
+
+
+def test_run10_diverse_directions_old_rule_all_negative_new_rule_positive():
+    """Diverse orthogonal updates: old 1/(N-1) LOO gives all g_i < 0 (s=0, w=0),
+    whereas fixed 1/N LOO gives all g_i > 0 (positive s and w).
+    """
+    n = 7
+    n_seqs = 64
+    # For N orthogonal updates of norm a:
+    #   ||full||_2           = a / sqrt(N)
+    #   ||without_i (1/(N-1))||_2 = a / sqrt(N - 1) > ||full||_2  (larger step!)
+    #   ||without_i (1/N)||_2     = a * sqrt(N - 1) / N < ||full||_2
+    # On a loss decreasing with ||x||_2 (as in early-epoch descent from genesis),
+    # old 1/(N-1) makes every omission beat full (all g_i < 0), while fixed 1/N
+    # scores every miner positive (all g_i > 0).
+    rng = np.random.default_rng(123)
+    offsets = 10.0 + rng.normal(0.0, 0.1, size=n_seqs)
+    slopes = 4.0 + rng.normal(0.0, 0.05, size=n_seqs)
+    deltas = np.eye(n, dtype=np.float64) * 1.5
+
+    def eval_point(x: np.ndarray) -> np.ndarray:
+        norm = float(np.linalg.norm(x))
+        return offsets - slopes * norm + 0.5 * (norm * norm)
+
+    base_vec = eval_point(np.zeros(n))
+    full_x = np.sum(deltas, axis=0) / n
+    full_vec = eval_point(full_x)
+
+    # Old 1/(N-1) rule:
+    old_without = [eval_point((np.sum(deltas, axis=0) - deltas[i]) / (n - 1)) for i in range(n)]
+    old_res = loo.score_run10_loo(full_vec, old_without, uids=list(range(n)), base_loss_a=base_vec)
+    assert np.all(old_res.mean_g < 0.0), f"expected all negative under old rule, got {old_res.mean_g}"
+    assert np.all(old_res.s == 0.0)
+    assert np.all(old_res.w == 0.0)
+
+    # New fixed 1/N rule via evaluate_run10_loo:
+    paths = [f"m{i}.safetensors" for i in range(n)]
+    delta_by_path = {paths[i]: deltas[i] for i in range(n)}
+
+    def eval_jobs(jobs, alpha):
+        out = []
+        for job in jobs:
+            x = np.zeros(n, dtype=np.float64)
+            for p, coef in job:
+                x += (alpha * coef) * delta_by_path[p]
+            out.append(eval_point(x).tolist())
+        return out
+
+    new_res = loo.evaluate_run10_loo(
+        paths,
+        seed=99,
+        base_loss_a=base_vec,
+        eval_subsets=eval_jobs,
+        uids=list(range(n)),
+    )
+    assert np.all(new_res.mean_g > 0.0), f"expected all positive under fixed 1/N rule, got {new_res.mean_g}"
+    assert np.all(new_res.s > 0.0)
+    assert np.all(new_res.w > 0.0)
+    assert math.isclose(float(new_res.w.sum()), 1.0, abs_tol=1e-12)
+
+
+def test_run10_historical_v1_epoch_keeps_v1_credit_rule(tmp_path: Path):
+    """Historical epochs with only an archived v1 audit keep the v1 credit_rule label."""
+    v = _make_run10_validator(tmp_path, gpu_pool=None)
+    v.db.open_epoch(
+        epoch=0,
+        open_block=9829000,
+        close_block=9829150,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path / "genesis"),
+    )
+    v.db.update_epoch(0, status="published")
+    v.db.set_meta(
+        "loo:0",
+        json.dumps({"schema": "run10_split_a_loo_v1", "coalition_rule": "uniform_average_1_over_size"}),
+    )
+
+    v.db.open_epoch(
+        epoch=1,
+        open_block=9829150,
+        close_block=9829300,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path / "genesis"),
+    )
+    v.db.update_epoch(1, status="published")
+    v.db.set_meta(
+        "loo_v2:1",
+        json.dumps({"schema": "run10_split_a_loo_v2", "coalition_rule": "fixed_denominator_1_over_n"}),
+    )
+
+    v._publish_epochs_jsonl()
+    lines = [
+        json.loads(line)
+        for line in v.r2_pub.public_store.files["sync/run-0010/epochs.jsonl"].decode("utf-8").splitlines()
+        if line.strip()
+    ]
+    by_ep = {rec["epoch"]: rec for rec in lines}
+    assert by_ep[0]["loo"]["schema"] == "run10_split_a_loo_v1"
+    assert by_ep[0]["credit_rule"] == loo.RUN10_CREDIT_RULE_V1
+    assert by_ep[1]["loo"]["schema"] == "run10_split_a_loo_v2"
+    assert by_ep[1]["credit_rule"] == loo.RUN10_CREDIT_RULE
