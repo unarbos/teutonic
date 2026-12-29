@@ -80,6 +80,27 @@ def _worker_main(
                         "seconds": round(time.monotonic() - ts, 2),
                     }
                 )
+            elif op == "eval_base_shard":
+                evaluator.sync_from_fp32(fp32_base)
+                seqs_a = msg["seqs_a"]
+                seqs_b = msg["seqs_b"]
+                la, per_a, tok_a = evaluator.evaluate_sequences(seqs_a) if seqs_a else (0.0, [], 0)
+                lb, per_b, tok_b = evaluator.evaluate_sequences(seqs_b) if seqs_b else (0.0, [], 0)
+                res_q.put(
+                    {
+                        "gpu_id": gpu_id,
+                        "req_id": req_id,
+                        "ok": True,
+                        "op": op,
+                        "loss_a": la,
+                        "per_seq_a": per_a,
+                        "tokens_a": tok_a,
+                        "loss_b": lb,
+                        "per_seq_b": per_b,
+                        "tokens_b": tok_b,
+                        "seconds": round(time.monotonic() - ts, 2),
+                    }
+                )
             elif op == "eval_trial":
                 path = msg["path"]
                 alpha = float(msg["alpha"])
@@ -322,6 +343,81 @@ class SyncGpuPool:
         if not res.get("ok"):
             raise RuntimeError(f"eval_base failed: {res}")
         return res
+
+    def eval_base_parallel(
+        self, seqs_a: Sequence[Sequence[int]], seqs_b: Sequence[Sequence[int]]
+    ) -> dict[str, Any]:
+        """Evaluate baseline seqs_a and seqs_b sharded across all GPU workers (no per-token array)."""
+        t0 = time.monotonic()
+        sa = list(seqs_a)
+        sb = list(seqs_b)
+        g = self.num_gpus
+        if g <= 1 or (len(sa) < g and len(sb) < g):
+            req_id = self._next_id()
+            self._cmd_qs[0].put({"op": "eval_base_shard", "req_id": req_id, "seqs_a": sa, "seqs_b": sb})
+            res = self._get_response(0, req_id, timeout=1200)
+            if not res.get("ok"):
+                raise RuntimeError(f"eval_base_parallel failed: {res}")
+            res["per_tok_a"] = []
+            return res
+
+        def _split(items: list[Any], parts: int) -> list[list[Any]]:
+            n = len(items)
+            base, rem = divmod(n, parts)
+            out: list[list[Any]] = []
+            pos = 0
+            for i in range(parts):
+                sz = base + (1 if i < rem else 0)
+                out.append(items[pos : pos + sz])
+                pos += sz
+            return out
+
+        shards_a = _split(sa, g)
+        shards_b = _split(sb, g)
+        req_ids: dict[int, int] = {}
+        for gid in range(g):
+            rid = self._next_id()
+            req_ids[gid] = rid
+            self._cmd_qs[gid].put(
+                {"op": "eval_base_shard", "req_id": rid, "seqs_a": shards_a[gid], "seqs_b": shards_b[gid]}
+            )
+
+        per_a_all: list[float] = []
+        per_b_all: list[float] = []
+        tok_a_total = 0
+        tok_b_total = 0
+        loss_a_num = 0.0
+        loss_b_num = 0.0
+        first_err: Optional[RuntimeError] = None
+        for gid in range(g):
+            res = self._get_response(gid, req_ids[gid], timeout=1200)
+            if not res.get("ok"):
+                if first_err is None:
+                    first_err = RuntimeError(f"eval_base_parallel failed on GPU {gid}: {res}")
+                continue
+            ta = int(res.get("tokens_a", 0))
+            tb = int(res.get("tokens_b", 0))
+            tok_a_total += ta
+            tok_b_total += tb
+            loss_a_num += float(res.get("loss_a", 0.0)) * ta
+            loss_b_num += float(res.get("loss_b", 0.0)) * tb
+            per_a_all.extend(res.get("per_seq_a", []))
+            per_b_all.extend(res.get("per_seq_b", []))
+        if first_err is not None:
+            raise first_err
+        return {
+            "gpu_id": 0,
+            "ok": True,
+            "op": "eval_base_parallel",
+            "loss_a": loss_a_num / max(1, tok_a_total),
+            "per_seq_a": per_a_all,
+            "per_tok_a": [],
+            "tokens_a": tok_a_total,
+            "loss_b": loss_b_num / max(1, tok_b_total),
+            "per_seq_b": per_b_all,
+            "tokens_b": tok_b_total,
+            "seconds": round(time.monotonic() - t0, 2),
+        }
 
     def eval_loaded(self, gpu_id: int, seqs: Sequence[Sequence[int]]) -> dict[str, Any]:
         req_id = self._next_id()

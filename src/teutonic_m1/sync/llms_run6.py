@@ -4,6 +4,17 @@ from __future__ import annotations
 
 from typing import Optional
 
+from teutonic_m1.sync.loo import (
+    MAX_OPPOSING_COSINE,
+    MAX_RESIDUAL_FRACTION,
+    MIN_LARGE_OPPOSING_NORM,
+    RUN10_EVAL_SEQ_LEN,
+    RUN10_EVAL_SEQS,
+    RUN10_GAIN_SCALE,
+    RUN10_SPLIT_B_SEQ_LEN,
+    RUN10_SPLIT_B_SEQS,
+    RUN10_Z,
+)
 from teutonic_m1.sync.banzhaf import (
     ALL_VALID_FIRST_EPOCH,
     EPOCH_CREDIT_CAP,
@@ -28,6 +39,18 @@ def render_run6_llms_txt(
     burn_start_tao: float = 0.08,
     note: Optional[str] = None,
 ) -> str:
+    if run_id >= "run-0010":
+        return render_run10_llms_txt(
+            public_base_url=public_base_url,
+            run_id=run_id,
+            genesis_prefix=genesis_prefix,
+            genesis_sha256=genesis_sha256,
+            window_blocks=window_blocks,
+            pay_half_life_blocks=pay_half_life_blocks,
+            max_update_bytes=max_update_bytes,
+            max_lora_rank=max_lora_rank,
+            note=note,
+        )
     if run_id >= "run-0009":
         return render_run9_llms_txt(
             updated_utc=updated_utc,
@@ -238,6 +261,86 @@ def render_run9_llms_txt(
         "### Step 3 — Audit Data & Payouts",
         f"- `sync/{run_id}/epochs.jsonl` and `sync/{run_id}/epochs/epoch_XXXX.json` publish full audit data: `uids`, `seed`, `masks`, `empty_row_correction`, `base_loss_a`, `full_loss_a`, `per_seq_loss_a`, `per_seq_contrasts`, `miner_stats`, and `candidate_split_b`.",
         "- Each miner's `credit = w_i` at `close_block` is folded into the 3-hour (`900`-block) block-height decay alongside Runs 5-8 carryover and submitted on Finney (`netuid=3, mecid=0`).",
+    ]
+    if note:
+        lines.extend(["", "---", "", f"Note: {note}"])
+    return "\n".join(lines) + "\n"
+
+
+def render_run10_llms_txt(
+    *,
+    public_base_url: str = DEFAULT_R2_PUBLIC_URL,
+    run_id: str = "run-0010",
+    genesis_prefix: str = GENESIS_CHECKPOINT_PREFIX,
+    genesis_sha256: str = GENESIS_CHECKPOINT_SHA256,
+    window_blocks: int = 150,
+    pay_half_life_blocks: float = 900.0,
+    max_update_bytes: int = RUN8_MAX_UPDATE_BYTES,
+    max_lora_rank: int = RUN8_MAX_LORA_RANK,
+    note: str = "",
+) -> str:
+    """Render the SN3 Teutonic Run 10 (Exact Paired LOO Contribution-Weighted LoRA Merge) spec."""
+    base = public_base_url.rstrip("/")
+    gen = genesis_prefix.strip("/")
+    lines = [
+        f"# Teutonic (SN3) — {run_id}: Exact Paired LOO Contribution-Weighted LoRA Merge",
+        "",
+        "SN3 Mechanism 1 runs synchronous 150-block (~30 min) epochs starting fresh from the verified",
+        f"genesis checkpoint `{gen}` (sha256 `{genesis_sha256[:16]}...`).",
+        f"Run 10 restores the original Dec 20 Mechanism 1 leave-one-out (LOO) contribution-weighted LoRA merge",
+        f"(with early-M1 duplicate and opposing/cancelling protections), removing Banzhaf, Fisher, fitted merge weights,",
+        f"and step-size line search. Earned credit from Runs 5-9 carries over continuously under the",
+        f"`{int(pay_half_life_blocks)}`-block (~3 hour) block-height decay.",
+        "",
+        "## Live Endpoints",
+        f"- **Current run & epoch manifest:** `{base}/sync/latest.json` (also `{base}/sync/{run_id}/latest.json`)",
+        f"- **Runs index:** `{base}/stream/runs/index.json`",
+        f"- **Epoch history & LOO audit log:** `{base}/sync/{run_id}/epochs.jsonl`",
+        f"- **Per-epoch audit files:** `{base}/sync/{run_id}/epochs/epoch_XXXX.json`",
+        f"- **Presigned upload manifest:** `{base}/stream/presigned/manifest.json` (also `{base}/sync/{run_id}/presigned/manifest.json`)",
+        f"- **Genesis checkpoint:** `{base}/{gen}/checkpoint_manifest.json`",
+        "",
+        "## Submission Format & Commit Protocol",
+        f"- **Window:** `{window_blocks}` blocks per epoch. Read `open_block`, `close_block`, and `base_checkpoint_url` from `sync/latest.json`.",
+        f"- **Format:** BF16 LoRA `.safetensors` only, rank `<= {max_lora_rank}` for large 2D matrices (no TEU2, no dense large-matrix deltas).",
+        "  Direct BF16 deltas are allowed only for small normalization, loop-modulation, and reinjection parameters.",
+        "  LoRA scaling is `lora_alpha / r` from safetensors metadata (default `1.0`).",
+        f"- **Size cap:** `{max_update_bytes}` bytes.",
+        "- **Ownership & deduplication:** upload only to your own UID's presigned slot and commit `m1s:1:<sha256>:<object_key>`",
+        "  on Finney channel 1 (`netuid=3`). Earliest commit wins on duplicate `sha256` and on effective-update duplicates",
+        "  (including LoRA factor rescaling `(c*B, A/c)` or metadata-only re-uploads); if one hotkey commits multiple times",
+        "  in the same epoch, only its latest valid submission is scored.",
+        "",
+        "## Pre-LOO Screening (Early-M1 Protections)",
+        "Before LOO scoring, the validator computes the exact float64 effective-update Gram matrix `G[i,j] = <dW_i, dW_j>_F`",
+        "across all valid epoch submissions (without materializing dense matrices) and screens out:",
+        "- **Non-finite effective norms.**",
+        "- **Effective-update duplicates** (`||dW_i - dW_j||^2 <= 1e-6 * (||dW_i||^2 + ||dW_j||^2)`): earliest commit wins.",
+        f"- **Cancelling pairs** (`||dW_i + dW_j||^2 <= {MAX_RESIDUAL_FRACTION:.2f} * (||dW_i||^2 + ||dW_j||^2)`): both rejected.",
+        f"- **Scale-aware opposing large-norm pairs** (`cosine < {MAX_OPPOSING_COSINE:.1f}` and `min(||dW_i||, ||dW_j||) >= {MIN_LARGE_OPPOSING_NORM:.1f}`): both rejected.",
+        f"- **Cancelling groups of 3+** (minimal group `S` with `|S| >= 3` and `||sum(S)||^2 <= {MAX_RESIDUAL_FRACTION:.2f} * sum(||dW_k||^2)`): all members rejected.",
+        "",
+        "## Scoring & Merge Rule (Exact Paired LOO)",
+        "At `close_block`, the validator derives `eval_seed = sha256(f'teutonic:{run_id}:epoch:{epoch}:{close_block_hash}')` and draws:",
+        f"- **Split A (LOO scoring):** `{RUN10_EVAL_SEQS}` sequences x `{RUN10_EVAL_SEQ_LEN}` tokens (`batch_idx=0`), identical across every comparison.",
+        f"- **Split B (independent reporting):** `{RUN10_SPLIT_B_SEQS}` sequences x `{RUN10_SPLIT_B_SEQ_LEN}` tokens (`batch_idx=1`), comparable to Run 9 `L_B` / `BPB`.",
+        "",
+        "### Step 1 — Exact Paired LOO on Split A",
+        "- Let `N` be the number of unscreened valid submissions.",
+        "- `full = W_0 + (1 / N) * sum_{j=1..N} dW_j`.",
+        "- For each miner `i`: `without_i = W_0 + (1 / (N - 1)) * sum_{j != i} dW_j` (or `W_0` when `N == 1`).",
+        "- Every trial model is accumulated in FP32 and cast once to BF16 (bit-identical to checkpoint commits).",
+        "- Per-sequence marginal gain: `g_{i,d} = L_d(without_i) - L_d(full)`.",
+        "",
+        "### Step 2 — Score, Weight & Direct FP32 Merge",
+        f"- `s_i = max(0, mean_d(g_{{i,d}}) - {RUN10_Z:.0f} * SE_d(g_{{i,d}}))`, where `SE_d` is the sample standard error across all `{RUN10_EVAL_SEQS}` Split-A sequences (`ddof=1`).",
+        f"- `w_i = s_i / max({RUN10_GAIN_SCALE:.2f}, sum_j s_j)`. Total epoch credit `sum_i w_i <= 1.0` (no second normalization).",
+        "- If every `s_i == 0` (or any coalition / candidate loss is nonfinite), hold the base checkpoint, award zero credit, publish the reason, and advance to the next epoch.",
+        "- Otherwise, build the actual weighted candidate `W_cand = W_0 + sum_i w_i * dW_i` in FP32 without rank truncation, evaluate `W_cand` against base on independent Split B (reporting only; never use coalition average as checkpoint loss), verify finite losses, commit `W_cand` to FP32 master weights, and publish the new checkpoint.",
+        "",
+        "### Step 3 — Audit Data & Payouts",
+        f"- `sync/{run_id}/epochs.jsonl` and `sync/{run_id}/epochs/epoch_XXXX.json` publish full reproducible LOO audit data under `loo`: `uids`, `seed`, `n_seqs`, `seq_len`, `seq_ids_a`, `split_b_n_seqs`, `split_b_seq_len`, `seq_ids_b`, `screened_out`, `base_loss_a`, `full_loss_a`, `without_loss_a`, `per_seq_g`, `miner_stats`, and `candidate_split_b`.",
+        f"- Each miner's `credit = w_i` at `close_block` is folded into the 3-hour (`{int(pay_half_life_blocks)}`-block) block-height decay alongside Runs 5-9 carryover and submitted on Finney (`netuid=3, mecid=0`).",
     ]
     if note:
         lines.extend(["", "---", "", f"Note: {note}"])

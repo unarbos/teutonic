@@ -57,7 +57,7 @@ from teutonic_m1.stream.r2_stream import (
 
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
 from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
-from teutonic_m1.sync import banzhaf
+from teutonic_m1.sync import banzhaf, loo
 from teutonic_m1.sync.fisher import DEFAULT_FISHER_REL_RIDGE, solve_fisher_merge
 from teutonic_m1.sync.updates import (
     RUN8_MAX_LORA_RANK,
@@ -262,10 +262,16 @@ class SyncResidualValidator:
         return str(getattr(self, "run_id", RUN_ID))
 
     @property
+    def _is_run10(self) -> bool:
+        return self._run_id >= "run-0010"
+
+    @property
     def _is_run9(self) -> bool:
-        return self._run_id >= "run-0009"
+        return self._run_id == "run-0009"
 
     def _credit_rule(self, epoch: int) -> str:
+        if self._is_run10:
+            return loo.RUN10_CREDIT_RULE
         if self._is_run9:
             return banzhaf.RUN9_CREDIT_RULE
         return banzhaf.credit_rule(epoch)
@@ -383,8 +389,33 @@ class SyncResidualValidator:
             )
         for run in runs_list:
             if run.get("id") == run_id:
-                scoring = run.setdefault("config", {}).setdefault("scoring", {})
-                if self._is_run9:
+                cfg = run.setdefault("config", {})
+                scoring = cfg.setdefault("scoring", {})
+                if self._is_run10:
+                    cfg["eval_seqs_split_a"] = loo.RUN10_EVAL_SEQS
+                    cfg["eval_seq_len_split_a"] = loo.RUN10_EVAL_SEQ_LEN
+                    cfg["eval_seqs_split_b"] = loo.RUN10_SPLIT_B_SEQS
+                    cfg["eval_seq_len_split_b"] = loo.RUN10_SPLIT_B_SEQ_LEN
+                    cfg["eval_seq_len"] = loo.RUN10_EVAL_SEQ_LEN
+                    scoring.clear()
+                    scoring.update(
+                        rule="loo_contribution_weighted_lora_merge",
+                        credit=loo.RUN10_CREDIT_RULE,
+                        banzhaf=False,
+                        fisher=False,
+                        alpha_search=False,
+                        split_a_screen=False,
+                        split_b_veto=False,
+                        loo_split="split_a",
+                        coalition_rule="uniform_average_1_over_size",
+                        loo_z=loo.RUN10_Z,
+                        loo_gain_scale=loo.RUN10_GAIN_SCALE,
+                        cancellation_screen=True,
+                        effective_duplicate_screen=True,
+                        pay_half_life_blocks=DEFAULT_PAY_HALF_LIFE_BLOCKS,
+                        pay_carryover=True,
+                    )
+                elif self._is_run9:
                     scoring.clear()
                     scoring.update(
                         rule="banzhaf_contribution_weighted_lora_merge",
@@ -477,6 +508,28 @@ class SyncResidualValidator:
             },
             "eval": (
                 {
+                    "method": "loo_contribution_weighted_lora_merge",
+                    "split_a_seqs": loo.RUN10_EVAL_SEQS,
+                    "split_a_seq_len": loo.RUN10_EVAL_SEQ_LEN,
+                    "split_b_seqs": loo.RUN10_SPLIT_B_SEQS,
+                    "split_b_seq_len": loo.RUN10_SPLIT_B_SEQ_LEN,
+                    "seq_len": loo.RUN10_EVAL_SEQ_LEN,
+                    "banzhaf": False,
+                    "fisher": False,
+                    "alpha_search": False,
+                    "split_a_screen": False,
+                    "split_b_veto": False,
+                    "loo_split": "split_a",
+                    "coalition_rule": "uniform_average_1_over_size",
+                    "loo_z": loo.RUN10_Z,
+                    "loo_gain_scale": loo.RUN10_GAIN_SCALE,
+                    "cancellation_screen": True,
+                    "effective_duplicate_screen": True,
+                    "credit_rule": self._credit_rule(int(current_epoch["epoch"])),
+                    "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
+                }
+                if self._is_run10
+                else {
                     "method": "banzhaf_contribution_weighted_lora_merge",
                     "split_a_seqs": DEFAULT_EVAL_SEQS,
                     "split_b_seqs": DEFAULT_EVAL_SEQS,
@@ -525,6 +578,13 @@ class SyncResidualValidator:
             subs = self.db.list_submissions(epoch=int(ep["epoch"]))
             rec = dict(ep)
             rec["credit_rule"] = self._credit_rule(int(ep["epoch"]))
+            loo_audit = self.db.get_meta(f"loo:{ep['epoch']}")
+            if loo_audit and ep["status"] == "published":
+                audit_obj = json.loads(loo_audit)
+                rec["loo"] = audit_obj
+                cand_b = audit_obj.get("candidate_split_b") if isinstance(audit_obj, dict) else None
+                if isinstance(cand_b, dict) and cand_b.get("committed") is False and cand_b.get("reason"):
+                    rec["hold_reason"] = str(cand_b["reason"])
             audit = self.db.get_meta(f"banzhaf:{ep['epoch']}")
             if audit and ep["status"] == "published":
                 audit_obj = json.loads(audit)
@@ -957,15 +1017,33 @@ class SyncResidualValidator:
             latest_by_hk[hk] = s
         dedup_valid = list(latest_by_hk.values())
 
-        all_rows, _ = self.eval_pool.sample_batch(
-            seed=eval_seed,
-            epoch=epoch_id,
-            batch_idx=0,
-            n_seqs=DEFAULT_EVAL_SEQS * 2,
-            seq_len=DEFAULT_EVAL_SEQ_LEN,
-        )
-        seqs_a = all_rows[:DEFAULT_EVAL_SEQS]
-        seqs_b = all_rows[DEFAULT_EVAL_SEQS:]
+        if self._is_run10:
+            seqs_a, seq_ids_a = self.eval_pool.sample_batch(
+                seed=eval_seed,
+                epoch=epoch_id,
+                batch_idx=0,
+                n_seqs=loo.RUN10_EVAL_SEQS,
+                seq_len=loo.RUN10_EVAL_SEQ_LEN,
+            )
+            seqs_b, seq_ids_b = self.eval_pool.sample_batch(
+                seed=eval_seed,
+                epoch=epoch_id,
+                batch_idx=1,
+                n_seqs=loo.RUN10_SPLIT_B_SEQS,
+                seq_len=loo.RUN10_SPLIT_B_SEQ_LEN,
+            )
+        else:
+            all_rows, all_ids = self.eval_pool.sample_batch(
+                seed=eval_seed,
+                epoch=epoch_id,
+                batch_idx=0,
+                n_seqs=DEFAULT_EVAL_SEQS * 2,
+                seq_len=DEFAULT_EVAL_SEQ_LEN,
+            )
+            seqs_a = all_rows[:DEFAULT_EVAL_SEQS]
+            seqs_b = all_rows[DEFAULT_EVAL_SEQS:]
+            seq_ids_a = list(all_ids[:DEFAULT_EVAL_SEQS]) if all_ids else []
+            seq_ids_b = list(all_ids[DEFAULT_EVAL_SEQS:]) if all_ids else []
 
         logger.warning(
             "Epoch %d closed at block %d (%s): evaluating %d valid submissions (%d total)",
@@ -976,7 +1054,10 @@ class SyncResidualValidator:
             len(all_subs),
         )
 
-        base_res = self.gpu_pool.eval_base(seqs_a, seqs_b)
+        if self._is_run10 and hasattr(self.gpu_pool, "eval_base_parallel"):
+            base_res = self.gpu_pool.eval_base_parallel(seqs_a, seqs_b)
+        else:
+            base_res = self.gpu_pool.eval_base(seqs_a, seqs_b)
         L_A0 = float(base_res["loss_a"])
         L_B0 = float(base_res["loss_b"])
         bpb_B0 = _compute_bpb(L_B0, seqs_b, self.tokenizer)
@@ -999,7 +1080,373 @@ class SyncResidualValidator:
         L_B = L_B0
         accepted_count = 0
 
-        if dedup_valid and self._is_run9:
+        if dedup_valid and self._is_run10:
+            t_eval_start = time.monotonic()
+            self._eval_status = {
+                "phase": "loo_screening",
+                "epoch": epoch_id,
+                "candidates": len(dedup_valid),
+            }
+            self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+            dedup_valid.sort(key=lambda s: (int(s["block_number"]), int(s["extrinsic_index"]), int(s["uid"])))
+            screen_reasons = loo.screen_run10_submissions(
+                [str(s["local_path"]) for s in dedup_valid],
+                [int(s["uid"]) for s in dedup_valid],
+                self.model_config,
+                commit_orders=[(int(s["block_number"]), int(s["extrinsic_index"])) for s in dedup_valid],
+            )
+            screened_out_map: dict[str, str] = {}
+            active_subs: list[dict[str, Any]] = []
+            for idx, s in enumerate(dedup_valid):
+                if idx in screen_reasons:
+                    reason = screen_reasons[idx]
+                    screened_out_map[str(int(s["uid"]))] = reason
+                    self.db.update_submission(
+                        epoch_id,
+                        int(s["block_number"]),
+                        int(s["extrinsic_index"]),
+                        status="screened_out",
+                        reject_reason=reason,
+                        screen_alpha=None,
+                        screen_gain_a=None,
+                        line_alpha=0.0,
+                        loss_a_before=L_A0,
+                        loss_a_after=L_A0,
+                        loss_b_before=L_B0,
+                        loss_b_after=L_B0,
+                        delta_loss_b=0.0,
+                        se_b=0.0,
+                        credit=0.0,
+                        fisher_weight=None,
+                        fisher_share=None,
+                        banzhaf_raw=None,
+                        banzhaf_share=None,
+                        evaluated_at_utc=utc_now_iso(),
+                    )
+                    logger.warning("Epoch %d uid=%d SCREENED OUT (Run 10): %s", epoch_id, s["uid"], reason)
+                else:
+                    active_subs.append(s)
+
+            if not active_subs:
+                total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                audit = {
+                    "schema": "run10_split_a_loo_v1",
+                    "method": "exact_paired_loo",
+                    "split": "split_a",
+                    "coalition_rule": "uniform_average_1_over_size",
+                    "gain_scale": float(loo.RUN10_GAIN_SCALE),
+                    "z": float(loo.RUN10_Z),
+                    "seed": int(eval_seed),
+                    "n_seqs": int(len(ell_A0)),
+                    "seq_len": int(loo.RUN10_EVAL_SEQ_LEN),
+                    "seq_ids_a": [int(x) for x in seq_ids_a],
+                    "split_b_n_seqs": int(len(ell_B0)),
+                    "split_b_seq_len": int(loo.RUN10_SPLIT_B_SEQ_LEN),
+                    "seq_ids_b": [int(x) for x in seq_ids_b],
+                    "uids": [],
+                    "screened_out": screened_out_map,
+                    "base_loss_a": [float(x) for x in ell_A0],
+                    "status": "all_screened_out",
+                    "candidate_split_b": {
+                        "committed": False,
+                        "reason": "all_screened_out",
+                        "base_mean_loss": L_B0,
+                        "candidate_mean_loss": L_B0,
+                        "delta_loss_b": 0.0,
+                        "se_b": 0.0,
+                    },
+                }
+                self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                logger.warning("Epoch %d Run 10: all %d submissions screened out; holding base", epoch_id, len(dedup_valid))
+            else:
+                self._eval_status = {
+                    "phase": "loo_eval",
+                    "epoch": epoch_id,
+                    "candidates": len(active_subs),
+                    "screened_out": len(screened_out_map),
+                }
+                self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+                uids_list = [int(s["uid"]) for s in active_subs]
+                res10 = None
+                nonfinite_loo_exc: Optional[loo.NonFiniteLooLossError] = None
+                try:
+                    res10 = loo.evaluate_run10_loo(
+                        [str(s["local_path"]) for s in active_subs],
+                        eval_seed,
+                        ell_A0,
+                        lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_a),
+                        uids=uids_list,
+                        seq_ids_a=seq_ids_a,
+                        seq_len=loo.RUN10_EVAL_SEQ_LEN,
+                    )
+                except loo.NonFiniteLooLossError as exc:
+                    nonfinite_loo_exc = exc
+
+                if nonfinite_loo_exc is not None or res10 is None:
+                    total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                    audit = {
+                        "schema": "run10_split_a_loo_v1",
+                        "method": "exact_paired_loo",
+                        "split": "split_a",
+                        "coalition_rule": "uniform_average_1_over_size",
+                        "gain_scale": float(loo.RUN10_GAIN_SCALE),
+                        "z": float(loo.RUN10_Z),
+                        "seed": int(eval_seed),
+                        "n_seqs": int(len(ell_A0)),
+                        "seq_len": int(loo.RUN10_EVAL_SEQ_LEN),
+                        "seq_ids_a": [int(x) for x in seq_ids_a],
+                        "split_b_n_seqs": int(len(ell_B0)),
+                        "split_b_seq_len": int(loo.RUN10_SPLIT_B_SEQ_LEN),
+                        "seq_ids_b": [int(x) for x in seq_ids_b],
+                        "uids": uids_list,
+                        "screened_out": screened_out_map,
+                        "base_loss_a": [float(x) for x in ell_A0],
+                        "status": "nonfinite_coalition_loss",
+                        "reason": str(nonfinite_loo_exc),
+                        "failed_label": nonfinite_loo_exc.label if nonfinite_loo_exc is not None else None,
+                        "candidate_split_b": {
+                            "committed": False,
+                            "reason": "nonfinite_coalition_loss",
+                            "detail": str(nonfinite_loo_exc),
+                            "base_mean_loss": L_B0,
+                            "candidate_mean_loss": L_B0,
+                            "delta_loss_b": 0.0,
+                            "se_b": 0.0,
+                        },
+                    }
+                    self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                    for k, s in enumerate(active_subs):
+                        self.db.update_submission(
+                            epoch_id,
+                            int(s["block_number"]),
+                            int(s["extrinsic_index"]),
+                            status="discarded",
+                            reject_reason="nonfinite_coalition_loss",
+                            screen_alpha=None,
+                            screen_gain_a=None,
+                            line_alpha=0.0,
+                            loss_a_before=L_A0,
+                            loss_a_after=L_A0,
+                            loss_b_before=L_B0,
+                            loss_b_after=L_B0,
+                            delta_loss_b=0.0,
+                            se_b=0.0,
+                            credit=0.0,
+                            fisher_weight=None,
+                            fisher_share=None,
+                            banzhaf_raw=None,
+                            banzhaf_share=None,
+                            rank_order=k + 1,
+                            eval_seconds=total_eval_s,
+                            evaluated_at_utc=utc_now_iso(),
+                        )
+                    logger.error(
+                        "Epoch %d Run 10: nonfinite Split-A LOO loss (%s); holding base, awarding zero, and advancing epoch",
+                        epoch_id,
+                        nonfinite_loo_exc,
+                    )
+                else:
+                    audit = dict(res10.audit)
+                    audit["split_b_n_seqs"] = int(len(ell_B0))
+                    audit["split_b_seq_len"] = int(loo.RUN10_SPLIT_B_SEQ_LEN)
+                    audit["seq_ids_b"] = [int(x) for x in seq_ids_b]
+                    audit["screened_out"] = screened_out_map
+
+                    weighted_paths = [
+                        (str(s["local_path"]), float(w))
+                        for s, w in zip(active_subs, res10.w)
+                        if float(w) > 0.0
+                    ]
+                    logger.warning(
+                        "Epoch %d Run 10 Split-A LOO (n=%d, seqs=%dx%d, sum_s=%.5f, sum_w=%.5f): %s",
+                        epoch_id,
+                        len(active_subs),
+                        len(ell_A0),
+                        loo.RUN10_EVAL_SEQ_LEN,
+                        float(res10.s.sum()),
+                        float(res10.w.sum()),
+                        ", ".join(
+                            f"uid={s['uid']}:g={mg:+.4f}/se={se:.4f}/s={si:.4f}/w={wi:.4f}"
+                            for s, mg, se, si, wi in zip(active_subs, res10.mean_g, res10.se_g, res10.s, res10.w)
+                        ),
+                    )
+
+                    order = sorted(
+                        range(len(active_subs)),
+                        key=lambda k: (float(res10.w[k]), float(res10.mean_g[k])),
+                        reverse=True,
+                    )
+                    rank_by_k = {k: r for r, k in enumerate(order, start=1)}
+
+                    if not weighted_paths:
+                        total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                        audit["candidate_split_b"] = {
+                            "committed": False,
+                            "reason": "all_s_zero",
+                            "base_mean_loss": L_B0,
+                            "candidate_mean_loss": L_B0,
+                            "delta_loss_b": 0.0,
+                            "se_b": 0.0,
+                        }
+                        self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                        for k, s in enumerate(active_subs):
+                            self.db.update_submission(
+                                epoch_id,
+                                int(s["block_number"]),
+                                int(s["extrinsic_index"]),
+                                status="discarded",
+                                screen_alpha=None,
+                                screen_gain_a=float(res10.mean_g[k]),
+                                line_alpha=0.0,
+                                loss_a_before=L_A0,
+                                loss_a_after=L_A0,
+                                loss_b_before=L_B0,
+                                loss_b_after=L_B0,
+                                delta_loss_b=0.0,
+                                se_b=0.0,
+                                credit=0.0,
+                                fisher_weight=None,
+                                fisher_share=None,
+                                banzhaf_raw=None,
+                                banzhaf_share=None,
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                        logger.warning("Epoch %d Run 10: all s_i == 0; holding base and awarding zero", epoch_id)
+                    else:
+                        self._eval_status = {
+                            "phase": "evaluating_candidate",
+                            "epoch": epoch_id,
+                            "active": len(weighted_paths),
+                        }
+                        self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+                        # Evaluate the ACTUAL weighted candidate on independent Split B (reporting only)
+                        # and on Split A (never use average coalition as checkpoint loss).
+                        cand_b_res = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [1.0], seqs_b)[0][1]
+                        ell_B_new = np.array(cand_b_res["per_seq"], dtype=np.float64)
+                        new_lb = float(cand_b_res["mean_loss"])
+                        cand_a_res = self.gpu_pool.eval_loaded(int(cand_b_res["gpu_id"]), seqs_a)
+                        ell_A_new = np.array(cand_a_res["per_seq"], dtype=np.float64)
+                        new_la = float(cand_a_res["mean_loss"])
+
+                        candidate_valid = (
+                            math.isfinite(new_lb)
+                            and ell_B_new.shape == ell_B0.shape
+                            and bool(np.isfinite(ell_B_new).all())
+                            and math.isfinite(new_la)
+                            and ell_A_new.shape == ell_A0.shape
+                            and bool(np.isfinite(ell_A_new).all())
+                        )
+                        total_eval_s = round(time.monotonic() - t_eval_start, 2)
+
+                        if not candidate_valid:
+                            audit["candidate_split_b"] = {
+                                "committed": False,
+                                "reason": "nonfinite_candidate_loss",
+                                "base_mean_loss": L_B0,
+                                "candidate_mean_loss": None,
+                                "delta_loss_b": 0.0,
+                                "se_b": 0.0,
+                            }
+                            self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                            for k, s in enumerate(active_subs):
+                                self.db.update_submission(
+                                    epoch_id,
+                                    int(s["block_number"]),
+                                    int(s["extrinsic_index"]),
+                                    status="discarded",
+                                    screen_alpha=None,
+                                    screen_gain_a=float(res10.mean_g[k]),
+                                    line_alpha=0.0,
+                                    loss_a_before=L_A0,
+                                    loss_a_after=L_A0,
+                                    loss_b_before=L_B0,
+                                    loss_b_after=L_B0,
+                                    delta_loss_b=0.0,
+                                    se_b=0.0,
+                                    credit=0.0,
+                                    fisher_weight=None,
+                                    fisher_share=None,
+                                    banzhaf_raw=None,
+                                    banzhaf_share=None,
+                                    rank_order=rank_by_k[k],
+                                    eval_seconds=total_eval_s,
+                                    evaluated_at_utc=utc_now_iso(),
+                                )
+                            logger.error(
+                                "Epoch %d Run 10: nonfinite candidate loss (L_A=%r, L_B=%r); holding base and awarding zero",
+                                epoch_id,
+                                new_la,
+                                new_lb,
+                            )
+                        else:
+                            d_b = ell_B0 - ell_B_new
+                            dLB = float(np.mean(d_b))
+                            se_b = (
+                                float(np.std(d_b, ddof=1) / math.sqrt(max(1, len(d_b))))
+                                if len(d_b) > 1
+                                else 0.0
+                            )
+                            audit["candidate_split_b"] = {
+                                "committed": True,
+                                "base_mean_loss": L_B0,
+                                "candidate_mean_loss": new_lb,
+                                "delta_loss_b": dLB,
+                                "se_b": se_b,
+                                "base_per_seq_b": [float(x) for x in ell_B0],
+                                "candidate_per_seq_b": [float(x) for x in ell_B_new],
+                                "candidate_mean_loss_a": new_la,
+                            }
+                            self.db.set_meta(f"loo:{epoch_id}", json.dumps(audit))
+                            self.gpu_pool.commit_merged_all(weighted_paths, 1.0)
+                            L_A = new_la
+                            L_B = new_lb
+                            accepted_count = len(weighted_paths)
+                            for k, s in enumerate(active_subs):
+                                wk = float(res10.w[k])
+                                merged = wk > 0.0
+                                self.db.update_submission(
+                                    epoch_id,
+                                    int(s["block_number"]),
+                                    int(s["extrinsic_index"]),
+                                    status="accepted" if merged else "discarded",
+                                    screen_alpha=None,
+                                    screen_gain_a=float(res10.mean_g[k]),
+                                    line_alpha=wk if merged else 0.0,
+                                    loss_a_before=L_A0,
+                                    loss_a_after=new_la if merged else L_A0,
+                                    loss_b_before=L_B0,
+                                    loss_b_after=new_lb if merged else L_B0,
+                                    delta_loss_b=dLB if merged else 0.0,
+                                    se_b=se_b if merged else 0.0,
+                                    credit=wk,
+                                    fisher_weight=None,
+                                    fisher_share=None,
+                                    banzhaf_raw=None,
+                                    banzhaf_share=None,
+                                    rank_order=rank_by_k[k],
+                                    eval_seconds=total_eval_s,
+                                    evaluated_at_utc=utc_now_iso(),
+                                )
+                                if merged:
+                                    logger.warning(
+                                        "Epoch %d uid=%d ACCEPTED (Run 10 LOO): mean_g=%+.5f se_g=%.5f s=%.5f w=credit=%.5f dLB=%+.5f SE_B=%.5f L_B=%.5f",
+                                        epoch_id,
+                                        s["uid"],
+                                        float(res10.mean_g[k]),
+                                        float(res10.se_g[k]),
+                                        float(res10.s[k]),
+                                        wk,
+                                        dLB,
+                                        se_b,
+                                        L_B,
+                                    )
+
+        elif dedup_valid and self._is_run9:
             t_eval_start = time.monotonic()
             self._eval_status = {
                 "phase": "banzhaf",
@@ -1648,8 +2095,8 @@ class SyncResidualValidator:
             final_loss_a=L_A,
             final_loss_b=L_B,
             final_bpb_b=final_bpb_b,
-            eval_seqs_a=DEFAULT_EVAL_SEQS,
-            eval_seqs_b=DEFAULT_EVAL_SEQS,
+            eval_seqs_a=len(seqs_a),
+            eval_seqs_b=len(seqs_b),
             eval_tokens_b=tokens_b,
             total_submissions=len(all_subs),
             valid_submissions=len(dedup_valid),
@@ -1662,6 +2109,13 @@ class SyncResidualValidator:
         if self.r2_pub.public_store is not None and ep_final is not None:
             ep_pub = dict(ep_final)
             ep_pub["credit_rule"] = self._credit_rule(epoch_id)
+            loo_raw = self.db.get_meta(f"loo:{epoch_id}")
+            if loo_raw:
+                audit_obj = json.loads(loo_raw)
+                ep_pub["loo"] = audit_obj
+                cand_b = audit_obj.get("candidate_split_b") if isinstance(audit_obj, dict) else None
+                if isinstance(cand_b, dict) and cand_b.get("committed") is False and cand_b.get("reason"):
+                    ep_pub["hold_reason"] = str(cand_b["reason"])
             audit_raw = self.db.get_meta(f"banzhaf:{epoch_id}")
             if audit_raw:
                 audit_obj = json.loads(audit_raw)
