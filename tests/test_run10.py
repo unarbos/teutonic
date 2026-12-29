@@ -422,7 +422,32 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
     return v
 
 
-def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
+def _shard_env(monkeypatch, flags):
+    for name in ("TEUTONIC_RUN10_SHARD_EVAL", "TEUTONIC_RUN10_SHARD_CANDIDATE", "TEUTONIC_RUN10_SHARD_LOO"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in flags.items():
+        monkeypatch.setenv(name, value)
+    both = flags.get("TEUTONIC_RUN10_SHARD_EVAL") == "1"
+    return (
+        both or flags.get("TEUTONIC_RUN10_SHARD_CANDIDATE") == "1",
+        both or flags.get("TEUTONIC_RUN10_SHARD_LOO") == "1",
+    )
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {},
+        {"TEUTONIC_RUN10_SHARD_EVAL": "1"},
+        {"TEUTONIC_RUN10_SHARD_CANDIDATE": "1"},
+        {"TEUTONIC_RUN10_SHARD_LOO": "1"},
+        {"TEUTONIC_RUN10_SHARD_CANDIDATE": "1", "TEUTONIC_RUN10_SHARD_LOO": "1"},
+        {"TEUTONIC_RUN10_SHARD_EVAL": "0", "TEUTONIC_RUN10_SHARD_CANDIDATE": "0", "TEUTONIC_RUN10_SHARD_LOO": "0"},
+    ],
+    ids=["default_off", "fallback_both", "candidate_only", "loo_only", "candidate_and_loo", "explicit_off"],
+)
+def test_run10_validator_end_to_end_and_checker(tmp_path: Path, monkeypatch, flags):
+    want_candidate, want_loo = _shard_env(monkeypatch, flags)
     torch.manual_seed(99)
     a10 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
     b10 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
@@ -464,7 +489,18 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
                 [3.87] * len(seqs_a),
             ]
 
+        def eval_loo_parallel(self, jobs, alpha, seqs_a):
+            assert want_loo
+            return self.eval_subsets_parallel(jobs, alpha, seqs_a)
+
+        def eval_candidate_parallel(self, weighted_paths, seqs_a, seqs_b):
+            assert want_candidate
+            assert [w for _, w in weighted_paths] == pytest.approx([.8, .2])
+            return {"per_seq_a": [3.82] * len(seqs_a), "loss_a": 3.82,
+                    "per_seq_b": [3.95] * len(seqs_b), "loss_b": 3.95}
+
         def eval_merged_trials_parallel(self, weighted_paths, alphas, seqs_b):
+            assert not want_candidate
             vec = [3.95] * len(seqs_b)
             return [(1.0, {"gpu_id": 0, "mean_loss": 3.95, "per_seq": vec})]
 
@@ -570,6 +606,8 @@ def test_run10_validator_nonfinite_coalition_advances_epoch(tmp_path: Path):
 
         def eval_subsets_parallel(self, jobs, alpha, seqs_a):
             return [[float("nan")] * len(seqs_a)]
+
+        eval_loo_parallel = eval_subsets_parallel
 
     v = _make_run10_validator(tmp_path, _NaNGpuPool())
     ep = v.db.open_epoch(

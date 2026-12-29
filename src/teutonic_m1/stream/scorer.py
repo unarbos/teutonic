@@ -145,6 +145,7 @@ class PyTorchLoopedQwenEvaluator:
     ) -> tuple[float, list[float], int]:
         """Compute token-weighted mean NLL (nats/token) and per-sequence NLLs."""
         per_seq: list[float] = []
+        seq_sums: list[float] = []
         total_loss_sum = 0.0
         total_tokens = 0
 
@@ -168,6 +169,7 @@ class PyTorchLoopedQwenEvaluator:
                     seq_n = int(nll.size(1))
                     seq_sum = float(nll[i].sum().item())
                     per_seq.append(seq_sum / max(1, seq_n))
+                    seq_sums.append(seq_sum)
                     total_loss_sum += seq_sum
                     total_tokens += seq_n
             else:
@@ -176,6 +178,7 @@ class PyTorchLoopedQwenEvaluator:
                         raise PreemptedError("Preempted before sequence")
                     if len(seq) < 2:
                         per_seq.append(0.0)
+                        seq_sums.append(0.0)
                         continue
                     input_ids = torch.tensor([seq], dtype=torch.long, device=self.device)
                     out = self.model(input_ids=input_ids, use_cache=False)
@@ -190,10 +193,14 @@ class PyTorchLoopedQwenEvaluator:
                     )
                     n_tok = int(targets.numel())
                     per_seq.append(loss_sum / max(1, n_tok))
+                    seq_sums.append(loss_sum)
                     total_loss_sum += loss_sum
                     total_tokens += n_tok
 
         mean_loss = total_loss_sum / max(1, total_tokens)
+        # Read-only record of the un-divided per-sequence loss sums, so a sharded
+        # caller can rebuild the serial token-weighted mean in sequence order.
+        self.last_seq_loss_sums = seq_sums
         return mean_loss, per_seq, total_tokens
 
     @torch.no_grad()

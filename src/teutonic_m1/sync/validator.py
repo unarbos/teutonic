@@ -1105,6 +1105,9 @@ class SyncResidualValidator:
 
         if dedup_valid and self._is_run10:
             t_eval_start = time.monotonic()
+            shard_all = os.environ.get("TEUTONIC_RUN10_SHARD_EVAL") == "1"
+            shard_candidate = shard_all or os.environ.get("TEUTONIC_RUN10_SHARD_CANDIDATE") == "1"
+            shard_loo = shard_all or os.environ.get("TEUTONIC_RUN10_SHARD_LOO") == "1"
             self._eval_status = {
                 "phase": "loo_screening",
                 "epoch": epoch_id,
@@ -1220,6 +1223,10 @@ class SyncResidualValidator:
                 }
                 self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
 
+                t_loo = time.monotonic()
+                eval_subsets = (
+                    self.gpu_pool.eval_loo_parallel if shard_loo else self.gpu_pool.eval_subsets_parallel
+                )
                 uids_list = [int(s["uid"]) for s in active_subs]
                 res10 = None
                 nonfinite_loo_exc: Optional[loo.NonFiniteLooLossError] = None
@@ -1228,7 +1235,7 @@ class SyncResidualValidator:
                         [str(s["local_path"]) for s in active_subs],
                         eval_seed,
                         ell_A0,
-                        lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_a),
+                        lambda jobs, a: eval_subsets(jobs, a, seqs_a),
                         uids=uids_list,
                         seq_ids_a=seq_ids_a,
                         seq_len=loo.RUN10_EVAL_SEQ_LEN,
@@ -1275,7 +1282,7 @@ class SyncResidualValidator:
                                 [str(s["local_path"]) for s in active_subs],
                                 eval_seed,
                                 ell_A0,
-                                lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_a),
+                                lambda jobs, a: eval_subsets(jobs, a, seqs_a),
                                 uids=uids_list,
                                 seq_ids_a=seq_ids_a,
                                 seq_len=loo.RUN10_EVAL_SEQ_LEN,
@@ -1425,12 +1432,25 @@ class SyncResidualValidator:
 
                         # Evaluate the ACTUAL weighted candidate on independent Split B (reporting only)
                         # and on Split A (never use average coalition as checkpoint loss).
-                        cand_b_res = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [1.0], seqs_b)[0][1]
-                        ell_B_new = np.array(cand_b_res["per_seq"], dtype=np.float64)
-                        new_lb = float(cand_b_res["mean_loss"])
-                        cand_a_res = self.gpu_pool.eval_loaded(int(cand_b_res["gpu_id"]), seqs_a)
-                        ell_A_new = np.array(cand_a_res["per_seq"], dtype=np.float64)
-                        new_la = float(cand_a_res["mean_loss"])
+                        t_candidate = time.monotonic()
+                        if shard_candidate:
+                            candidate = self.gpu_pool.eval_candidate_parallel(weighted_paths, seqs_a, seqs_b)
+                            ell_A_new = np.array(candidate["per_seq_a"], dtype=np.float64)
+                            ell_B_new = np.array(candidate["per_seq_b"], dtype=np.float64)
+                            new_la = float(candidate["loss_a"])
+                            new_lb = float(candidate["loss_b"])
+                        else:
+                            cand_b_res = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [1.0], seqs_b)[0][1]
+                            ell_B_new = np.array(cand_b_res["per_seq"], dtype=np.float64)
+                            new_lb = float(cand_b_res["mean_loss"])
+                            cand_a_res = self.gpu_pool.eval_loaded(int(cand_b_res["gpu_id"]), seqs_a)
+                            ell_A_new = np.array(cand_a_res["per_seq"], dtype=np.float64)
+                            new_la = float(cand_a_res["mean_loss"])
+                        logger.warning(
+                            "Run 10 epoch %d phase timing shard_candidate=%s shard_loo=%s screening=%.2fs loo=%.2fs candidate=%.2fs",
+                            epoch_id, int(shard_candidate), int(shard_loo), t_loo - t_eval_start, t_candidate - t_loo,
+                            time.monotonic() - t_candidate,
+                        )
 
                         candidate_valid = (
                             math.isfinite(new_lb)
@@ -2159,13 +2179,19 @@ class SyncResidualValidator:
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
             ckpt_prefix = f"checkpoints/{self._run_id}/epoch_{epoch_id:04d}"
             ckpt_dir = self.checkpoints_dir / f"epoch_{epoch_id:04d}"
+            t_save = time.monotonic()
             self.gpu_pool.save_checkpoint(
                 ckpt_dir,
                 tokenizer_dir=self.genesis_dir,
                 epoch=epoch_id,
                 prefix=ckpt_prefix,
             )
+            t_upload = time.monotonic()
             ckpt_sha = self._upload_checkpoint_dir(ckpt_dir, ckpt_prefix)
+            logger.warning(
+                "Epoch %d checkpoint save=%.2fs upload=%.2fs",
+                epoch_id, t_upload - t_save, time.monotonic() - t_upload,
+            )
             next_base_prefix = ckpt_prefix
             next_base_local = str(ckpt_dir)
             self._prune_old_local_checkpoints(keep_last=2)
@@ -2257,7 +2283,11 @@ class SyncResidualValidator:
         start_blk = int(self.db.get_meta("run_start_block") or ep["open_block"])
         start_time = str(self.db.get_meta("run_start_time") or ep["opened_at_utc"])
         self._publish_runs_index(start_blk, start_time)
-        self._publish_latest_manifest(ep, start_blk)
+        try:
+            startup_blk = int(self.chain.current_block())
+        except Exception:
+            startup_blk = start_blk
+        self._publish_latest_manifest(ep, startup_blk)
         self._publish_epochs_jsonl()
         self._refresh_presigned(force=True)
 
