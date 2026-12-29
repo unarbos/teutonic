@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import multiprocessing as mp
 import queue
 import time
@@ -65,6 +66,7 @@ def _worker_main(
 ) -> None:
     try:
         torch.cuda.set_device(gpu_id)
+        torch.set_num_threads(max(1, (os.cpu_count() or 1) // 8))
         device = f"cuda:{gpu_id}"
         model_cfg = get_config(scale)
         t0 = time.monotonic()
@@ -97,7 +99,16 @@ def _worker_main(
                     if msg["epoch"] != prefetch_epoch:
                         clear_lora_cache()
                         prefetch_epoch = msg["epoch"]
-                    _cached_lora_plan(msg["path"], model_cfg)
+                    t_prefetch = time.monotonic()
+                    plan = _cached_lora_plan(msg["path"], model_cfg)
+                    logger.warning(
+                        "GPU %d LoRA prefetch cached epoch=%d file=%s bytes=%.2fGB seconds=%.2f",
+                        gpu_id,
+                        msg["epoch"],
+                        Path(msg["path"]).name,
+                        sum(t.numel() * t.element_size() for t in plan.get("tensors", {}).values()) / 1e9,
+                        time.monotonic() - t_prefetch,
+                    )
                 except Exception:
                     logger.warning("GPU %d LoRA prefetch failed, loading on demand", gpu_id, exc_info=True)
             continue

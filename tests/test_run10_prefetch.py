@@ -37,7 +37,7 @@ def test_warm_only_valid_latest_before_close(monkeypatch, enabled, block, status
         v.gpu_pool.prefetch_lora.assert_not_called()
 
 
-def test_expiry_errors_and_queue_isolation(monkeypatch):
+def test_expiry_errors_and_queue_isolation(monkeypatch, caplog):
     pool = gpu_worker.SyncGpuPool.__new__(gpu_worker.SyncGpuPool)
     q, out = Queue(), Queue()
     pool._cmd_qs = [q]
@@ -48,6 +48,8 @@ def test_expiry_errors_and_queue_isolation(monkeypatch):
     q.put(None)
     cfg = object()
     monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
+    threads = Mock()
+    monkeypatch.setattr(torch, "set_num_threads", threads)
     monkeypatch.setattr(gpu_worker, "get_config", lambda _: cfg)
     monkeypatch.setattr(gpu_worker, "load_safetensors_as_fp32", Mock(return_value={}))
     evaluator = Mock()
@@ -55,7 +57,10 @@ def test_expiry_errors_and_queue_isolation(monkeypatch):
     load = Mock(side_effect=[OSError("missing"), {}])
     monkeypatch.setattr(gpu_worker, "_cached_lora_plan", load)
     gpu_worker._worker_main(0, "tiny", "base", q, out)
+    threads.assert_called_once()
+    assert threads.call_args.args[0] >= 1
     assert load.call_args_list == [call("bad", cfg), call("valid", cfg)]
     assert evaluator.sync_from_fp32.call_count == 2  # Startup and normal baseline only.
+    assert sum("LoRA prefetch cached" in r.message for r in caplog.records) == 1
     assert [out.get_nowait()["op"] for _ in range(3)] == ["ready", "eval_base_shard", "shutdown"]
     assert out.empty()
