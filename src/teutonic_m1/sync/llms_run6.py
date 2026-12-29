@@ -310,6 +310,7 @@ def render_run10_llms_txt(
         "",
         "Before LOO scoring, the validator computes the exact float64 effective-update Gram matrix `G[i,j] = <dW_i, dW_j>_F` across all valid epoch submissions (without materializing dense matrices) and screens out:",
         "- **Non-finite effective norms.**",
+        "- **FP32 overflow** (`invalid_lora:fp32_overflow:<module>`): a submission is rejected before LOO if any tensor is nonfinite, or if a module's FP32 product `B.float() @ A.float()` (or that product times the LoRA scale) is nonfinite. The cheap bound is `rank * maxabs(B) * maxabs(A) * max(1, |scale|)`; only pairs whose bound reaches the float32 maximum get an exact chunked FP32 check. If a coalition loss is still nonfinite, only the files that fail this check are dropped and LOO is retried, instead of failing the whole epoch.",
         "- **Effective-update duplicates** (`||dW_i - dW_j||^2 <= 1e-6 * (||dW_i||^2 + ||dW_j||^2)`, catching LoRA factor rescaling `(c*B, A/c)` and 1-byte metadata re-uploads): earliest commit wins.",
         f"- **Cancelling pairs** (`||dW_i + dW_j||^2 <= {MAX_RESIDUAL_FRACTION:.2f} * (||dW_i||^2 + ||dW_j||^2)`): both rejected.",
         f"- **Scale-aware opposing large-norm pairs** (`cosine < {MAX_OPPOSING_COSINE:.1f}` and `min(||dW_i||, ||dW_j||) >= {MIN_LARGE_OPPOSING_NORM:.1f}`): both rejected.",
