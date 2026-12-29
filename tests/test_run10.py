@@ -753,3 +753,21 @@ def test_run10_fp32_overflow_lora_rejected_like_uid1355(tmp_path: Path):
     )
     ok_g, reason_g, _ = validate_sync_update(good, cfg, max_lora_rank=64, bf16_only=True)
     assert ok_g, reason_g
+
+
+def test_run10_fp32_overflow_rejected_when_scale_below_one(tmp_path: Path):
+    """Unscaled B.float() @ A.float() overflows FP32 even though scale 0.01 would shrink it."""
+    from teutonic_m1.sync.updates import validate_sync_update
+
+    cfg = _tiny_cfg()
+    r = 4
+    bad = _write_lora_safetensors(
+        tmp_path / "bad_small_scale.safetensors",
+        a_mat=torch.full((r, _TINY_2D_SHAPE[1]), 1.0016e19),
+        b_mat=torch.full((_TINY_2D_SHAPE[0], r), 1.0016e19),
+        rank=r,
+        lora_alpha=0.01 * r,
+    )
+    ok, reason, _ = validate_sync_update(bad, cfg, max_lora_rank=64, bf16_only=True)
+    assert not ok
+    assert "fp32_overflow" in str(reason)

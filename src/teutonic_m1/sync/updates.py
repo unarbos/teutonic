@@ -289,7 +289,8 @@ def load_lora_update(
                 sc = float(alpha) / float(r)
             if not (math.isfinite(ma) and math.isfinite(mb) and math.isfinite(sc)):
                 raise UpdateValidationError(f"fp32_overflow:{target}")
-            bound = float(r) * mb * ma * abs(sc)
+            # matmul(B, A) runs before scaling, so the unscaled product must stay finite too.
+            bound = float(r) * mb * ma * max(1.0, abs(sc))
             if math.isfinite(bound) and bound < fp32_max:
                 continue
             a32 = tensors[a_key].float()
