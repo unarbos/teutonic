@@ -75,9 +75,18 @@ MAX_DUPLICATE_DIFF_FRACTION = 1e-6
 class NonFiniteLooLossError(ValueError):
     """Raised when a Split-A LOO evaluation produces nonfinite or malformed losses."""
 
-    def __init__(self, message: str, *, label: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        label: Optional[str] = None,
+        diagnostics: Optional[dict[str, Any]] = None,
+        finite_omission_indices: Sequence[int] = (),
+    ) -> None:
         super().__init__(message)
         self.label = label
+        self.diagnostics = diagnostics
+        self.finite_omission_indices = tuple(int(i) for i in finite_omission_indices)
 
 
 @dataclass(frozen=True)
@@ -485,20 +494,70 @@ def evaluate_run10_loo(
             label="subset_count",
         )
 
-    def _validate(raw: Sequence[float], label: str) -> np.ndarray:
-        vec = np.asarray(raw, dtype=np.float64)
-        if vec.shape != base_vec.shape or not bool(np.isfinite(vec).all()):
-            raise NonFiniteLooLossError(
-                f"nonfinite or malformed Split-A loss for LOO {label}",
-                label=label,
-            )
-        return vec
+    uid_list = [int(u) for u in uids] if uids is not None else list(range(n))
 
-    full_vec = _validate(raw_results[0], "full")
+    def _inspect(raw: Sequence[float], label: str, uid: Optional[int] = None) -> tuple[np.ndarray, dict[str, Any]]:
+        vec = np.asarray(raw, dtype=np.float64)
+        shape_ok = vec.shape == base_vec.shape
+        finite_mask = np.isfinite(vec) if vec.size else np.asarray([], dtype=bool)
+        is_finite = bool(shape_ok and finite_mask.all())
+        first_bad: Optional[int] = None
+        if not is_finite:
+            if vec.size == 0:
+                first_bad = 0
+            else:
+                bad_idxs = np.flatnonzero(~finite_mask)
+                first_bad = int(bad_idxs[0]) if bad_idxs.size > 0 else int(min(vec.size, base_vec.size))
+        info: dict[str, Any] = {
+            "label": label,
+            "shape": [int(x) for x in vec.shape],
+            "finite": is_finite,
+            "first_bad_index": first_bad,
+        }
+        if uid is not None:
+            info["uid"] = int(uid)
+        return vec, info
+
+    full_vec, full_info = _inspect(raw_results[0], "full")
+    omission_infos: list[dict[str, Any]] = []
     if n == 1:
         without_vecs = [base_vec]
     else:
-        without_vecs = [_validate(raw_results[1 + i], f"without_{i}") for i in range(n)]
+        without_vecs = []
+        for i in range(n):
+            vec_i, info_i = _inspect(raw_results[1 + i], f"without_{i}", uid=uid_list[i])
+            without_vecs.append(vec_i)
+            omission_infos.append(info_i)
+
+    bad_omissions = [info for info in omission_infos if not info["finite"]]
+    if not full_info["finite"] or bad_omissions:
+        finite_omission_indices: list[int] = []
+        if not full_info["finite"] and n > 1:
+            finite_omission_indices = [i for i, info in enumerate(omission_infos) if info["finite"]]
+        if not full_info["finite"]:
+            if len(finite_omission_indices) == 1:
+                nonfinite_kind = "single_culprit"
+            elif len(finite_omission_indices) > 1:
+                nonfinite_kind = "multi_omission_finite"
+            else:
+                nonfinite_kind = "no_single_omission_finite"
+            failed_label = "full"
+        else:
+            nonfinite_kind = "omission_nonfinite"
+            failed_label = str(bad_omissions[0]["label"])
+        diagnostics = {
+            "full": full_info,
+            "omissions": omission_infos,
+            "finite_omission_indices": list(finite_omission_indices),
+            "finite_omission_uids": [uid_list[i] for i in finite_omission_indices],
+            "nonfinite_kind": nonfinite_kind,
+        }
+        raise NonFiniteLooLossError(
+            f"nonfinite or malformed Split-A loss for LOO {failed_label}",
+            label=failed_label,
+            diagnostics=diagnostics,
+            finite_omission_indices=finite_omission_indices,
+        )
 
     return score_run10_loo(
         full_vec,

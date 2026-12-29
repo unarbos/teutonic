@@ -809,3 +809,277 @@ def test_run10_fp32_overflow_rejected_when_scale_below_one(tmp_path: Path):
     ok, reason, _ = validate_sync_update(bad, cfg, max_lora_rank=64, bf16_only=True)
     assert not ok
     assert "fp32_overflow" in str(reason)
+
+
+
+def test_run10_direct_delta_fp32_overflow_rejected_like_uid1357(tmp_path: Path):
+    """UID 1357-style direct-delta small param (model.norm.weight ~3e38 BF16): finite tensor, but square overflows FP32."""
+    from teutonic_m1.sync.updates import validate_sync_update
+
+    cfg = _tiny_cfg()
+    r = 4
+    p = tmp_path / "uid1357_like.safetensors"
+    save_file(
+        {
+            f"{_TINY_2D_NAME}.lora_A": (torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05).to(torch.bfloat16),
+            f"{_TINY_2D_NAME}.lora_B": (torch.randn(_TINY_2D_SHAPE[0], r) * 0.05).to(torch.bfloat16),
+            "model.norm.weight": torch.full((cfg.hidden_size,), 3.004e38, dtype=torch.bfloat16),
+        },
+        str(p),
+        metadata={"r": str(r), "lora_alpha": str(r)},
+    )
+    ok, reason, _ = validate_sync_update(p, cfg, max_lora_rank=64, bf16_only=True)
+    assert not ok
+    assert "fp32_overflow:model.norm.weight" in str(reason)
+
+    p_ok = tmp_path / "uid1357_clean.safetensors"
+    save_file(
+        {
+            f"{_TINY_2D_NAME}.lora_A": (torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05).to(torch.bfloat16),
+            f"{_TINY_2D_NAME}.lora_B": (torch.randn(_TINY_2D_SHAPE[0], r) * 0.05).to(torch.bfloat16),
+            "model.norm.weight": torch.full((cfg.hidden_size,), 0.05, dtype=torch.bfloat16),
+        },
+        str(p_ok),
+        metadata={"r": str(r), "lora_alpha": str(r)},
+    )
+    ok2, reason2, _ = validate_sync_update(p_ok, cfg, max_lora_rank=64, bf16_only=True)
+    assert ok2, reason2
+
+
+def test_run10_nonfinite_single_culprit_isolated_and_recovered(tmp_path: Path):
+    """If full coalition is NaN and exactly one omission is finite, reject that sole culprit and rerun LOO on survivors."""
+    r = 4
+    p_bad = _write_lora_safetensors(
+        tmp_path / "bad_forward.safetensors",
+        a_mat=torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05,
+        b_mat=torch.randn(_TINY_2D_SHAPE[0], r) * 0.05,
+        rank=r,
+    )
+    p_ok1 = _write_lora_safetensors(
+        tmp_path / "ok1.safetensors",
+        a_mat=torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05,
+        b_mat=torch.randn(_TINY_2D_SHAPE[0], r) * 0.05,
+        rank=r,
+    )
+    p_ok2 = _write_lora_safetensors(
+        tmp_path / "ok2.safetensors",
+        a_mat=torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05,
+        b_mat=torch.randn(_TINY_2D_SHAPE[0], r) * 0.05,
+        rank=r,
+    )
+    bad_str = str(p_bad)
+    ok1_str = str(p_ok1)
+
+    class _CulpritGpuPool:
+        def __init__(self):
+            self.calls = 0
+
+        def eval_base_parallel(self, seqs_a, seqs_b):
+            return {
+                "loss_a": 4.0,
+                "per_seq_a": [4.0] * len(seqs_a),
+                "per_tok_a": [],
+                "loss_b": 4.1,
+                "per_seq_b": [4.1] * len(seqs_b),
+                "tokens_b": len(seqs_b) * 3,
+                "seconds": 0.1,
+            }
+
+        def eval_subsets_parallel(self, jobs, alpha, seqs_a):
+            self.calls += 1
+            out = []
+            for job in jobs:
+                paths_in_job = {p for p, _ in job}
+                if bad_str in paths_in_job:
+                    out.append([float("nan")] * len(seqs_a))
+                elif ok1_str in paths_in_job and len(paths_in_job) == 2:
+                    out.append([3.5] * len(seqs_a))
+                elif ok1_str in paths_in_job:
+                    out.append([3.8] * len(seqs_a))
+                else:
+                    out.append([3.9] * len(seqs_a))
+            return out
+
+        eval_loo_parallel = eval_subsets_parallel
+
+        def eval_merged_trials_parallel(self, weighted_paths, alphas, seqs):
+            return [(float(a), {"gpu_id": 0, "mean_loss": 3.55, "per_seq": [3.55] * len(seqs), "total_tokens": len(seqs) * 3}) for a in alphas]
+
+        def eval_loaded(self, gpu_id, seqs):
+            return {"gpu_id": gpu_id, "mean_loss": 3.5, "per_seq": [3.5] * len(seqs), "total_tokens": len(seqs) * 3}
+
+        def eval_candidate_parallel(self, weighted_paths, seqs_a, seqs_b):
+            return {
+                "loss_a": 3.5,
+                "per_seq_a": [3.5] * len(seqs_a),
+                "tokens_a": len(seqs_a) * 3,
+                "loss_b": 3.6,
+                "per_seq_b": [3.6] * len(seqs_b),
+                "tokens_b": len(seqs_b) * 3,
+                "seconds": 0.1,
+            }
+
+        def commit_merged_all(self, weighted_paths, alpha):
+            pass
+
+        def save_checkpoint(self, out_dir, tokenizer_dir, epoch, prefix):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            (Path(out_dir) / "checkpoint_manifest.json").write_text(json.dumps({"epoch": epoch, "prefix": prefix, "sha256": "deadbeef"}))
+            return {"epoch": epoch, "prefix": prefix, "sha256": "deadbeef", "files": []}
+
+    pool = _CulpritGpuPool()
+    v = _make_run10_validator(tmp_path, pool)
+    ep = v.db.open_epoch(
+        epoch=0,
+        open_block=9829850,
+        close_block=9830000,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path / "genesis"),
+    )
+    for idx, (uid, p) in enumerate([(1357, p_bad), (1352, p_ok1), (1289, p_ok2)]):
+        v.db.insert_submission(
+            epoch=0,
+            block_number=9829900 + idx,
+            extrinsic_index=1,
+            uid=uid,
+            hotkey=f"hk_{uid}",
+            sha256_hex=f"{uid:064x}",
+            object_key=f"sub_{uid}.teu",
+            commit_timestamp_utc="2026-12-29T18:00:00Z",
+        )
+        v.db.update_submission(0, 9829900 + idx, 1, status="valid", local_path=str(p))
+
+    next_ep = v._evaluate_and_close_epoch(ep, 9830001)
+    assert next_ep["epoch"] == 1
+    assert pool.calls == 2
+    subs = {int(s["uid"]): s for s in v.db.list_submissions(0)}
+    assert subs[1357]["status"] == "rejected"
+    assert subs[1357]["reject_reason"] == "nonfinite_contribution"
+    assert float(subs[1357]["credit"] or 0.0) == 0.0
+    assert subs[1352]["status"] == "accepted"
+    assert subs[1289]["status"] == "accepted"
+    assert float(subs[1352]["credit"]) > 0.0
+    assert float(subs[1289]["credit"]) > 0.0
+    meta_loo = json.loads(v.db.get_meta("loo_v2:0"))
+    assert meta_loo["screened_out"]["1357"] == "nonfinite_contribution"
+    assert meta_loo["nonfinite_culprit_recovery"]["rejected_uid"] == 1357
+    init_diag = meta_loo["nonfinite_culprit_recovery"]["initial_diagnostics"]
+    assert init_diag["nonfinite_kind"] == "single_culprit"
+    assert init_diag["finite_omission_uids"] == [1357]
+    assert init_diag["full"]["finite"] is False
+    assert init_diag["full"]["first_bad_index"] == 0
+
+
+def test_run10_nonfinite_multi_omission_holds_base_with_diagnostics(tmp_path: Path):
+    """If multiple omissions restore finiteness (summed overflow), do NOT blame an individual; hold base and record diagnostics."""
+    r = 4
+    paths = [
+        _write_lora_safetensors(
+            tmp_path / f"sum_{i}.safetensors",
+            a_mat=torch.randn(r, _TINY_2D_SHAPE[1]) * 0.05,
+            b_mat=torch.randn(_TINY_2D_SHAPE[0], r) * 0.05,
+            rank=r,
+        )
+        for i in range(3)
+    ]
+
+    class _SumOverflowPool:
+        def eval_base_parallel(self, seqs_a, seqs_b):
+            return {
+                "loss_a": 4.0,
+                "per_seq_a": [4.0] * len(seqs_a),
+                "per_tok_a": [],
+                "loss_b": 4.1,
+                "per_seq_b": [4.1] * len(seqs_b),
+                "tokens_b": len(seqs_b) * 3,
+                "seconds": 0.1,
+            }
+
+        def eval_subsets_parallel(self, jobs, alpha, seqs_a):
+            out = []
+            for job in jobs:
+                if len(job) == 3:
+                    v = [4.0] * len(seqs_a)
+                    v[2] = float("inf")
+                    out.append(v)
+                else:
+                    out.append([3.9] * len(seqs_a))
+            return out
+
+        eval_loo_parallel = eval_subsets_parallel
+
+    v = _make_run10_validator(tmp_path, _SumOverflowPool())
+    ep = v.db.open_epoch(
+        epoch=0,
+        open_block=9829850,
+        close_block=9830000,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path / "genesis"),
+    )
+    for idx, p in enumerate(paths):
+        uid = 100 + idx
+        v.db.insert_submission(
+            epoch=0,
+            block_number=9829900 + idx,
+            extrinsic_index=1,
+            uid=uid,
+            hotkey=f"hk_{uid}",
+            sha256_hex=f"{uid:064x}",
+            object_key=f"sub_{uid}.teu",
+            commit_timestamp_utc="2026-12-29T18:00:00Z",
+        )
+        v.db.update_submission(0, 9829900 + idx, 1, status="valid", local_path=str(p))
+
+    next_ep = v._evaluate_and_close_epoch(ep, 9830001)
+    assert next_ep["epoch"] == 1
+    subs = {int(s["uid"]): s for s in v.db.list_submissions(0)}
+    for uid in (100, 101, 102):
+        assert subs[uid]["status"] == "discarded"
+        assert subs[uid]["reject_reason"] == "nonfinite_coalition_loss"
+    meta_loo = json.loads(v.db.get_meta("loo_v2:0"))
+    assert meta_loo["status"] == "nonfinite_coalition_loss"
+    diag = meta_loo["nonfinite_diagnostics"]
+    assert diag["nonfinite_kind"] == "multi_omission_finite"
+    assert diag["full"]["finite"] is False
+    assert diag["full"]["first_bad_index"] == 2
+    assert diag["finite_omission_uids"] == [100, 101, 102]
+    assert len(diag["omissions"]) == 3
+    assert all(o["finite"] is True and o["first_bad_index"] is None for o in diag["omissions"])
+
+
+def test_run10_fail_fast_probe_reuses_head_and_stops_on_nonfinite():
+    """Fail-fast probe evaluates head once, stops immediately if nonfinite, and reuses head when finite."""
+    from teutonic_m1.sync.gpu_worker import _evaluate_sequences_fail_fast
+
+    class _FakeEval:
+        def __init__(self, losses):
+            self.losses = losses
+            self.calls = []
+
+        def evaluate_sequences(self, seqs):
+            self.calls.append(len(seqs))
+            vals = [self.losses[s[0]] for s in seqs]
+            toks = len(seqs) * 10
+            mean = sum(vals) / len(vals)
+            return mean, vals, toks
+
+    seqs = [[i, i + 1] for i in range(12)]
+
+    bad_losses = [3.5, float("nan")] + [3.5] * 10
+    ev_bad = _FakeEval(bad_losses)
+    mean_b, per_b, tok_b, early_b = _evaluate_sequences_fail_fast(ev_bad, seqs, probe_seqs=4)
+    assert early_b is True
+    assert ev_bad.calls == [4]
+    assert len(per_b) == 12
+    assert math.isfinite(per_b[0]) and not math.isfinite(per_b[1])
+    assert not math.isfinite(mean_b)
+    assert tok_b == 40
+
+    ok_losses = [3.0 + 0.1 * i for i in range(12)]
+    ev_ok = _FakeEval(ok_losses)
+    mean_o, per_o, tok_o, early_o = _evaluate_sequences_fail_fast(ev_ok, seqs, probe_seqs=4)
+    assert early_o is False
+    assert ev_ok.calls == [4, 8]
+    assert per_o == ok_losses
+    assert tok_o == 120
+    assert abs(mean_o - sum(ok_losses) / 12.0) < 1e-12

@@ -303,6 +303,12 @@ def load_lora_update(
                     prod = prod * sc
                 if not bool(torch.isfinite(prod).all()):
                     raise UpdateValidationError(f"fp32_overflow:{target}")
+        # Direct-delta small parameters (e.g. model.norm.weight): reject entries whose
+        # FP32 square overflows (catches near-BF16-max deltas like 3e38 that blow up forward).
+        for target, key in additive.items():
+            t32 = tensors[key].float()
+            if not bool(torch.isfinite(t32 * t32).all()):
+                raise UpdateValidationError(f"fp32_overflow:{target}")
 
     pair_scales: dict[str, float] = {}
     for target, _a, _b, r, _e in plan_pairs:

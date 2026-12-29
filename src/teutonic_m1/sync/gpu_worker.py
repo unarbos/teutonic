@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import multiprocessing as mp
 import queue
 import time
@@ -21,6 +22,33 @@ from teutonic_m1.stream.teu2 import clear_fast_delta_cache
 from teutonic_m1.sync.updates import apply_merged_updates_from_fp32_base, apply_update, clear_lora_cache
 
 logger = logging.getLogger(__name__)
+
+_FAIL_FAST_PROBE_SEQS = 4
+
+
+def _evaluate_sequences_fail_fast(
+    evaluator: Any,
+    seqs: Sequence[Sequence[int]],
+    probe_seqs: int = _FAIL_FAST_PROBE_SEQS,
+) -> tuple[float, list[float], int, bool]:
+    """Evaluate first probe_seqs sequences first; stop immediately if any is nonfinite, else reuse them."""
+    n = len(seqs)
+    if n <= probe_seqs or probe_seqs <= 0:
+        mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
+        return mean_loss, list(per_seq), int(total_tok), False
+    head_loss, head_per_seq, head_tok = evaluator.evaluate_sequences(seqs[:probe_seqs])
+    if not all(math.isfinite(float(x)) for x in head_per_seq):
+        padded = list(head_per_seq) + [float("nan")] * (n - len(head_per_seq))
+        return float("nan"), padded, int(head_tok), True
+    tail_loss, tail_per_seq, tail_tok = evaluator.evaluate_sequences(seqs[probe_seqs:])
+    per_seq = list(head_per_seq) + list(tail_per_seq)
+    total_tok = int(head_tok) + int(tail_tok)
+    mean_loss = (
+        (float(head_loss) * int(head_tok) + float(tail_loss) * int(tail_tok)) / total_tok
+        if total_tok > 0
+        else 0.0
+    )
+    return mean_loss, per_seq, total_tok, False
 
 
 def _worker_main(
@@ -149,7 +177,9 @@ def _worker_main(
                     model_cfg,
                     alpha=alpha,
                 )
-                mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
+                mean_loss, per_seq, total_tok, early_stopped = _evaluate_sequences_fail_fast(
+                    evaluator, seqs
+                )
                 res_q.put(
                     {
                         "gpu_id": gpu_id,
@@ -160,6 +190,7 @@ def _worker_main(
                         "mean_loss": mean_loss,
                         "per_seq": per_seq,
                         "total_tokens": total_tok,
+                        "early_stopped_nonfinite": early_stopped,
                         "seconds": round(time.monotonic() - ts, 2),
                     }
                 )

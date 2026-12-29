@@ -1290,6 +1290,55 @@ class SyncResidualValidator:
                         except loo.NonFiniteLooLossError as exc:
                             nonfinite_loo_exc = exc
 
+                # Single-culprit LOO recovery: if full coalition is nonfinite and EXACTLY ONE
+                # LOO omission restores finite loss, reject that sole culprit (nonfinite_contribution)
+                # and rerun LOO on the remaining survivors instead of zeroing the epoch.
+                culprit_recovery_audit: Optional[dict[str, Any]] = None
+                if (
+                    nonfinite_loo_exc is not None
+                    and len(active_subs) > 1
+                    and len(nonfinite_loo_exc.finite_omission_indices) == 1
+                ):
+                    c_idx = int(nonfinite_loo_exc.finite_omission_indices[0])
+                    culprit = active_subs[c_idx]
+                    culprit_uid = int(culprit["uid"])
+                    screened_out_map[str(culprit_uid)] = "nonfinite_contribution"
+                    self.db.update_submission(
+                        epoch_id,
+                        int(culprit["block_number"]),
+                        int(culprit["extrinsic_index"]),
+                        status="rejected",
+                        reject_reason="nonfinite_contribution",
+                        credit=0.0,
+                    )
+                    logger.warning(
+                        "Epoch %d uid=%d REJECTED (nonfinite_contribution: sole omission restoring finite Split-A LOO loss); rerunning LOO on %d survivors",
+                        epoch_id,
+                        culprit_uid,
+                        len(active_subs) - 1,
+                    )
+                    culprit_recovery_audit = {
+                        "rejected_uid": culprit_uid,
+                        "reject_reason": "nonfinite_contribution",
+                        "initial_diagnostics": nonfinite_loo_exc.diagnostics,
+                    }
+                    active_subs = [s for i, s in enumerate(active_subs) if i != c_idx]
+                    uids_list = [int(s["uid"]) for s in active_subs]
+                    nonfinite_loo_exc = None
+                    res10 = None
+                    try:
+                        res10 = loo.evaluate_run10_loo(
+                            [str(s["local_path"]) for s in active_subs],
+                            eval_seed,
+                            ell_A0,
+                            lambda jobs, a: eval_subsets(jobs, a, seqs_a),
+                            uids=uids_list,
+                            seq_ids_a=seq_ids_a,
+                            seq_len=loo.RUN10_EVAL_SEQ_LEN,
+                        )
+                    except loo.NonFiniteLooLossError as exc:
+                        nonfinite_loo_exc = exc
+
                 if nonfinite_loo_exc is not None or res10 is None:
                     total_eval_s = round(time.monotonic() - t_eval_start, 2)
                     audit = {
@@ -1312,6 +1361,12 @@ class SyncResidualValidator:
                         "status": "nonfinite_coalition_loss",
                         "reason": str(nonfinite_loo_exc),
                         "failed_label": nonfinite_loo_exc.label if nonfinite_loo_exc is not None else None,
+                        "nonfinite_diagnostics": nonfinite_loo_exc.diagnostics if nonfinite_loo_exc is not None else None,
+                        **(
+                            {"nonfinite_culprit_recovery": culprit_recovery_audit}
+                            if culprit_recovery_audit is not None
+                            else {}
+                        ),
                         "candidate_split_b": {
                             "committed": False,
                             "reason": "nonfinite_coalition_loss",
@@ -1359,6 +1414,8 @@ class SyncResidualValidator:
                     audit["split_b_seq_len"] = int(loo.RUN10_SPLIT_B_SEQ_LEN)
                     audit["seq_ids_b"] = [int(x) for x in seq_ids_b]
                     audit["screened_out"] = screened_out_map
+                    if culprit_recovery_audit is not None:
+                        audit["nonfinite_culprit_recovery"] = culprit_recovery_audit
 
                     weighted_paths = [
                         (str(s["local_path"]), float(w))
