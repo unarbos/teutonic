@@ -134,7 +134,7 @@ def test_epoch_credit_publishing_and_decay(tmp_path):
     assert scores == pytest.approx({"h0": .375, "h1": .125})
     assert weights == pytest.approx({101: .75, 102: .25})
     v._publish_latest_manifest(new_ep, 260)
-    assert v.r2_pub.publish_json.call_args.args[1]["eval"]["credit_rule"] == bz.CREDIT_RULE
+    assert v.r2_pub.publish_json.call_args.args[1]["eval"]["credit_rule"] == bz.credit_rule(new_ep["epoch"])
 
 
 def test_merged_but_harmful_gets_zero(tmp_path):
@@ -193,3 +193,70 @@ def test_excluded_update_is_dummy(tmp_path, monkeypatch):
     assert a["banzhaf_share"] == a["credit"] == 0 and a["status"] == "discarded"
     assert b["banzhaf_share"] == b["credit"] == 1
     assert json.loads((tmp_path / "epochs.jsonl").read_text())["banzhaf"]["uids"] == [102]
+
+
+def test_all_valid_banzhaf_splits_collinear_and_caps_credit(tmp_path):
+    """From ALL_VALID_FIRST_EPOCH, NNLS-dropped collinear files share Banzhaf credit and pool is capped at 1.0."""
+    ep_num = bz.ALL_VALID_FIRST_EPOCH
+    v, ep = validator(tmp_path, ep_num, full=2.0)  # dLB = 8.0 -> capped at 1.0
+    # Candidate 0 drops [2.0, 0.5] across tokens; candidate 1 drops [2.0, 0.0] (overlapping).
+    # Full NNLS gives candidate 0 positive weight and drops candidate 1 (w=0).
+    v.gpu_pool.eval_trials_parallel.return_value = [
+        (0, dict(mean_loss=8.75, per_seq=[8.75] * 64, per_tok=[8.0, 9.5] * 64)),
+        (1, dict(mean_loss=9.0, per_seq=[9.0] * 64, per_tok=[8.0, 10.0] * 64)),
+    ]
+    # Only mask=2 ({1}) needs a GPU eval; mask=1 ({0}) matches full_job and reuses full loss (2.0)!
+    v.gpu_pool.eval_subsets_parallel.return_value = [[2.8] * 64]
+    new_ep = v._evaluate_and_close_epoch(ep, 251)
+    assert new_ep["epoch"] == ep_num + 1
+
+    # Exactly 1 GPU subset job (mask=2), because mask=1 reused the full merge!
+    jobs, a, _ = v.gpu_pool.eval_subsets_parallel.call_args.args
+    assert len(jobs) == 1 and jobs[0][0][0].endswith("/1")
+    assert a == 1
+
+    subs = v.db.list_submissions(epoch=ep_num)
+    assert subs[0]["status"] == "accepted" and subs[0]["fisher_weight"] > 0
+    assert subs[1]["status"] == "discarded" and subs[1]["fisher_weight"] == 0.0
+    # raw[0] = 0.5 * ((10 - 2) + (2.8 - 2)) = 4.4; raw[1] = 0.5 * ((10 - 2.8) + (2 - 2)) = 3.6
+    assert subs[0]["banzhaf_raw"] == pytest.approx(4.4)
+    assert subs[1]["banzhaf_raw"] == pytest.approx(3.6)
+    assert subs[0]["banzhaf_share"] == pytest.approx(4.4 / 8.0)
+    assert subs[1]["banzhaf_share"] == pytest.approx(3.6 / 8.0)
+    # Pool capped at EPOCH_CREDIT_CAP = 1.0 (not 8.0)!
+    assert subs[0]["credit"] + subs[1]["credit"] == pytest.approx(bz.EPOCH_CREDIT_CAP)
+    assert subs[0]["credit"] == pytest.approx(4.4 / 8.0)
+    assert subs[1]["credit"] == pytest.approx(3.6 / 8.0)
+
+    # Dropped-but-credited submission is included in pay events AND sync carryover.
+    events = v.db.get_all_pay_events()
+    assert len(events) == 2
+    assert {e["uid"]: e["credit"] for e in events} == pytest.approx({101: 4.4 / 8.0, 102: 3.6 / 8.0})
+    db2 = SyncStateDB(tmp_path / "next_run.db")
+    assert db2.import_sync_carryover(tmp_path / "db") == 2
+    db2.close()
+
+    rec = json.loads((tmp_path / "epochs.jsonl").read_text())
+    assert rec["credit_rule"] == bz.CREDIT_RULE
+    assert rec["banzhaf"]["scope"] == "all_valid"
+    assert rec["banzhaf"]["credit_cap"] == bz.EPOCH_CREDIT_CAP
+    assert rec["banzhaf"]["uids"] == [101, 102]
+    assert rec["banzhaf"]["mean_loss_b"] == pytest.approx({"0": 10.0, "1": 2.0, "2": 2.8, "3": 2.0})
+
+
+def test_all_valid_harmful_file_gets_zero_and_zero_extra_evals(tmp_path):
+    """A harmful file (negative vbar) gets 0 Banzhaf credit and incurs 0 extra GPU trials."""
+    ep_num = bz.ALL_VALID_FIRST_EPOCH
+    v, ep = validator(tmp_path, ep_num, full=9.2)
+    v.gpu_pool.eval_trials_parallel.return_value = [
+        (0, dict(mean_loss=9.2, per_seq=[9.2] * 64, per_tok=[9.2] * 128)),
+        (1, dict(mean_loss=11.0, per_seq=[11.0] * 64, per_tok=[11.0] * 128)),
+    ]
+    v._evaluate_and_close_epoch(ep, 251)
+    # mask=1 ({0}) matches full_job; mask=2 ({1}) has invalid NNLS -> empty -> base loss!
+    v.gpu_pool.eval_subsets_parallel.assert_not_called()
+    a, b = v.db.list_submissions(epoch=ep_num)
+    assert a["credit"] == pytest.approx(0.8)
+    assert b["banzhaf_raw"] == pytest.approx(0.0)
+    assert b["banzhaf_share"] == pytest.approx(0.0)
+    assert b["credit"] == pytest.approx(0.0)

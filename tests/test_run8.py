@@ -349,7 +349,7 @@ def test_banzhaf_pool_and_audit_math(tmp_path):
     v, ep = _make_mock_validator(tmp_path, full_b=9.0)
     v._evaluate_and_close_epoch(ep, 251)
     rec = json.loads((tmp_path / "epochs.jsonl").read_text())
-    assert rec["credit_rule"] == bz.CREDIT_RULE
+    assert rec["credit_rule"] == bz.credit_rule(0)
     assert rec["banzhaf"]["method"] == "exact"
     assert rec["banzhaf"]["uids"] == [201, 202]
     assert rec["banzhaf"]["mean_loss_b"] == {"0": 10.0, "1": 9.25, "2": 9.75, "3": 9.0}
@@ -422,3 +422,42 @@ def test_stacked_run6_and_run7_carryover_preserved_with_decay(tmp_path):
     assert weights[10] == pytest.approx(exp_r6 / (exp_r6 + exp_r7))
     assert weights[20] == pytest.approx(exp_r7 / (exp_r6 + exp_r7))
     r8.close()
+
+
+def test_run8_epoch_credit_cap_and_all_valid_manifest(tmp_path):
+    """From ALL_VALID_FIRST_EPOCH, epoch credit is capped at 1.0 and manifest advertises activation."""
+    v, ep = _make_mock_validator(tmp_path, n_subs=2, full_b=3.0)  # dLB = 7.0 -> capped at 1.0
+    ep = v.db.open_epoch(
+        epoch=bz.ALL_VALID_FIRST_EPOCH,
+        open_block=500,
+        close_block=650,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir=str(tmp_path),
+    )
+    for i in range(2):
+        v.db.insert_submission(
+            epoch=bz.ALL_VALID_FIRST_EPOCH,
+            block_number=510 + i,
+            extrinsic_index=0,
+            uid=301 + i,
+            hotkey=f"hk_cap_{i}",
+            sha256_hex=f"a{i:063d}",
+            object_key=f"submissions/u{301 + i}_s0.safetensors",
+            commit_timestamp_utc="2026-12-28T00:00:00Z",
+        )
+        v.db.update_submission(
+            bz.ALL_VALID_FIRST_EPOCH,
+            510 + i,
+            0,
+            status="valid",
+            local_path=str(tmp_path / f"sub_cap_{i}.safetensors"),
+        )
+    v.gpu_pool.eval_subsets_parallel.return_value = [[5.0] * 64, [8.0] * 64]
+    new_ep = v._evaluate_and_close_epoch(ep, 651)
+    subs = v.db.list_submissions(epoch=bz.ALL_VALID_FIRST_EPOCH)
+    assert sum(s["credit"] for s in subs) == pytest.approx(bz.EPOCH_CREDIT_CAP)
+    v._publish_latest_manifest(new_ep, 660)
+    ev = v.r2_pub.publish_json.call_args.args[1]["eval"]
+    assert ev["credit_rule"] == bz.CREDIT_RULE
+    assert ev["banzhaf_all_valid_from_epoch"] == bz.ALL_VALID_FIRST_EPOCH
+    assert ev["epoch_credit_cap"] == bz.EPOCH_CREDIT_CAP

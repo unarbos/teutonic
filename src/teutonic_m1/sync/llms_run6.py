@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from teutonic_m1.sync.banzhaf import EXACT_LIMIT, FIRST_EPOCH
+from teutonic_m1.sync.banzhaf import ALL_VALID_FIRST_EPOCH, EPOCH_CREDIT_CAP, EXACT_LIMIT, FIRST_EPOCH
 from teutonic_m1.sync.updates import RUN8_MAX_LORA_RANK, RUN8_MAX_UPDATE_BYTES
 
 
@@ -45,7 +45,7 @@ def render_run6_llms_txt(
         "- **No standalone Split-A 2*SE screen:** every valid candidate's per-token loss drop on Split A feeds directly into the token-level Fisher NNLS solve.",
         "- **No Split-B acceptance veto:** Split A selects `alpha* in {0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0}` (`alpha = 0` is the unchanged base and wins ties). Any valid nonzero winning step advances the checkpoint even when Split B awards zero credit.",
         "- **Dense FP32 aggregate merge:** weighted products `B_i A_i` are summed directly into the FP32 master weights without truncating the aggregate back to rank 64.",
-        "- **Independent Split-B Banzhaf payment:** credit pool `max(0, mean_B - 2*SE_B)` is split by normalized positive fixed-coefficient Banzhaf values on active updates. No step or non-positive pool awards zero new credit.",
+        f"- **Independent Split-B Banzhaf payment (updated from Epoch {ALL_VALID_FIRST_EPOCH}, forward-only):** credit pool is capped at `{EPOCH_CREDIT_CAP:.1f}` per epoch (`min(max(0, mean_B - 2*SE_B), {EPOCH_CREDIT_CAP:.1f})`) and split by Banzhaf values across **all valid submissions** in the epoch (re-solving Fisher NNLS on each coalition), so near-identical updates split credit instead of one taking all. No step or non-positive pool awards zero new credit.",
         "- **Anti-copycat enforcement:** commitments must reference the committer's own presigned upload slot (`object_key_not_own_slot`) and unique payload SHA-256 (`duplicate_sha256`).",
         f"- **Floating on-chain commit burn:** channel-1 commitments (`CommitBurnConfig(3, 1)`) target ~8 commits/hr, starting at `{burn_start_tao:.2f} TAO` at block `{burn_start_block}` ({burn_start_utc}). `min_burn = 0.01 TAO`, `max_burn = 1.0 TAO`, `half_life = 300` blocks (1 hour), `increase_mult = 1.09`.",
         "- **Smooth 3-hour block-height pay decay:** `900`-block half-life (`lookback = 12` half-lives = `10,800` blocks). Run 7 (and earlier) miner credit is carried over seamlessly — zero retroactive wipe.",
@@ -113,12 +113,12 @@ def render_run6_llms_txt(
         "### Step 4 — Independent Split-B Banzhaf Payment",
         "When `alpha* > 0`, evaluate the winning merged model on independent Split B:",
         "- Paired loss reduction: `d_b = base_seq_B - seq_B_new`, `mean_B = mean(d_b)`, `SE_B = std(d_b, ddof=1) / sqrt(64)`.",
-        "- Credit pool: `pool = max(0, mean_B - 2 * SE_B)`. If `pool == 0`, zero new credit is awarded (the checkpoint still advances).",
-        "- When `pool > 0`, attribute credit across active updates (`w_norm[i] > 0`) using fixed-coefficient Banzhaf values on Split B at fixed `line_alpha[i] = alpha* * w_norm[i]`:",
+        f"- Credit pool (from Epoch {ALL_VALID_FIRST_EPOCH}, forward-only): `pool = min(max(0, mean_B - 2 * SE_B), {EPOCH_CREDIT_CAP:.1f})`. If `pool == 0`, zero new credit is awarded (the checkpoint still advances). (Epochs 0..{ALL_VALID_FIRST_EPOCH - 1} used uncapped `max(0, mean_B - 2 * SE_B)` over active updates only; past credit is never rewritten.)",
+        f"- When `pool > 0` (from Epoch {ALL_VALID_FIRST_EPOCH}), attribute credit across **all valid submissions** in the epoch by re-solving Fisher NNLS on each coalition `S` and evaluating `W_0 + alpha* * sum_{{k in S}} w_S[k] * Delta_k` on Split B (at the winning step size `alpha*`; coalitions with no valid NNLS direction evaluate at the base loss `L_B0`):",
         "  - `banzhaf_raw[i] = mean(L | i absent) - mean(L | i present)` over uniform subsets.",
-        f"  - Through `{EXACT_LIMIT}` active updates, evaluate every subset exactly. Above `{EXACT_LIMIT}`, use balanced complementary masks from the epoch seed (`16` masks for `5-8` updates, `32` above `8`). Reuse base and full evaluations.",
+        f"  - Through `{EXACT_LIMIT}` valid updates, evaluate every subset exactly. Above `{EXACT_LIMIT}`, use balanced complementary masks from the epoch seed (`16` masks for `5-8` updates, `32` above `8`). Reuse base, full, and identical coalition merges.",
         "  - `banzhaf_share = max(banzhaf_raw, 0) / sum(max(banzhaf_raw, 0))`; `credit = pool * banzhaf_share`.",
-        "  - Audit records in `epochs.jsonl` publish `credit_rule` and `banzhaf` (`uids`, `method`, `masks`, `mean_loss_b`).",
+        "  - Audit records in `epochs.jsonl` publish `credit_rule` and `banzhaf` (`uids`, `scope`, `credit_cap`, `method`, `masks`, `mean_loss_b`).",
         "",
         "### Step 5 — Publish & Pay",
         f"- Immediately open `epoch + 1` (`150` blocks) and update `sync/{run_id}/latest.json` and `sync/latest.json`.",

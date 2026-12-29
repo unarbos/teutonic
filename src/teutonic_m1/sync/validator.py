@@ -378,6 +378,8 @@ class SyncResidualValidator:
                 scoring.update(
                     credit=banzhaf.CREDIT_RULE,
                     banzhaf_from_epoch=banzhaf.FIRST_EPOCH,
+                    banzhaf_all_valid_from_epoch=banzhaf.ALL_VALID_FIRST_EPOCH,
+                    epoch_credit_cap=banzhaf.EPOCH_CREDIT_CAP,
                     split_a_screen=False,
                     split_b_veto=False,
                     line_search_alphas=list(ALL_LINE_SEARCH_ALPHAS),
@@ -456,6 +458,8 @@ class SyncResidualValidator:
                 "line_search_alphas": list(ALL_LINE_SEARCH_ALPHAS),
                 "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
                 "banzhaf_from_epoch": banzhaf.FIRST_EPOCH,
+                "banzhaf_all_valid_from_epoch": banzhaf.ALL_VALID_FIRST_EPOCH,
+                "epoch_credit_cap": banzhaf.EPOCH_CREDIT_CAP,
                 "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
                 "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
             },
@@ -1132,33 +1136,86 @@ class SyncResidualValidator:
                             if len(d_b) > 1
                             else 0.0
                         )
-                        total_credit = compute_credit(dLB, se_b)
+                        use_all_valid = epoch_id >= banzhaf.ALL_VALID_FIRST_EPOCH
+                        total_credit = compute_credit(
+                            dLB, se_b, cap=banzhaf.EPOCH_CREDIT_CAP if use_all_valid else None
+                        )
                         new_lb = float(res_b["mean_loss"])
                         shares = np.zeros_like(fisher.share)
                         raw = None
                         if total_credit > 0.0 and epoch_id >= banzhaf.FIRST_EPOCH:
-                            active = np.flatnonzero(fisher.w_norm > 0.0)
-                            self._eval_status = {"phase": "banzhaf", "epoch": epoch_id, "active": len(active)}
-                            self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
-                            # Complete and validate attribution before mutating any worker's base.
-                            result = banzhaf.attribute(
-                                weighted_paths, best_a, eval_seed, ell_B0, ell_B_new,
-                                lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
-                            )
-                            shares = np.zeros_like(fisher.share)
-                            raw = np.zeros_like(fisher.share)
-                            shares[active] = result.share
-                            raw[active] = result.raw
-                            audit = dict(result.audit, uids=[int(kept_subs[i]["uid"]) for i in active])
-                            self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
-                            logger.warning(
-                                "Epoch %d Banzhaf %s: %d active, %d masks, total share %.4f",
-                                epoch_id,
-                                audit["method"],
-                                len(active),
-                                len(audit["masks"]),
-                                shares.sum(),
-                            )
+                            if use_all_valid:
+                                n_players = len(kept_subs)
+                                self._eval_status = {
+                                    "phase": "banzhaf",
+                                    "epoch": epoch_id,
+                                    "active": n_players,
+                                }
+                                self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
+
+                                def _build_coalition_job(idxs: Sequence[int]) -> list[tuple[str, float]]:
+                                    sub = solve_fisher_merge(
+                                        [kept_v_tok[i] for i in idxs],
+                                        rel_ridge=DEFAULT_FISHER_REL_RIDGE,
+                                    )
+                                    if not sub.valid:
+                                        return []
+                                    return [
+                                        (str(kept_subs[i]["local_path"]), float(w))
+                                        for i, w in zip(idxs, sub.w_norm)
+                                        if float(w) > 0.0
+                                    ]
+
+                                # Complete and validate attribution before mutating any worker's base.
+                                result = banzhaf.attribute_coalitions(
+                                    n_players,
+                                    best_a,
+                                    eval_seed,
+                                    ell_B0,
+                                    ell_B_new,
+                                    _build_coalition_job,
+                                    lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
+                                    full_job=weighted_paths,
+                                    scope="all_valid",
+                                    credit_cap=banzhaf.EPOCH_CREDIT_CAP,
+                                )
+                                shares = result.share
+                                raw = result.raw
+                                audit = dict(result.audit, uids=[int(s["uid"]) for s in kept_subs])
+                                self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                                logger.warning(
+                                    "Epoch %d Banzhaf %s (all_valid): %d valid, %d masks, total share %.4f (cap=%.2f pool=%.5f)",
+                                    epoch_id,
+                                    audit["method"],
+                                    n_players,
+                                    len(audit["masks"]),
+                                    shares.sum(),
+                                    banzhaf.EPOCH_CREDIT_CAP,
+                                    total_credit,
+                                )
+                            else:
+                                active = np.flatnonzero(fisher.w_norm > 0.0)
+                                self._eval_status = {"phase": "banzhaf", "epoch": epoch_id, "active": len(active)}
+                                self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)
+                                # Complete and validate attribution before mutating any worker's base.
+                                result = banzhaf.attribute(
+                                    weighted_paths, best_a, eval_seed, ell_B0, ell_B_new,
+                                    lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_b),
+                                )
+                                shares = np.zeros_like(fisher.share)
+                                raw = np.zeros_like(fisher.share)
+                                shares[active] = result.share
+                                raw[active] = result.raw
+                                audit = dict(result.audit, uids=[int(kept_subs[i]["uid"]) for i in active])
+                                self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                                logger.warning(
+                                    "Epoch %d Banzhaf %s: %d active, %d masks, total share %.4f",
+                                    epoch_id,
+                                    audit["method"],
+                                    len(active),
+                                    len(audit["masks"]),
+                                    shares.sum(),
+                                )
                         total_eval_s = round(time.monotonic() - t_eval_start, 2)
 
                         order = sorted(
@@ -1202,17 +1259,19 @@ class SyncResidualValidator:
                                 eval_seconds=total_eval_s,
                                 evaluated_at_utc=utc_now_iso(),
                             )
-                            if merged:
+                            credit_k = total_credit * shk if total_credit > 0.0 else 0.0
+                            if merged or credit_k > 0.0:
                                 logger.warning(
-                                    "Epoch %d uid=%d ACCEPTED: alpha*=%.2f w=%.3f share=%.3f dLB=%+.5f SE_B=%.5f credit=%.5f L_B=%.5f",
+                                    "Epoch %d uid=%d %s: alpha*=%.2f w=%.3f share=%.3f dLB=%+.5f SE_B=%.5f credit=%.5f L_B=%.5f",
                                     epoch_id,
                                     s["uid"],
+                                    "ACCEPTED" if merged else "CREDITED",
                                     best_a,
                                     wk,
                                     shk,
                                     dLB,
                                     se_b,
-                                    total_credit * shk if total_credit > 0.0 else 0.0,
+                                    credit_k,
                                     L_B,
                                 )
 

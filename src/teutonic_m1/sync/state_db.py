@@ -20,12 +20,15 @@ def utc_now_iso() -> str:
     )
 
 
-def compute_credit(delta_loss: float, se: float = 0.0) -> float:
+def compute_credit(delta_loss: float, se: float = 0.0, *, cap: Optional[float] = None) -> float:
     d = float(delta_loss)
     s = float(se)
     if not (math.isfinite(d) and math.isfinite(s)):
         return 0.0
-    return max(0.0, d - 2.0 * max(0.0, s))
+    credit = max(0.0, d - 2.0 * max(0.0, s))
+    if cap is not None:
+        credit = min(credit, float(cap))
+    return credit
 
 
 _SCHEMA_SQL = """
@@ -242,7 +245,7 @@ class SyncStateDB:
                        s.credit
                 FROM sync_submissions s
                 JOIN sync_epochs e ON e.epoch = s.epoch
-                WHERE s.status = 'accepted' AND s.credit > 0
+                WHERE s.status IN ('accepted', 'discarded') AND s.credit > 0
                 ORDER BY e.epoch ASC, s.block_number ASC, s.extrinsic_index ASC
                 """
             ).fetchall()
