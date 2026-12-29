@@ -8,7 +8,7 @@ import multiprocessing as mp
 import queue
 import time
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 
@@ -273,12 +273,16 @@ def _worker_main(
                     source_checkpoint_dir=tokenizer_dir,
                     head_seq=epoch,
                 )
+                def notify_shard(name: str) -> None:
+                    res_q.put({"op": "shard_ready", "req_id": req_id, "name": name})
+
                 manifest = master.export_bf16_checkpoint(
                     out_dir,
                     seq=epoch,
                     prefix=prefix,
                     tokenizer_dir=tokenizer_dir,
                     state_snapshot=fp32_base,
+                    on_shard=notify_shard if msg.get("notify_shards") else None,
                 )
                 res_q.put(
                     {
@@ -807,7 +811,8 @@ class SyncGpuPool:
             raise first_error
 
     def save_checkpoint(
-        self, out_dir: str | Path, *, tokenizer_dir: str | Path, epoch: int, prefix: str
+        self, out_dir: str | Path, *, tokenizer_dir: str | Path, epoch: int, prefix: str,
+        on_shard: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
         req_id = self._next_id()
         self._cmd_qs[0].put(
@@ -818,9 +823,20 @@ class SyncGpuPool:
                 "tokenizer_dir": str(tokenizer_dir),
                 "epoch": int(epoch),
                 "prefix": str(prefix),
+                "notify_shards": on_shard is not None,
             }
         )
-        res = self._get_response(0, req_id, timeout=1200)
-        if not res.get("ok"):
-            raise RuntimeError(f"save_checkpoint failed: {res}")
-        return res["manifest"]
+        deadline = time.monotonic() + 1200
+        while True:
+            res = self._get_response(0, req_id, timeout=max(0.01, deadline - time.monotonic()))
+            if res.get("op") != "shard_ready":
+                if not res.get("ok"):
+                    raise RuntimeError(f"save_checkpoint failed: {res}")
+                return res["manifest"]
+            if on_shard is not None:
+                try:
+                    on_shard(res["name"])
+                except Exception:
+                    # Still drain this request. The parent reconciles all missing
+                    # uploads against the completed manifest before publication.
+                    logger.exception("Cannot queue early upload for %s", res.get("name"))

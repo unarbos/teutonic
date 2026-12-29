@@ -1067,6 +1067,77 @@ class SyncResidualValidator:
         )
         return dest
 
+    def _upload_checkpoint_file(self, path: Path, prefix: str) -> None:
+        store = self.r2_pub.public_store
+        if store is None:
+            raise RuntimeError("Missing public checkpoint store")
+        store.upload_file(
+            path,
+            f"{prefix}/{path.name}",
+            content_type="application/json; charset=utf-8" if path.suffix == ".json" else "application/octet-stream",
+            cache_control="public, max-age=31536000, immutable" if path.suffix == ".safetensors"
+            else "no-cache, must-revalidate",
+        )
+
+    def _save_streaming_checkpoint(self, local_dir: Path, prefix: str, epoch: int) -> str:
+        """Start uploading completed shards during export, publish the manifest last."""
+        assert self.gpu_pool is not None
+        started = time.monotonic()
+
+        def finish_upload(path: Path) -> None:
+            # The FP32 merge has already committed. A transient store failure
+            # must retry just the object, never re-enter the epoch scoring loop.
+            delay = 2
+            while True:
+                try:
+                    self._upload_checkpoint_file(path, prefix)
+                    return
+                except Exception:
+                    logger.exception("Checkpoint upload failed for %s, retry in %ds", path.name, delay)
+                    time.sleep(delay)
+                    delay = min(delay * 2, 60)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            uploads: dict[str, concurrent.futures.Future] = {}
+
+            def on_shard(name: str) -> None:
+                if Path(name).name != name or not name.endswith(".safetensors"):
+                    raise ValueError("Invalid shard name")
+                if name not in uploads:
+                    uploads[name] = pool.submit(self._upload_checkpoint_file, local_dir / name, prefix)
+
+            manifest = self.gpu_pool.save_checkpoint(
+                local_dir, tokenizer_dir=self.genesis_dir, epoch=epoch, prefix=prefix, on_shard=on_shard,
+            )
+            saved = time.monotonic()
+            manifest_path = local_dir / "checkpoint_manifest.json"
+            if manifest != json.loads(manifest_path.read_text(encoding="utf-8")) or manifest["prefix"] != prefix:
+                raise RuntimeError("Checkpoint manifest disagrees with export")
+            names = {entry["path"] for entry in manifest["files"]}
+            if not names or not uploads.keys() <= names or len(names) != len(manifest["files"]) or len(names) != manifest["file_count"]:
+                raise RuntimeError("Inconsistent checkpoint file list")
+            for entry in manifest["files"]:
+                name = entry["path"]
+                path = local_dir / name
+                if (Path(name).name != name or name == manifest_path.name
+                        or not path.is_file() or path.stat().st_size != entry["size"]):
+                    raise RuntimeError(f"Invalid or incomplete checkpoint file: {name}")
+                if name not in uploads:
+                    uploads[name] = pool.submit(self._upload_checkpoint_file, path, prefix)
+            for name, future in uploads.items():
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception("Retrying checkpoint file %s after export", name)
+                    finish_upload(local_dir / name)
+
+        finish_upload(manifest_path)
+        logger.warning(
+            "Epoch %d checkpoint export=%.2fs remaining upload=%.2fs total=%.2fs",
+            epoch, saved - started, time.monotonic() - saved, time.monotonic() - started,
+        )
+        return str(manifest["checkpoint_sha256"])
+
     def _upload_checkpoint_dir(self, local_dir: Path, r2_prefix: str) -> str:
         if self.r2_pub.public_store is None:
             return ""
@@ -1074,13 +1145,7 @@ class SyncResidualValidator:
         files = sorted(p for p in local_dir.iterdir() if p.is_file())
 
         def _up(p: Path) -> None:
-            ct = "application/json; charset=utf-8" if p.suffix == ".json" else "application/octet-stream"
-            self.r2_pub.public_store.upload_file(  # type: ignore[union-attr]
-                p,
-                f"{prefix}/{p.name}",
-                content_type=ct,
-                cache_control="public, max-age=31536000, immutable" if p.suffix == ".safetensors" else "no-cache, must-revalidate",
-            )
+            self._upload_checkpoint_file(p, prefix)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(_up, files))
@@ -2372,19 +2437,25 @@ class SyncResidualValidator:
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
             ckpt_prefix = f"checkpoints/{self._run_id}/epoch_{epoch_id:04d}"
             ckpt_dir = self.checkpoints_dir / f"epoch_{epoch_id:04d}"
-            t_save = time.monotonic()
-            self.gpu_pool.save_checkpoint(
-                ckpt_dir,
-                tokenizer_dir=self.genesis_dir,
-                epoch=epoch_id,
-                prefix=ckpt_prefix,
-            )
-            t_upload = time.monotonic()
-            ckpt_sha = self._upload_checkpoint_dir(ckpt_dir, ckpt_prefix)
-            logger.warning(
-                "Epoch %d checkpoint save=%.2fs upload=%.2fs",
-                epoch_id, t_upload - t_save, time.monotonic() - t_upload,
-            )
+            if (
+                self._run_id == "run-0010" and self.r2_pub.public_store is not None
+                and os.environ.get("TEUTONIC_RUN10_STREAM_CHECKPOINT") == "1"
+            ):
+                ckpt_sha = self._save_streaming_checkpoint(ckpt_dir, ckpt_prefix, epoch_id)
+            else:
+                t_save = time.monotonic()
+                self.gpu_pool.save_checkpoint(
+                    ckpt_dir,
+                    tokenizer_dir=self.genesis_dir,
+                    epoch=epoch_id,
+                    prefix=ckpt_prefix,
+                )
+                t_upload = time.monotonic()
+                ckpt_sha = self._upload_checkpoint_dir(ckpt_dir, ckpt_prefix)
+                logger.warning(
+                    "Epoch %d checkpoint save=%.2fs upload=%.2fs",
+                    epoch_id, t_upload - t_save, time.monotonic() - t_upload,
+                )
             next_base_prefix = ckpt_prefix
             next_base_local = str(ckpt_dir)
             self._prune_old_local_checkpoints(keep_last=2)

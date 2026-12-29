@@ -453,6 +453,7 @@ class FP32MasterState:
         tokenizer_dir: Optional[Union[str, Path]] = None,
         state_snapshot: Optional[Mapping[str, torch.Tensor]] = None,
         head_hash: Optional[str] = None,
+        on_shard: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
         """Stream current weights as bf16 safetensors shards + config + tokenizer + checkpoint_manifest.json.
 
@@ -506,6 +507,9 @@ class FP32MasterState:
                 weight_map[name] = shard_name
             save_file(shard_tensors, str(out_path / shard_name), metadata={"format": "pt"})
             del shard_tensors
+            if on_shard is not None:
+                # save_file has closed the complete shard. Hashing below is read-only.
+                on_shard(shard_name)
 
         if num_shards > 1:
             index_obj = {
