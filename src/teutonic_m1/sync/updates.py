@@ -272,6 +272,37 @@ def load_lora_update(
     if not any_nonzero:
         raise UpdateValidationError("zero_update")
 
+    # FP32 overflow screen: BF16 values are finite but B.float() @ A.float() (times the
+    # LoRA scale) can overflow FP32, which turns the merged model nonfinite.
+    # Cheap exact bound first: |(B@A)_ij| * |scale| <= r * maxabs(B) * maxabs(A) * |scale|.
+    # Only pairs whose float64 bound reaches float32 max get an exact chunked FP32 check.
+    fp32_max = float(torch.finfo(torch.float32).max)
+    with torch.no_grad():
+        for target, a_key, b_key, r, _is_emb in plan_pairs:
+            a64 = tensors[a_key].to(torch.float64)
+            b64 = tensors[b_key].to(torch.float64)
+            ma = float(a64.abs().max().item()) if a64.numel() else 0.0
+            mb = float(b64.abs().max().item()) if b64.numel() else 0.0
+            if global_scale is not None:
+                sc = float(global_scale)
+            else:
+                sc = float(alpha) / float(r)
+            if not (math.isfinite(ma) and math.isfinite(mb) and math.isfinite(sc)):
+                raise UpdateValidationError(f"fp32_overflow:{target}")
+            bound = float(r) * mb * ma * abs(sc)
+            if math.isfinite(bound) and bound < fp32_max:
+                continue
+            a32 = tensors[a_key].float()
+            b32 = tensors[b_key].float()
+            rows = max(1, int(b32.shape[0]))
+            step = max(1, (1 << 24) // max(1, int(a32.shape[1])))
+            for start in range(0, rows, step):
+                prod = torch.matmul(b32[start : start + step], a32)
+                if sc != 1.0:
+                    prod = prod * sc
+                if not bool(torch.isfinite(prod).all()):
+                    raise UpdateValidationError(f"fp32_overflow:{target}")
+
     pair_scales: dict[str, float] = {}
     for target, _a, _b, r, _e in plan_pairs:
         if global_scale is not None:

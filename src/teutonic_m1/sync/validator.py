@@ -1113,6 +1113,35 @@ class SyncResidualValidator:
             self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
 
             dedup_valid.sort(key=lambda s: (int(s["block_number"]), int(s["extrinsic_index"]), int(s["uid"])))
+            overflow_kept: list[dict[str, Any]] = []
+            for s in dedup_valid:
+                ok_ov, reason_ov, _stats_ov = validate_sync_update(
+                    str(s["local_path"]),
+                    self.model_config,
+                    max_update_bytes=self._max_update_bytes,
+                    max_lora_rank=self._max_lora_rank,
+                    allow_teu2=False,
+                    bf16_only=True,
+                    small_params_only_for_direct_deltas=True,
+                )
+                if ok_ov:
+                    overflow_kept.append(s)
+                    continue
+                self.db.update_submission(
+                    epoch_id,
+                    int(s["block_number"]),
+                    int(s["extrinsic_index"]),
+                    status="rejected",
+                    reject_reason=str(reason_ov or "invalid_lora"),
+                    credit=0.0,
+                )
+                logger.warning(
+                    "Epoch %d uid=%d REJECTED before LOO (Run 10 overflow screen): %s",
+                    epoch_id,
+                    s["uid"],
+                    reason_ov,
+                )
+            dedup_valid = overflow_kept
             screen_reasons = loo.screen_run10_submissions(
                 [str(s["local_path"]) for s in dedup_valid],
                 [int(s["uid"]) for s in dedup_valid],
@@ -1206,6 +1235,53 @@ class SyncResidualValidator:
                     )
                 except loo.NonFiniteLooLossError as exc:
                     nonfinite_loo_exc = exc
+
+                # Backstop: if the coalition is nonfinite, drop only files that fail the
+                # overflow screen and rescore the rest, instead of zeroing the whole epoch.
+                if nonfinite_loo_exc is not None and len(active_subs) > 1:
+                    kept_bs: list[dict[str, Any]] = []
+                    dropped_bs = 0
+                    for s in active_subs:
+                        ok_bs, reason_bs, _ = validate_sync_update(
+                            str(s["local_path"]),
+                            self.model_config,
+                            max_update_bytes=self._max_update_bytes,
+                            max_lora_rank=self._max_lora_rank,
+                            allow_teu2=False,
+                            bf16_only=True,
+                            small_params_only_for_direct_deltas=True,
+                        )
+                        if ok_bs:
+                            kept_bs.append(s)
+                        else:
+                            dropped_bs += 1
+                            screened_out_map[str(int(s["uid"]))] = f"fp32_overflow_backstop:{reason_bs}"
+                            self.db.update_submission(
+                                epoch_id,
+                                int(s["block_number"]),
+                                int(s["extrinsic_index"]),
+                                status="rejected",
+                                reject_reason=str(reason_bs or "invalid_lora"),
+                                credit=0.0,
+                            )
+                            logger.warning("Epoch %d uid=%d DROPPED by merge backstop: %s", epoch_id, s["uid"], reason_bs)
+                    if dropped_bs and kept_bs:
+                        active_subs = kept_bs
+                        uids_list = [int(s["uid"]) for s in active_subs]
+                        nonfinite_loo_exc = None
+                        res10 = None
+                        try:
+                            res10 = loo.evaluate_run10_loo(
+                                [str(s["local_path"]) for s in active_subs],
+                                eval_seed,
+                                ell_A0,
+                                lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_a),
+                                uids=uids_list,
+                                seq_ids_a=seq_ids_a,
+                                seq_len=loo.RUN10_EVAL_SEQ_LEN,
+                            )
+                        except loo.NonFiniteLooLossError as exc:
+                            nonfinite_loo_exc = exc
 
                 if nonfinite_loo_exc is not None or res10 is None:
                     total_eval_s = round(time.monotonic() - t_eval_start, 2)
