@@ -207,13 +207,26 @@ def test_run9_sampled_12_miners_heterogeneous_and_audit():
         return out
 
     paths = [f"p_{i}" for i in range(n)]
-    res = bz.evaluate_run9_banzhaf(paths, seed=999, base_loss_a=base, evaluate=fake_eval, uids=list(range(100, 100 + n)))
+    # Test both a seed missing the empty set (seed=999) and a seed containing it.
+    seed_miss = 999
+    assert 0 not in bz.masks_for(n, seed_miss)
+    res = bz.evaluate_run9_banzhaf(paths, seed=seed_miss, base_loss_a=base, evaluate=fake_eval, uids=list(range(100, 100 + n)))
     assert res.audit["method"] == "sampled"
     assert len(res.audit["masks"]) == 32
     assert res.w[0] > res.w[1] > 0.0
-    # Dummy miners get at most the tiny O(1/2^(n-1)) unbiased empty-row residual (< 0.001 for n=12)
-    assert np.all(res.w[6:] < 0.001)
+    # Exact correction formula when 0 not in masks: dummy gets (L(0)-L(full))/2^(n-1) = 1.0 / 2048.
+    expected_dummy = 1.0 / float(1 << (n - 1))
+    assert np.allclose(res.mean_g[6:], expected_dummy, atol=1e-12)
+    assert np.allclose(res.s[6:], expected_dummy, atol=1e-12)
     assert float(res.w.sum()) <= 1.0 + 1e-12
+
+    seed_hit = next(s for s in range(2000) if 0 in bz.masks_for(n, s))
+    res_hit = bz.evaluate_run9_banzhaf(paths, seed=seed_hit, base_loss_a=base, evaluate=fake_eval, uids=list(range(100, 100 + n)))
+    # When 0 is in masks, L'(0)=L(full) contributes -1/(len(masks)/2) = -1/16 to dummy, plus +1/2048.
+    expected_dummy_hit = expected_dummy - 1.0 / (len(res_hit.audit["masks"]) // 2)
+    assert np.allclose(res_hit.mean_g[6:], expected_dummy_hit, atol=1e-12)
+    assert np.all(res_hit.s[6:] == 0.0)
+    assert np.all(res_hit.w[6:] == 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +324,7 @@ def _make_run9_validator(tmp_path, *, pool, carryover_db=None):
     r2_pub.publish_json.side_effect = _pub_json
 
     site_pub = Mock()
-    with patch("teutonic_m1.sync.validator.EvalPoolReader", return_value=Mock()):
+    with patch("teutonic_m1.sync.validator.EvalPoolReader", return_value=Mock()), patch("teutonic_m1.sync.validator._load_tokenizer", return_value=None):
         v = SyncResidualValidator(
             work_dir=work,
             scale="tiny",
