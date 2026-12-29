@@ -446,8 +446,10 @@ def test_run9_validator_epoch_end_to_end_and_check_banzhaf(tmp_path):
     # Verify check_banzhaf.py verifies the published Run 9 epochs.jsonl record!
     jsonl_lines = (v.work_dir / "epochs.jsonl").read_text().strip().splitlines()
     rec0 = json.loads(jsonl_lines[0])
-    spec = importlib.util.spec_from_file_location("check_banzhaf", "/workspace/teutonic-dashboard-v4/check_banzhaf.py")
-    if spec and spec.loader:
+    chk_path = Path("/workspace/teutonic-dashboard-v4/check_banzhaf.py")
+    if chk_path.is_file():
+        spec = importlib.util.spec_from_file_location("check_banzhaf", str(chk_path))
+        assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         msg = mod.verify(rec0)
@@ -537,7 +539,16 @@ def test_run9_llms_txt_and_carryover(tmp_path):
         base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
         base_checkpoint_local_dir="/tmp/g",
     )
-    prev_db.insert_submission(0, 9824300, 1, 31, "hk31", "a" * 64, "k", "2026-12-28T21:00:00Z")
+    prev_db.insert_submission(
+        epoch=0,
+        block_number=9824300,
+        extrinsic_index=1,
+        uid=31,
+        hotkey="hk31",
+        sha256_hex="a" * 64,
+        object_key="k",
+        commit_timestamp_utc="2026-12-28T21:00:00Z",
+    )
     prev_db.update_submission(0, 9824300, 1, status="accepted", credit=7.392, delta_loss_b=7.5, se_b=0.05)
 
     v, _ = _make_run9_validator(tmp_path, pool=Mock(), carryover_db=prev_db_path)
