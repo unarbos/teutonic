@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Optional
 
-from teutonic_m1.sync.banzhaf import ALL_VALID_FIRST_EPOCH, EPOCH_CREDIT_CAP, EXACT_LIMIT, FIRST_EPOCH
+from teutonic_m1.sync.banzhaf import (
+    ALL_VALID_FIRST_EPOCH,
+    EPOCH_CREDIT_CAP,
+    EXACT_LIMIT,
+    FIRST_EPOCH,
+    RUN9_GAIN_SCALE,
+    RUN9_Z,
+)
 from teutonic_m1.sync.updates import RUN8_MAX_LORA_RANK, RUN8_MAX_UPDATE_BYTES
 
 
@@ -21,6 +28,19 @@ def render_run6_llms_txt(
     burn_start_tao: float = 0.08,
     note: Optional[str] = None,
 ) -> str:
+    if run_id >= "run-0009":
+        return render_run9_llms_txt(
+            updated_utc=updated_utc,
+            current_epoch=current_epoch,
+            open_block=open_block,
+            close_block=close_block,
+            base_checkpoint_prefix=base_checkpoint_prefix,
+            run_id=run_id,
+            burn_start_block=burn_start_block,
+            burn_start_utc=burn_start_utc,
+            burn_start_tao=burn_start_tao,
+            note=note,
+        )
     max_mib = RUN8_MAX_UPDATE_BYTES // (1024 * 1024)
     lines = [
         f"# Teutonic (SN3) — Run 8: Sync LoRA-{RUN8_MAX_LORA_RANK} BF16 + Token-Level Fisher Merge + Banzhaf Payment",
@@ -123,6 +143,101 @@ def render_run6_llms_txt(
         "### Step 5 — Publish & Pay",
         f"- Immediately open `epoch + 1` (`150` blocks) and update `sync/{run_id}/latest.json` and `sync/latest.json`.",
         "- Fold `credit[k]` (at `close_block`) into the 3-hour (`900`-block) block-height decayed moving sum (`lookback = 12` half-lives = `10,800` blocks) alongside carried-over Run 7 credit and submit normalized weights on Finney (`netuid=3, mecid=0`).",
+    ]
+    if note:
+        lines.extend(["", "---", "", f"Note: {note}"])
+    return "\n".join(lines) + "\n"
+
+
+def render_run9_llms_txt(
+    *,
+    updated_utc: str,
+    current_epoch: int,
+    open_block: int,
+    close_block: int,
+    base_checkpoint_prefix: str,
+    run_id: str = "run-0009",
+    burn_start_block: int = 9818102,
+    burn_start_utc: str = "2026-12-28 01:34:36 UTC",
+    burn_start_tao: float = 0.08,
+    note: Optional[str] = None,
+) -> str:
+    max_mib = RUN8_MAX_UPDATE_BYTES // (1024 * 1024)
+    lines = [
+        f"# Teutonic (SN3) — Run 9: Sync LoRA-{RUN8_MAX_LORA_RANK} BF16 + Contribution-Weighted Banzhaf LoRA Merge",
+        "",
+        f"Updated: {updated_utc}",
+        "Network: Bittensor Finney mainnet (`netuid=3`, `mecid=0`, commitment `channel=1`)",
+        f"Live Run: `{run_id}` (Contribution-Weighted Banzhaf LoRA Merge, Epoch {current_epoch} open blocks `{open_block}..{close_block}`)",
+        "Dashboard: https://teutonic.ai/",
+        f"Latest Epoch Pointer: `https://data.teutonic.ai/sync/{run_id}/latest.json` (also mirrored at `https://data.teutonic.ai/sync/latest.json`)",
+        f"Presigned Upload Manifest: `https://data.teutonic.ai/stream/presigned/manifest.json` (mirror: `https://data.teutonic.ai/sync/{run_id}/presigned/manifest.json`)",
+        f"Epoch History (JSONL): `https://data.teutonic.ai/sync/{run_id}/epochs.jsonl`",
+        "Genesis Checkpoint (`epoch_0000`): `https://data.teutonic.ai/checkpoints/mech1/epoch_0000/checkpoint_manifest.json`",
+        "Repo: https://github.com/unarbos/teutonic (`main`)",
+        "",
+        "---",
+        "",
+        "## 1. Overview (What Changed in Run 9)",
+        "",
+        f"Run 9 returns to the original Dec 20 Mechanism-1 contribution-weighted LoRA merge design, replacing leave-one-out attribution with **paired per-sequence Split-A Banzhaf**. It starts cleanly at **Epoch 0** from the verified original genesis checkpoint (`{base_checkpoint_prefix}`) with **synchronous 150-block (~30 min) epochs**, **BF16 LoRA (rank <= {RUN8_MAX_LORA_RANK}) submissions**, and **seamless carryover of all earned credit from Runs 5-8**.",
+        "",
+        "- **No Fisher anywhere** (coalitions included), **no fitted merge weights**, **no alpha line search**, and **no standalone or statistical acceptance gate**.",
+        "- **LoRA-64 BF16 only for large matrices:** single BF16 `.safetensors` file (no TEU2, no dense large-matrix deltas). Local training is unrestricted.",
+        "- **Uniform-average coalitions on Split A:** for any nonempty subset `S` of valid miners, `L_d(S) = loss_d(base + (sum_{j in S} dW_j) / |S|)` (empty set = `base`). Every evaluated model is built as `base + FP32 weighted sum of deltas`, cast to BF16 once, matching the committed checkpoint bit-for-bit.",
+        f"- **Paired per-sequence Banzhaf + 2*SE lower bound:** `s_i = max(0, mean_d(g_{{i,d}}) - {RUN9_Z:.0f} * SE_d(g_{{i,d}}))`, `w_i = s_i / max({RUN9_GAIN_SCALE:.2f}, sum_j s_j)`.",
+        "- **Direct weight = credit:** `w_i` is used directly as **both** the epoch credit and the merge coefficient on miner `i`'s original effective delta (no second normalization; `sum_i w_i <= 1`). If every `s_i == 0`, the base is held and zero credit is awarded.",
+        "- **Dense FP32 merge without rank truncation:** weighted products `w_i * (B_i A_i * scale_i)` are accumulated directly into FP32 master weights.",
+        "- **Independent Split B for reporting only:** the actual weighted candidate is evaluated against the base on independent Split B (never using the average coalition as the checkpoint loss). Numerical validity checks remain active.",
+        "- **Anti-copycat enforcement:** commitments must reference the committer's own presigned upload slot (`object_key_not_own_slot`) and unique payload SHA-256 (`duplicate_sha256`).",
+        f"- **Floating on-chain commit burn:** channel-1 commitments (`CommitBurnConfig(3, 1)`) target ~8 commits/hr (started at `{burn_start_tao:.2f} TAO` at block `{burn_start_block}`, {burn_start_utc}; `min_burn = 0.01 TAO`, `max_burn = 1.0 TAO`, `half_life = 300` blocks, `increase_mult = 1.09`).",
+        "- **Smooth 3-hour block-height pay decay:** `900`-block half-life (`lookback = 12` half-lives = `10,800` blocks). All Runs 5-8 credit carries over seamlessly — zero retroactive wipe.",
+        "",
+        "---",
+        "",
+        "## 2. Model & Submission Format",
+        "",
+        "- **Model:** `teutonic-looped-qwen-35b` (`381` canonical tensors, `35,015,229,440` params, `bf16` safetensors).",
+        f"- **Format:** exactly one **BF16** `.safetensors` file (all tensors `BF16`, all finite, at least one nonzero). `TEU2` and non-BF16 tensors are rejected.",
+        f"- **Size cap:** `max_update_bytes = {max_mib} MiB` (`{RUN8_MAX_UPDATE_BYTES:,}` bytes).",
+        "- **Large 2D matrices (240 matrices):** LoRA pairs only (`1 <= r <= 64`; lower ranks and subsets allowed). Accepted keys: `base_model.model.<module>.lora_A.weight` + `lora_B.weight`, `<param>.lora_A` / `<param>.lora_B`, or PEFT embedding layout `lora_embedding_A` / `lora_embedding_B`. Applied as `delta = (lora_B @ lora_A) * scale` with `scale = lora_alpha / r` from metadata (default `1.0`).",
+        "- **Small parameters (141 params):** direct BF16 additive deltas allowed only for RMSNorms, `model.norm.weight`, `model.loop_adaln_norm.weight`, `model.loop_adaln_scale`, `model.loop_adaln_shift`, and `model.prelude_reinjection_gate`.",
+        "",
+        "---",
+        "",
+        "## 3. Submitting an Update",
+        "",
+        f"1. Fetch `https://data.teutonic.ai/sync/{run_id}/latest.json` and download `base_checkpoint_url` (for Epoch 0, genesis `{base_checkpoint_prefix}`).",
+        "2. Train locally from that exact base checkpoint and export a single BF16 LoRA `.safetensors` file.",
+        "3. Fetch `https://data.teutonic.ai/stream/presigned/manifest.json`, pick a fresh upload slot for your UID, and `HTTP PUT` your file.",
+        "4. Commit on-chain to Finney (`netuid=3`, `channel=1`) before `close_block` with payload:",
+        "   `m1s:1:<sha256_hex>:<object_key>`",
+        "5. At most one valid submission per hotkey per epoch is scored (latest valid commit wins).",
+        "",
+        "---",
+        "",
+        "## 4. Evaluation, Banzhaf Attribution & Merge",
+        "",
+        f"When `current_block > close_block`, the validator derives `eval_seed = sha256('teutonic:{run_id}:epoch:<epoch>:<close_block_hash>')` and samples two disjoint held-out batches from the deterministic eval pool:",
+        "- **Split A** (`64 x 2048` tokens): paired per-sequence Banzhaf coalition evaluation for all valid miners.",
+        "- **Split B** (`64 x 2048` tokens): independent reporting evaluation of the actual weighted candidate vs base.",
+        "",
+        "### Step 1 — Paired Per-Sequence Banzhaf on Split A",
+        "- For each subset `S` of valid miners, `L_d(S) = loss_d(base + (sum_{j in S} dW_j) / |S|)` for `S != empty`, and `L_d(empty) = loss_d(base)`.",
+        f"- **Exact (`n <= {EXACT_LIMIT}`):** evaluate all `2^n` subsets and compute `g_{{i,d}} = (1 / 2^(n-1)) * sum_{{S not containing i}} (L_d(S) - L_d(S u {{i}}))`.",
+        f"- **Sampled (`n > {EXACT_LIMIT}`):** use balanced complementary masks from `eval_seed` (`16` masks for `5-8` miners, `32` for `> 8`) with an exact empty-row control-variate correction:",
+        "  - Define `L'_d(empty) = L_d(full)` and `L'_d(S) = L_d(S)` otherwise.",
+        "  - Compute the balanced absent-minus-present contrast of `L'_d` over the masks, then add `(L_d(empty) - L_d(full)) / 2^(n-1)` per sequence before the 2*SE step.",
+        "",
+        "### Step 2 — Score, Weight & Direct FP32 Merge",
+        f"- `s_i = max(0, mean_d(g_{{i,d}}) - {RUN9_Z:.0f} * SE_d(g_{{i,d}}))`, where `SE_d` is the sample standard error across the `64` Split-A sequences (`ddof=1`).",
+        f"- `w_i = s_i / max({RUN9_GAIN_SCALE:.2f}, sum_j s_j)`. Total credit `sum_i w_i <= 1.0`.",
+        "- If every `s_i == 0`, hold the base checkpoint and award zero credit.",
+        "- Otherwise, build the actual weighted candidate `W_cand = W_0 + sum_i w_i * dW_i` in FP32 without rank truncation, verify finite losses on independent Split B (for reporting only) and Split A, commit `W_cand` to FP32 master weights, and publish the new checkpoint.",
+        "",
+        "### Step 3 — Audit Data & Payouts",
+        f"- `sync/{run_id}/epochs.jsonl` and `sync/{run_id}/epochs/epoch_XXXX.json` publish full audit data: `uids`, `seed`, `masks`, `empty_row_correction`, `base_loss_a`, `full_loss_a`, `per_seq_loss_a`, `per_seq_contrasts`, `miner_stats`, and `candidate_split_b`.",
+        "- Each miner's `credit = w_i` at `close_block` is folded into the 3-hour (`900`-block) block-height decay alongside Runs 5-8 carryover and submitted on Finney (`netuid=3, mecid=0`).",
     ]
     if note:
         lines.extend(["", "---", "", f"Note: {note}"])

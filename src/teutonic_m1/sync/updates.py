@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 import math
 import struct
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
 
@@ -341,7 +342,12 @@ def validate_sync_update(
     return True, None, {"format": FORMAT_LORA, "nonzero_tensors": plan["covered"]}
 
 
-_LORA_CACHE: dict[str, Any] = {"key": None, "plan": None}
+_LORA_CACHE_MAX = 32
+_LORA_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
+
+
+def clear_lora_cache() -> None:
+    _LORA_CACHE.clear()
 
 
 def _file_key(path: Union[str, Path]) -> Optional[tuple]:
@@ -355,8 +361,9 @@ def _file_key(path: Union[str, Path]) -> Optional[tuple]:
 
 def _cached_lora_plan(path: Union[str, Path], model_config: Any) -> dict[str, Any]:
     key = _file_key(path)
-    if key is not None and _LORA_CACHE["key"] == key:
-        return _LORA_CACHE["plan"]
+    if key is not None and key in _LORA_CACHE:
+        _LORA_CACHE.move_to_end(key)
+        return _LORA_CACHE[key]
     # Already validated at staging time; keep apply path permissive for replay compatibility.
     plan = load_lora_update(
         path,
@@ -366,8 +373,11 @@ def _cached_lora_plan(path: Union[str, Path], model_config: Any) -> dict[str, An
         bf16_only=False,
         small_params_only_for_direct_deltas=False,
     )
-    _LORA_CACHE["key"] = key
-    _LORA_CACHE["plan"] = plan
+    if key is not None:
+        _LORA_CACHE[key] = plan
+        _LORA_CACHE.move_to_end(key)
+        while len(_LORA_CACHE) > _LORA_CACHE_MAX:
+            _LORA_CACHE.popitem(last=False)
     return plan
 
 
@@ -427,3 +437,74 @@ def apply_update(
             max_k_per_chunk=None,
         )
     return apply_lora_to_state(path, state, model_config, alpha=float(alpha))
+
+
+def apply_merged_updates_from_fp32_base(
+    weighted_paths: Sequence[tuple[Union[str, Path], float]],
+    fp32_base: Mapping[str, torch.Tensor],
+    target_state: Mapping[str, torch.Tensor],
+    model_config: Any,
+    *,
+    alpha: float = 1.0,
+) -> int:
+    """Build target_state as (fp32_base + sum_k (alpha * w_k) * dW_k) cast once to target dtype.
+
+    Accumulates one parameter at a time in FP32 in the exact order of weighted_paths so the
+    resulting BF16 weights are bit-identical to committing each update into fp32_base and casting
+    to BF16 once (no per-miner BF16 rounding drift).
+    """
+    active = [
+        (p, float(alpha) * float(w))
+        for p, w in weighted_paths
+        if float(w) != 0.0 and float(alpha) != 0.0
+    ]
+    if not active:
+        return 0
+
+    # If any legacy TEU2 update is present, fall back to sequential FP32 accumulation on a
+    # per-parameter basis only when all updates are LoRA; otherwise apply via apply_update.
+    if any(detect_update_format(p) == FORMAT_TEU2 for p, _ in active):
+        modified = 0
+        for p, eff_scale in active:
+            modified += apply_update(p, target_state, model_config, alpha=eff_scale)
+        return modified
+
+    ops_by_target: dict[str, list[tuple[Any, ...]]] = {}
+    for p, eff_scale in active:
+        plan = _cached_lora_plan(p, model_config)
+        tensors = plan["tensors"]
+        for target, a_key, b_key, _r, is_emb in plan["pairs"]:
+            ops_by_target.setdefault(target, []).append(
+                ("pair", tensors[a_key], tensors[b_key], float(plan["pair_scales"][target]), is_emb, eff_scale)
+            )
+        for target, key in plan["additive"].items():
+            ops_by_target.setdefault(target, []).append(
+                ("add", tensors[key], eff_scale)
+            )
+
+    with torch.no_grad():
+        for target, ops in ops_by_target.items():
+            dst_w = target_state[target]
+            acc = fp32_base[target].to(device=dst_w.device, dtype=torch.float32, copy=True)
+            for op in ops:
+                if op[0] == "pair":
+                    _, a_t, b_t, pair_scale, is_emb, eff_scale = op
+                    a = a_t.to(device=dst_w.device, dtype=torch.float32)
+                    b = b_t.to(device=dst_w.device, dtype=torch.float32)
+                    delta = torch.matmul(b, a)
+                    if is_emb:
+                        delta = delta.T
+                    delta = delta * pair_scale
+                    if eff_scale != 1.0:
+                        delta = delta * eff_scale
+                    acc.add_(delta)
+                else:
+                    _, t_t, eff_scale = op
+                    delta = t_t.to(device=dst_w.device, dtype=torch.float32)
+                    if eff_scale != 1.0:
+                        delta = delta * eff_scale
+                    acc.add_(delta)
+            dst_w.copy_(acc.to(dtype=dst_w.dtype))
+            del acc
+
+    return len(ops_by_target)

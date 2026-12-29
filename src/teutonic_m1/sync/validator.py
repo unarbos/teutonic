@@ -262,6 +262,15 @@ class SyncResidualValidator:
         return str(getattr(self, "run_id", RUN_ID))
 
     @property
+    def _is_run9(self) -> bool:
+        return self._run_id >= "run-0009"
+
+    def _credit_rule(self, epoch: int) -> str:
+        if self._is_run9:
+            return banzhaf.RUN9_CREDIT_RULE
+        return banzhaf.credit_rule(epoch)
+
+    @property
     def _genesis_prefix(self) -> str:
         return str(getattr(self, "genesis_checkpoint_prefix", GENESIS_CHECKPOINT_PREFIX)).strip("/")
 
@@ -375,15 +384,34 @@ class SyncResidualValidator:
         for run in runs_list:
             if run.get("id") == run_id:
                 scoring = run.setdefault("config", {}).setdefault("scoring", {})
-                scoring.update(
-                    credit=banzhaf.CREDIT_RULE,
-                    banzhaf_from_epoch=banzhaf.FIRST_EPOCH,
-                    banzhaf_all_valid_from_epoch=banzhaf.ALL_VALID_FIRST_EPOCH,
-                    epoch_credit_cap=banzhaf.EPOCH_CREDIT_CAP,
-                    split_a_screen=False,
-                    split_b_veto=False,
-                    line_search_alphas=list(ALL_LINE_SEARCH_ALPHAS),
-                )
+                if self._is_run9:
+                    scoring.clear()
+                    scoring.update(
+                        rule="banzhaf_contribution_weighted_lora_merge",
+                        credit=banzhaf.RUN9_CREDIT_RULE,
+                        fisher=False,
+                        alpha_search=False,
+                        split_a_screen=False,
+                        split_b_veto=False,
+                        banzhaf_split="split_a",
+                        coalition_rule="uniform_average_1_over_size",
+                        banzhaf_exact_limit=banzhaf.EXACT_LIMIT,
+                        banzhaf_z=banzhaf.RUN9_Z,
+                        banzhaf_gain_scale=banzhaf.RUN9_GAIN_SCALE,
+                        empty_row_correction_above_exact_limit=True,
+                        pay_half_life_blocks=DEFAULT_PAY_HALF_LIFE_BLOCKS,
+                        pay_carryover=True,
+                    )
+                else:
+                    scoring.update(
+                        credit=banzhaf.CREDIT_RULE,
+                        banzhaf_from_epoch=banzhaf.FIRST_EPOCH,
+                        banzhaf_all_valid_from_epoch=banzhaf.ALL_VALID_FIRST_EPOCH,
+                        epoch_credit_cap=banzhaf.EPOCH_CREDIT_CAP,
+                        split_a_screen=False,
+                        split_b_veto=False,
+                        line_search_alphas=list(ALL_LINE_SEARCH_ALPHAS),
+                    )
         payload = {
             "schema_version": 1,
             "updated_at_utc": now_iso,
@@ -447,22 +475,43 @@ class SyncResidualValidator:
                 "norm_cap_ratio": None,
                 "max_update_bytes": self._max_update_bytes,
             },
-            "eval": {
-                "method": "token_fisher_gram_nnls",
-                "split_a_seqs": DEFAULT_EVAL_SEQS,
-                "split_b_seqs": DEFAULT_EVAL_SEQS,
-                "seq_len": DEFAULT_EVAL_SEQ_LEN,
-                "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
-                "split_a_screen": False,
-                "split_b_veto": False,
-                "line_search_alphas": list(ALL_LINE_SEARCH_ALPHAS),
-                "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
-                "banzhaf_from_epoch": banzhaf.FIRST_EPOCH,
-                "banzhaf_all_valid_from_epoch": banzhaf.ALL_VALID_FIRST_EPOCH,
-                "epoch_credit_cap": banzhaf.EPOCH_CREDIT_CAP,
-                "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
-                "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
-            },
+            "eval": (
+                {
+                    "method": "banzhaf_contribution_weighted_lora_merge",
+                    "split_a_seqs": DEFAULT_EVAL_SEQS,
+                    "split_b_seqs": DEFAULT_EVAL_SEQS,
+                    "seq_len": DEFAULT_EVAL_SEQ_LEN,
+                    "fisher": False,
+                    "alpha_search": False,
+                    "split_a_screen": False,
+                    "split_b_veto": False,
+                    "banzhaf_split": "split_a",
+                    "coalition_rule": "uniform_average_1_over_size",
+                    "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
+                    "banzhaf_z": banzhaf.RUN9_Z,
+                    "banzhaf_gain_scale": banzhaf.RUN9_GAIN_SCALE,
+                    "empty_row_correction_above_exact_limit": True,
+                    "credit_rule": self._credit_rule(int(current_epoch["epoch"])),
+                    "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
+                }
+                if self._is_run9
+                else {
+                    "method": "token_fisher_gram_nnls",
+                    "split_a_seqs": DEFAULT_EVAL_SEQS,
+                    "split_b_seqs": DEFAULT_EVAL_SEQS,
+                    "seq_len": DEFAULT_EVAL_SEQ_LEN,
+                    "rel_ridge": DEFAULT_FISHER_REL_RIDGE,
+                    "split_a_screen": False,
+                    "split_b_veto": False,
+                    "line_search_alphas": list(ALL_LINE_SEARCH_ALPHAS),
+                    "credit_rule": self._credit_rule(int(current_epoch["epoch"])),
+                    "banzhaf_from_epoch": banzhaf.FIRST_EPOCH,
+                    "banzhaf_all_valid_from_epoch": banzhaf.ALL_VALID_FIRST_EPOCH,
+                    "epoch_credit_cap": banzhaf.EPOCH_CREDIT_CAP,
+                    "banzhaf_exact_limit": banzhaf.EXACT_LIMIT,
+                    "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
+                }
+            ),
         }
         self.r2_pub.publish_json(self._sync_latest_key, payload)
         self.r2_pub.publish_json(SYNC_TOP_LATEST_KEY, payload)
@@ -475,10 +524,14 @@ class SyncResidualValidator:
         for ep in epochs:
             subs = self.db.list_submissions(epoch=int(ep["epoch"]))
             rec = dict(ep)
-            rec["credit_rule"] = banzhaf.credit_rule(int(ep["epoch"]))
+            rec["credit_rule"] = self._credit_rule(int(ep["epoch"]))
             audit = self.db.get_meta(f"banzhaf:{ep['epoch']}")
             if audit and ep["status"] == "published":
-                rec["banzhaf"] = json.loads(audit)
+                audit_obj = json.loads(audit)
+                rec["banzhaf"] = audit_obj
+                cand_b = audit_obj.get("candidate_split_b") if isinstance(audit_obj, dict) else None
+                if isinstance(cand_b, dict) and cand_b.get("committed") is False and cand_b.get("reason"):
+                    rec["hold_reason"] = str(cand_b["reason"])
             rec["submissions"] = [
                 {
                     k: s.get(k)
@@ -610,7 +663,7 @@ class SyncResidualValidator:
                     "latest_loss_b": latest_loss,
                     "latest_bpb_b": latest_bpb,
                     "eval_progress": dict(self._eval_status),
-                    "credit_rule": banzhaf.credit_rule(int(current_epoch["epoch"])),
+                    "credit_rule": self._credit_rule(int(current_epoch["epoch"])),
                     "pay_half_life_blocks": DEFAULT_PAY_HALF_LIFE_BLOCKS,
                 },
                 "epochs": [
@@ -946,7 +999,285 @@ class SyncResidualValidator:
         L_B = L_B0
         accepted_count = 0
 
-        if dedup_valid:
+        if dedup_valid and self._is_run9:
+            t_eval_start = time.monotonic()
+            self._eval_status = {
+                "phase": "banzhaf",
+                "epoch": epoch_id,
+                "candidates": len(dedup_valid),
+            }
+            self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+            uids_list = [int(s["uid"]) for s in dedup_valid]
+            res9 = None
+            nonfinite_exc: Optional[banzhaf.NonFiniteLossError] = None
+            try:
+                res9 = banzhaf.evaluate_run9_banzhaf(
+                    [str(s["local_path"]) for s in dedup_valid],
+                    eval_seed,
+                    ell_A0,
+                    lambda jobs, a: self.gpu_pool.eval_subsets_parallel(jobs, a, seqs_a),
+                    uids=uids_list,
+                )
+            except banzhaf.NonFiniteLossError as exc:
+                nonfinite_exc = exc
+
+            if nonfinite_exc is not None or res9 is None:
+                total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                audit = {
+                    "schema": "run9_split_a_banzhaf_v1",
+                    "method": "exact" if len(dedup_valid) <= banzhaf.EXACT_LIMIT else "sampled",
+                    "split": "split_a",
+                    "coalition_rule": "uniform_average_1_over_size",
+                    "gain_scale": float(banzhaf.RUN9_GAIN_SCALE),
+                    "z": float(banzhaf.RUN9_Z),
+                    "seed": int(eval_seed),
+                    "n_seqs": int(len(ell_A0)),
+                    "uids": uids_list,
+                    "base_loss_a": [float(x) for x in ell_A0],
+                    "status": "nonfinite_coalition_loss",
+                    "reason": str(nonfinite_exc),
+                    "failed_mask": nonfinite_exc.mask if nonfinite_exc is not None else None,
+                    "candidate_split_b": {
+                        "committed": False,
+                        "reason": "nonfinite_coalition_loss",
+                        "detail": str(nonfinite_exc),
+                        "base_mean_loss": L_B0,
+                        "candidate_mean_loss": L_B0,
+                        "delta_loss_b": 0.0,
+                        "se_b": 0.0,
+                    },
+                }
+                self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                for k, s in enumerate(dedup_valid):
+                    self.db.update_submission(
+                        epoch_id,
+                        int(s["block_number"]),
+                        int(s["extrinsic_index"]),
+                        status="discarded",
+                        reject_reason="nonfinite_coalition_loss",
+                        screen_alpha=None,
+                        screen_gain_a=None,
+                        line_alpha=0.0,
+                        loss_a_before=L_A0,
+                        loss_a_after=L_A0,
+                        loss_b_before=L_B0,
+                        loss_b_after=L_B0,
+                        delta_loss_b=0.0,
+                        se_b=0.0,
+                        credit=0.0,
+                        fisher_weight=None,
+                        fisher_share=None,
+                        banzhaf_raw=None,
+                        banzhaf_share=0.0,
+                        rank_order=k + 1,
+                        eval_seconds=total_eval_s,
+                        evaluated_at_utc=utc_now_iso(),
+                    )
+                logger.error(
+                    "Epoch %d Run 9: nonfinite Split-A coalition loss (%s); holding base, awarding zero, and advancing epoch",
+                    epoch_id,
+                    nonfinite_exc,
+                )
+            else:
+                audit = dict(res9.audit)
+                weighted_paths = [
+                    (str(s["local_path"]), float(w))
+                    for s, w in zip(dedup_valid, res9.w)
+                    if float(w) > 0.0
+                ]
+                logger.warning(
+                    "Epoch %d Run 9 Split-A Banzhaf %s (n=%d, masks=%d, sum_s=%.5f, sum_w=%.5f): %s",
+                    epoch_id,
+                    audit["method"],
+                    len(dedup_valid),
+                    len(audit["masks"]),
+                    float(res9.s.sum()),
+                    float(res9.w.sum()),
+                    ", ".join(
+                        f"uid={s['uid']}:g={mg:+.4f}/se={se:.4f}/s={si:.4f}/w={wi:.4f}"
+                        for s, mg, se, si, wi in zip(dedup_valid, res9.mean_g, res9.se_g, res9.s, res9.w)
+                    ),
+                )
+
+                order = sorted(
+                    range(len(dedup_valid)),
+                    key=lambda k: (float(res9.w[k]), float(res9.mean_g[k])),
+                    reverse=True,
+                )
+                rank_by_k = {k: r for r, k in enumerate(order, start=1)}
+
+                if not weighted_paths:
+                    total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                    audit["candidate_split_b"] = {
+                        "committed": False,
+                        "reason": "all_s_zero",
+                        "base_mean_loss": L_B0,
+                        "candidate_mean_loss": L_B0,
+                        "delta_loss_b": 0.0,
+                        "se_b": 0.0,
+                    }
+                    self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                    for k, s in enumerate(dedup_valid):
+                        self.db.update_submission(
+                            epoch_id,
+                            int(s["block_number"]),
+                            int(s["extrinsic_index"]),
+                            status="discarded",
+                            screen_alpha=None,
+                            screen_gain_a=float(res9.mean_g[k]),
+                            line_alpha=0.0,
+                            loss_a_before=L_A0,
+                            loss_a_after=L_A0,
+                            loss_b_before=L_B0,
+                            loss_b_after=L_B0,
+                            delta_loss_b=0.0,
+                            se_b=0.0,
+                            credit=0.0,
+                            fisher_weight=None,
+                            fisher_share=None,
+                            banzhaf_raw=float(res9.mean_g[k]),
+                            banzhaf_share=0.0,
+                            rank_order=rank_by_k[k],
+                            eval_seconds=total_eval_s,
+                            evaluated_at_utc=utc_now_iso(),
+                        )
+                    logger.warning("Epoch %d Run 9: all s_i == 0; holding base and awarding zero", epoch_id)
+                else:
+                    self._eval_status = {
+                        "phase": "evaluating_candidate",
+                        "epoch": epoch_id,
+                        "active": len(weighted_paths),
+                    }
+                    self._publish_dashboard(self.db.get_epoch(epoch_id), current_block, force=True)  # type: ignore[arg-type]
+
+                    # Evaluate the ACTUAL weighted candidate on independent Split B (reporting only)
+                    # and on Split A (never use average coalition as checkpoint loss).
+                    cand_b_res = self.gpu_pool.eval_merged_trials_parallel(weighted_paths, [1.0], seqs_b)[0][1]
+                    ell_B_new = np.array(cand_b_res["per_seq"], dtype=np.float64)
+                    new_lb = float(cand_b_res["mean_loss"])
+                    cand_a_res = self.gpu_pool.eval_loaded(int(cand_b_res["gpu_id"]), seqs_a)
+                    ell_A_new = np.array(cand_a_res["per_seq"], dtype=np.float64)
+                    new_la = float(cand_a_res["mean_loss"])
+
+                    candidate_valid = (
+                        math.isfinite(new_lb)
+                        and ell_B_new.shape == ell_B0.shape
+                        and bool(np.isfinite(ell_B_new).all())
+                        and math.isfinite(new_la)
+                        and ell_A_new.shape == ell_A0.shape
+                        and bool(np.isfinite(ell_A_new).all())
+                    )
+                    total_eval_s = round(time.monotonic() - t_eval_start, 2)
+
+                    if not candidate_valid:
+                        audit["candidate_split_b"] = {
+                            "committed": False,
+                            "reason": "nonfinite_candidate_loss",
+                            "base_mean_loss": L_B0,
+                            "candidate_mean_loss": None,
+                            "delta_loss_b": 0.0,
+                            "se_b": 0.0,
+                        }
+                        self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                        for k, s in enumerate(dedup_valid):
+                            self.db.update_submission(
+                                epoch_id,
+                                int(s["block_number"]),
+                                int(s["extrinsic_index"]),
+                                status="discarded",
+                                screen_alpha=None,
+                                screen_gain_a=float(res9.mean_g[k]),
+                                line_alpha=0.0,
+                                loss_a_before=L_A0,
+                                loss_a_after=L_A0,
+                                loss_b_before=L_B0,
+                                loss_b_after=L_B0,
+                                delta_loss_b=0.0,
+                                se_b=0.0,
+                                credit=0.0,
+                                fisher_weight=None,
+                                fisher_share=None,
+                                banzhaf_raw=float(res9.mean_g[k]),
+                                banzhaf_share=0.0,
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                        logger.error(
+                            "Epoch %d Run 9: nonfinite candidate loss (L_A=%r, L_B=%r); holding base and awarding zero",
+                            epoch_id,
+                            new_la,
+                            new_lb,
+                        )
+                    else:
+                        d_b = ell_B0 - ell_B_new
+                        dLB = float(np.mean(d_b))
+                        se_b = (
+                            float(np.std(d_b, ddof=1) / math.sqrt(max(1, len(d_b))))
+                            if len(d_b) > 1
+                            else 0.0
+                        )
+                        audit["candidate_split_b"] = {
+                            "committed": True,
+                            "base_mean_loss": L_B0,
+                            "candidate_mean_loss": new_lb,
+                            "delta_loss_b": dLB,
+                            "se_b": se_b,
+                            "base_per_seq_b": [float(x) for x in ell_B0],
+                            "candidate_per_seq_b": [float(x) for x in ell_B_new],
+                            "candidate_mean_loss_a": new_la,
+                        }
+                        # Save audit before mutating any worker's FP32 base.
+                        self.db.set_meta(f"banzhaf:{epoch_id}", json.dumps(audit))
+                        self.gpu_pool.commit_merged_all(weighted_paths, 1.0)
+                        L_A = new_la
+                        L_B = new_lb
+
+                        for k, s in enumerate(dedup_valid):
+                            blk = int(s["block_number"])
+                            ext = int(s["extrinsic_index"])
+                            wk = float(res9.w[k])
+                            merged = wk > 0.0
+                            accepted_count += int(merged)
+                            self.db.update_submission(
+                                epoch_id,
+                                blk,
+                                ext,
+                                status="accepted" if merged else "discarded",
+                                screen_alpha=None,
+                                screen_gain_a=float(res9.mean_g[k]),
+                                line_alpha=wk,
+                                loss_a_before=L_A0,
+                                loss_a_after=L_A,
+                                loss_b_before=L_B0,
+                                loss_b_after=L_B,
+                                delta_loss_b=dLB,
+                                se_b=se_b,
+                                credit=wk,
+                                fisher_weight=None,
+                                fisher_share=None,
+                                banzhaf_raw=float(res9.mean_g[k]),
+                                banzhaf_share=wk,
+                                rank_order=rank_by_k[k],
+                                eval_seconds=total_eval_s,
+                                evaluated_at_utc=utc_now_iso(),
+                            )
+                            if merged:
+                                logger.warning(
+                                    "Epoch %d uid=%d ACCEPTED (Run 9): mean_g=%+.5f se_g=%.5f s=%.5f w=credit=%.5f dLB=%+.5f SE_B=%.5f L_B=%.5f",
+                                    epoch_id,
+                                    s["uid"],
+                                    float(res9.mean_g[k]),
+                                    float(res9.se_g[k]),
+                                    float(res9.s[k]),
+                                    wk,
+                                    dLB,
+                                    se_b,
+                                    L_B,
+                                )
+
+        elif dedup_valid:
             t_eval_start = time.monotonic()
             self._eval_status = {
                 "phase": "split_a_measurement",
@@ -1329,7 +1660,16 @@ class SyncResidualValidator:
 
         ep_final = self.db.get_epoch(epoch_id)
         if self.r2_pub.public_store is not None and ep_final is not None:
-            self.r2_pub.publish_json(f"sync/{self._run_id}/epochs/epoch_{epoch_id:04d}.json", ep_final)
+            ep_pub = dict(ep_final)
+            ep_pub["credit_rule"] = self._credit_rule(epoch_id)
+            audit_raw = self.db.get_meta(f"banzhaf:{epoch_id}")
+            if audit_raw:
+                audit_obj = json.loads(audit_raw)
+                ep_pub["banzhaf"] = audit_obj
+                cand_b = audit_obj.get("candidate_split_b") if isinstance(audit_obj, dict) else None
+                if isinstance(cand_b, dict) and cand_b.get("committed") is False and cand_b.get("reason"):
+                    ep_pub["hold_reason"] = str(cand_b["reason"])
+            self.r2_pub.publish_json(f"sync/{self._run_id}/epochs/epoch_{epoch_id:04d}.json", ep_pub)
         self._publish_epochs_jsonl()
 
         now_block = int(self.chain.current_block())

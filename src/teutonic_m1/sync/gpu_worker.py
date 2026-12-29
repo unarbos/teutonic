@@ -18,7 +18,7 @@ from teutonic_m1.stream.master import (
 )
 from teutonic_m1.stream.scorer import PyTorchLoopedQwenEvaluator
 from teutonic_m1.stream.teu2 import clear_fast_delta_cache
-from teutonic_m1.sync.updates import apply_update
+from teutonic_m1.sync.updates import apply_merged_updates_from_fp32_base, apply_update, clear_lora_cache
 
 logger = logging.getLogger(__name__)
 
@@ -111,10 +111,13 @@ def _worker_main(
                 alpha = float(msg["alpha"])
                 seqs = msg["seqs"]
                 evaluator.sync_from_fp32(fp32_base)
-                for p, w in weighted_paths:
-                    wf = float(w)
-                    if wf != 0.0:
-                        apply_update(p, evaluator._param_map, model_cfg, alpha=alpha * wf)
+                apply_merged_updates_from_fp32_base(
+                    weighted_paths,
+                    fp32_base,
+                    evaluator._param_map,
+                    model_cfg,
+                    alpha=alpha,
+                )
                 mean_loss, per_seq, total_tok = evaluator.evaluate_sequences(seqs)
                 res_q.put(
                     {
@@ -178,6 +181,7 @@ def _worker_main(
                 )
             elif op == "save_checkpoint":
                 clear_fast_delta_cache()
+                clear_lora_cache()
                 torch.cuda.empty_cache()
                 out_dir = Path(msg["out_dir"])
                 tokenizer_dir = Path(msg["tokenizer_dir"])
@@ -208,6 +212,7 @@ def _worker_main(
                 )
             elif op == "reload_base":
                 clear_fast_delta_cache()
+                clear_lora_cache()
                 new_dir = str(msg["checkpoint_dir"])
                 del fp32_base
                 torch.cuda.empty_cache()

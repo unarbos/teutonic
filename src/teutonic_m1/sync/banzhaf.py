@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -185,3 +185,216 @@ def attribute_coalitions(
                 losses[mask] = val
 
     return _finalize(n, masks, losses, base, scope=scope, credit_cap=credit_cap)
+
+
+# ---------------------------------------------------------------------------
+# Run 9: Paired per-sequence Split-A Banzhaf contribution-weighted LoRA merge
+# ---------------------------------------------------------------------------
+
+class NonFiniteLossError(ValueError):
+    """Raised when a coalition evaluation produces NaN/Inf losses or scores."""
+
+    def __init__(self, message: str, *, mask: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.mask = mask
+
+
+RUN9_GAIN_SCALE = 0.05
+RUN9_Z = 2.0
+RUN9_CREDIT_RULE = "w_i = s_i / max(0.05, sum_j s_j), s_i = max(0, mean_d(g_{i,d}) - 2*SE_d(g_{i,d}))"
+
+
+@dataclass(frozen=True)
+class Run9BanzhafResult:
+    g: np.ndarray        # shape (n, D): per-miner per-sequence contrasts
+    mean_g: np.ndarray   # shape (n,)
+    se_g: np.ndarray     # shape (n,)
+    s: np.ndarray        # shape (n,): max(0, mean_g - z * se_g)
+    w: np.ndarray        # shape (n,): s / max(gain_scale, sum(s))
+    audit: dict
+
+
+def score_run9_banzhaf(
+    n: int,
+    masks: Sequence[int],
+    losses: Mapping[int, Sequence[float]],
+    *,
+    seed: int,
+    z: float = RUN9_Z,
+    gain_scale: float = RUN9_GAIN_SCALE,
+    uids: Optional[Sequence[int]] = None,
+) -> Run9BanzhafResult:
+    """Compute Run 9 paired per-sequence Banzhaf scores and merge weights.
+
+    - For n <= EXACT_LIMIT (4): exact enumeration over all 2^n subsets.
+    - For n > EXACT_LIMIT: balanced complementary masks with exact empty-row
+      control-variate correction:
+        L'_d(empty) = L_d(full), L'_d(S) = L_d(S) for S != empty;
+        g_{i,d} = contrast_masks(L'_d) + (L_d(empty) - L_d(full)) / 2^(n-1).
+    - s_i = max(0, mean_d(g_{i,d}) - z * SE_d(g_{i,d}))
+    - w_i = s_i / max(gain_scale, sum_j s_j)
+    """
+    if n < 1:
+        raise ValueError("Need at least one valid submission")
+    if gain_scale <= 0.0:
+        raise ValueError(f"gain_scale must be > 0, got {gain_scale}")
+    if z < 0.0:
+        raise ValueError(f"z must be >= 0, got {z}")
+
+    mask_list = [int(m) for m in masks]
+    full = (1 << n) - 1
+    required = set(mask_list) | {0, full}
+    missing = required - set(losses.keys())
+    if missing:
+        raise ValueError(f"Missing Split A losses for masks: {sorted(missing)}")
+
+    base_arr = np.asarray(losses[0], dtype=np.float64)
+    if base_arr.ndim != 1 or base_arr.size == 0:
+        raise ValueError("Invalid base Split A per-sequence losses shape")
+    if not np.isfinite(base_arr).all():
+        raise NonFiniteLossError("Nonfinite base Split A per-sequence losses", mask=0)
+    n_seqs = int(base_arr.size)
+
+    loss_vecs: dict[int, np.ndarray] = {}
+    for m in required:
+        arr = np.asarray(losses[m], dtype=np.float64)
+        if arr.shape != (n_seqs,):
+            raise ValueError(f"Invalid Split A per-sequence losses shape for mask {m}")
+        if not np.isfinite(arr).all():
+            raise NonFiniteLossError(f"Nonfinite Split A per-sequence losses for mask {m}", mask=m)
+        loss_vecs[m] = arr
+
+    full_arr = loss_vecs[full]
+    g = np.zeros((n, n_seqs), dtype=np.float64)
+
+    if n <= EXACT_LIMIT:
+        expected = list(range(1 << n))
+        if sorted(mask_list) != expected:
+            raise ValueError(f"Exact Banzhaf requires all {1 << n} masks for n={n}")
+        denom = float(1 << (n - 1))
+        for i in range(n):
+            bit = 1 << i
+            acc = np.zeros(n_seqs, dtype=np.float64)
+            for m in mask_list:
+                if not (m & bit):
+                    acc += loss_vecs[m] - loss_vecs[m | bit]
+            g[i] = acc / denom
+        empty_corr: dict = {
+            "applied": False,
+            "description": (
+                f"Exact enumeration over all {1 << n} subsets (n <= {EXACT_LIMIT}); "
+                "no empty-row sampling correction applied."
+            ),
+        }
+    else:
+        if len(mask_list) == 0 or len(mask_list) % 2 != 0:
+            raise ValueError(f"Balanced sampled masks must have even positive length, got {len(mask_list)}")
+        half = float(len(mask_list) // 2)
+        corr_scale = math.ldexp(1.0, -(n - 1))
+        empty_term = (base_arr - full_arr) * corr_scale
+        for i in range(n):
+            bit = 1 << i
+            acc = np.zeros(n_seqs, dtype=np.float64)
+            for m in mask_list:
+                vec = full_arr if m == 0 else loss_vecs[m]
+                if m & bit:
+                    acc -= vec
+                else:
+                    acc += vec
+            g[i] = (acc / half) + empty_term
+        empty_corr = {
+            "applied": True,
+            "description": (
+                "Auxiliary L'(empty)=L(full) and L'(S)=L(S) otherwise; "
+                "balanced absent-minus-present contrast of L' over masks plus "
+                "per-sequence (L(empty)-L(full))/2^(n-1) before the 2*SE step."
+            ),
+            "scale": corr_scale,
+        }
+
+    mean_g = np.mean(g, axis=1)
+    if n_seqs > 1:
+        se_g = np.std(g, axis=1, ddof=1) / math.sqrt(float(n_seqs))
+    else:
+        se_g = np.zeros(n, dtype=np.float64)
+
+    s = np.maximum(0.0, mean_g - float(z) * se_g)
+    total_s = float(np.sum(s))
+    if not (np.isfinite(g).all() and np.isfinite(s).all() and math.isfinite(total_s)):
+        raise NonFiniteLossError("Nonfinite Run 9 Banzhaf scores")
+
+    if total_s > 0.0:
+        w = s / max(float(gain_scale), total_s)
+    else:
+        w = np.zeros(n, dtype=np.float64)
+
+    if not np.isfinite(w).all():
+        raise NonFiniteLossError("Nonfinite Run 9 Banzhaf weights")
+
+    uid_list = [int(u) for u in uids] if uids is not None else list(range(n))
+    audit: dict = {
+        "schema": "run9_split_a_banzhaf_v1",
+        "method": "exact" if n <= EXACT_LIMIT else "sampled",
+        "split": "split_a",
+        "coalition_rule": "uniform_average_1_over_size",
+        "gain_scale": float(gain_scale),
+        "z": float(z),
+        "seed": int(seed),
+        "n_seqs": n_seqs,
+        "uids": uid_list,
+        "masks": [str(m) for m in mask_list],
+        "empty_row_correction": empty_corr,
+        "base_loss_a": [float(x) for x in base_arr],
+        "full_loss_a": [float(x) for x in full_arr],
+        "mean_loss_a": {str(m): float(np.mean(loss_vecs[m])) for m in sorted(loss_vecs)},
+        "per_seq_loss_a": {str(m): [float(x) for x in loss_vecs[m]] for m in sorted(loss_vecs)},
+        "per_seq_contrasts": [[float(x) for x in g[i]] for i in range(n)],
+        "miner_stats": [
+            {
+                "uid": uid_list[i],
+                "mean_g": float(mean_g[i]),
+                "se_g": float(se_g[i]),
+                "s": float(s[i]),
+                "w": float(w[i]),
+            }
+            for i in range(n)
+        ],
+    }
+    return Run9BanzhafResult(g=g, mean_g=mean_g, se_g=se_g, s=s, w=w, audit=audit)
+
+
+def evaluate_run9_banzhaf(
+    paths: Sequence[str],
+    seed: int,
+    base_loss_a: Sequence[float],
+    evaluate,
+    *,
+    z: float = RUN9_Z,
+    gain_scale: float = RUN9_GAIN_SCALE,
+    uids: Optional[Sequence[int]] = None,
+) -> Run9BanzhafResult:
+    """Evaluate Run 9 uniform-average coalitions on Split A and return Banzhaf weights."""
+    n = len(paths)
+    masks = masks_for(n, seed)
+    full = (1 << n) - 1
+    losses: dict[int, Sequence[float]] = {0: base_loss_a}
+    missing = sorted((set(masks) | {full}) - {0})
+    if missing:
+        jobs: list[list[tuple[str, float]]] = []
+        for mask in missing:
+            idxs = [i for i in range(n) if mask & (1 << i)]
+            w = 1.0 / float(len(idxs))
+            jobs.append([(str(paths[i]), w) for i in idxs])
+        values = evaluate(jobs, 1.0)
+        if len(values) != len(jobs):
+            raise ValueError("Incomplete Run 9 Banzhaf coalition trials")
+        losses.update(zip(missing, values))
+    return score_run9_banzhaf(
+        n,
+        masks,
+        losses,
+        seed=seed,
+        z=z,
+        gain_scale=gain_scale,
+        uids=uids,
+    )
