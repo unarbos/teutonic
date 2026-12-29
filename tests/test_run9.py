@@ -6,7 +6,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -211,7 +211,8 @@ def test_run9_sampled_12_miners_heterogeneous_and_audit():
     assert res.audit["method"] == "sampled"
     assert len(res.audit["masks"]) == 32
     assert res.w[0] > res.w[1] > 0.0
-    assert np.all(res.w[6:] == 0.0)
+    # Dummy miners get at most the tiny O(1/2^(n-1)) unbiased empty-row residual (< 0.001 for n=12)
+    assert np.all(res.w[6:] < 0.001)
     assert float(res.w.sum()) <= 1.0 + 1e-12
 
 
@@ -310,22 +311,23 @@ def _make_run9_validator(tmp_path, *, pool, carryover_db=None):
     r2_pub.publish_json.side_effect = _pub_json
 
     site_pub = Mock()
-    v = SyncResidualValidator(
-        work_dir=work,
-        scale="tiny",
-        genesis_dir=genesis,
-        eval_pool_dir=eval_dir,
-        chain_client=chain,
-        r2_pub=r2_pub,
-        site_pub=site_pub,
-        keypair=None,
-        run_id="run-0009",
-        genesis_checkpoint_prefix="checkpoints/mech1/epoch_0000",
-        carryover_stream_db=carryover_db,
-        submission_window_blocks=150,
-        num_gpus=2,
-        enable_live_weights=False,
-    )
+    with patch("teutonic_m1.sync.validator.EvalPoolReader", return_value=Mock()):
+        v = SyncResidualValidator(
+            work_dir=work,
+            scale="tiny",
+            genesis_dir=genesis,
+            eval_pool_dir=eval_dir,
+            chain_client=chain,
+            r2_pub=r2_pub,
+            site_pub=site_pub,
+            keypair=None,
+            run_id="run-0009",
+            genesis_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+            carryover_stream_db=carryover_db,
+            submission_window_blocks=150,
+            num_gpus=2,
+            enable_live_weights=False,
+        )
     v.gpu_pool = pool
     v.eval_pool = Mock()
     v.eval_pool.sample_batch.return_value = ([[1, 2, 3, 4]] * 128, None)
@@ -515,7 +517,13 @@ def test_run9_llms_txt_and_carryover(tmp_path):
     prev_db_path = tmp_path / "run8.db"
     prev_db = SyncStateDB(prev_db_path)
     prev_db.set_meta("run_id", "run-0008")
-    prev_db.open_epoch(0, 9824233, 9824383, "checkpoints/mech1/epoch_0000", "/tmp/g")
+    prev_db.open_epoch(
+        epoch=0,
+        open_block=9824233,
+        close_block=9824383,
+        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+        base_checkpoint_local_dir="/tmp/g",
+    )
     prev_db.insert_submission(0, 9824300, 1, 31, "hk31", "a" * 64, "k", "2026-12-28T21:00:00Z")
     prev_db.update_submission(0, 9824300, 1, status="accepted", credit=7.392, delta_loss_b=7.5, se_b=0.05)
 
