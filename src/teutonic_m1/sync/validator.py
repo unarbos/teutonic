@@ -941,7 +941,6 @@ class SyncResidualValidator:
             logger.warning("Weight submission failed: %s", exc)
 
     def _scan_and_stage_commits(self, current_epoch: dict[str, Any], current_block: int) -> None:
-        scan_started = time.monotonic()
         epoch_id = int(current_epoch["epoch"])
         open_block = int(current_epoch["open_block"])
         close_block = int(current_epoch["close_block"])
@@ -993,9 +992,12 @@ class SyncResidualValidator:
             and os.environ.get("TEUTONIC_RUN10_PREFETCH") == "1"
             and current_epoch["status"] == "open" and close_block - current_block >= 3
         ):
-            # Retain at least two blocks of slack. Never queue stale work on
-            # catch-up scans that took a long time to download the submissions.
-            deadline = scan_started + 12.0
+            # Retain at least two blocks of slack. Download plus validation of one
+            # ~800 MB file takes ~10-20 s, so a deadline counted from scan start
+            # expired before the file was staged and the prefetch was dropped.
+            # Count from staging instead; the worker runs prefetch only while idle
+            # and the queue is FIFO, so LOO jobs still see a warm cache.
+            deadline = time.monotonic() + 600.0
             for path in staged.values():
                 if time.monotonic() >= deadline:
                     break
