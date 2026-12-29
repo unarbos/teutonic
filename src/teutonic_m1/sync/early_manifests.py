@@ -246,15 +246,16 @@ class EarlyManifestPublisher:
         try:
             import json
 
-            raw = self.db.get_meta("run10_early_manifests")
-            cur = json.loads(raw) if raw else {}
-            if int(cur.get("epoch", -1)) > int(epoch):
-                return
-            if int(cur.get("epoch", -1)) < int(epoch):
-                cur = {"epoch": int(epoch)}
-            cur[field] = url
-            cur["epoch"] = int(epoch)
-            self.db.set_meta("run10_early_manifests", json.dumps(cur))
+            with self._lock:
+                raw = self.db.get_meta("run10_early_manifests")
+                cur = json.loads(raw) if raw else {}
+                if int(cur.get("epoch", -1)) > int(epoch):
+                    return
+                if int(cur.get("epoch", -1)) < int(epoch):
+                    cur = {"epoch": int(epoch)}
+                cur[field] = url
+                cur["epoch"] = int(epoch)
+                self.db.set_meta("run10_early_manifests", json.dumps(cur))
             if self.refresh_latest is not None:
                 self.refresh_latest()
         except Exception as exc:  # noqa: BLE001
