@@ -446,7 +446,7 @@ def evaluate_run10_loo(
     paths: Sequence[str],
     seed: int,
     base_loss_a: Sequence[float] | np.ndarray,
-    eval_subsets: Callable[[Sequence[tuple[int, Sequence[tuple[str, float]]]], float], Sequence[tuple[int, Mapping[str, Any]]]],
+    eval_subsets: Callable[[Sequence[Sequence[tuple[str, float]]], float], Sequence[Sequence[float]]],
     *,
     uids: Optional[Sequence[int]] = None,
     seq_ids_a: Optional[Sequence[int]] = None,
@@ -462,36 +462,33 @@ def evaluate_run10_loo(
     if base_vec.ndim != 1 or base_vec.size == 0 or not bool(np.isfinite(base_vec).all()):
         raise NonFiniteLooLossError("base Split-A loss vector is nonfinite or empty", label="base")
 
-    full_mask = (1 << n) - 1
-    jobs: list[tuple[int, list[tuple[str, float]]]] = [
-        (full_mask, [(str(p), 1.0 / n) for p in paths])
-    ]
+    jobs: list[list[tuple[str, float]]] = [[(str(p), 1.0 / n) for p in paths]]
     if n > 1:
         inv = 1.0 / (n - 1)
         for i in range(n):
-            m = full_mask ^ (1 << i)
-            jobs.append((m, [(str(paths[j]), inv) for j in range(n) if j != i]))
+            jobs.append([(str(paths[j]), inv) for j in range(n) if j != i])
 
-    results_by_mask: dict[int, np.ndarray] = {0: base_vec}
-    for mask, res in eval_subsets(jobs, 1.0):
-        vec = np.asarray(res.get("per_seq", []), dtype=np.float64)
-        mean_l = float(res.get("mean_loss", float("nan")))
-        if vec.shape != base_vec.shape or not bool(np.isfinite(vec).all()) or not math.isfinite(mean_l):
+    raw_results = list(eval_subsets(jobs, 1.0))
+    if len(raw_results) != len(jobs):
+        raise NonFiniteLooLossError(
+            f"expected {len(jobs)} LOO subset results, got {len(raw_results)}",
+            label="subset_count",
+        )
+
+    def _validate(raw: Sequence[float], label: str) -> np.ndarray:
+        vec = np.asarray(raw, dtype=np.float64)
+        if vec.shape != base_vec.shape or not bool(np.isfinite(vec).all()):
             raise NonFiniteLooLossError(
-                f"nonfinite Split-A loss for LOO mask={mask} (mean_loss={mean_l!r})",
-                label=f"mask_{mask}",
+                f"nonfinite or malformed Split-A loss for LOO {label}",
+                label=label,
             )
-        results_by_mask[int(mask)] = vec
+        return vec
 
-    if full_mask not in results_by_mask:
-        raise NonFiniteLooLossError("missing full coalition result", label="full")
-    full_vec = results_by_mask[full_mask]
-    without_vecs: list[np.ndarray] = []
-    for i in range(n):
-        m = full_mask ^ (1 << i)
-        if m not in results_by_mask:
-            raise NonFiniteLooLossError(f"missing LOO without_{i} result (mask={m})", label=f"without_{i}")
-        without_vecs.append(results_by_mask[m])
+    full_vec = _validate(raw_results[0], "full")
+    if n == 1:
+        without_vecs = [base_vec]
+    else:
+        without_vecs = [_validate(raw_results[1 + i], f"without_{i}") for i in range(n)]
 
     return score_run10_loo(
         full_vec,

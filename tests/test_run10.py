@@ -71,9 +71,8 @@ def test_run10_single_miner():
         assert alpha == 1.0
         # For N=1, only full mask (1) is evaluated; without_0 == base!
         assert len(jobs) == 1
-        assert jobs[0][0] == 1
-        assert jobs[0][1] == [("p0.safetensors", 1.0)]
-        return [(1, {"mean_loss": float(full.mean()), "per_seq": full.tolist()})]
+        assert jobs[0] == [("p0.safetensors", 1.0)]
+        return [full.tolist()]
 
     res = loo.evaluate_run10_loo(
         ["p0.safetensors"],
@@ -148,7 +147,7 @@ def test_run10_nonfinite_raises_deterministic_error():
     bad[3] = float("nan")
 
     def fake_eval(jobs, alpha):
-        return [(jobs[0][0], {"mean_loss": float("nan"), "per_seq": bad.tolist()})]
+        return [bad.tolist()]
 
     with pytest.raises(loo.NonFiniteLooLossError):
         loo.evaluate_run10_loo(["p0.safetensors"], seed=1, base_loss_a=base, eval_subsets=fake_eval, uids=[5])
@@ -404,15 +403,19 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
          patch("teutonic_m1.sync.validator._load_tokenizer", return_value=None):
         v = SyncResidualValidator(
             work_dir=tmp_path / "work",
+            scale="tiny",
             genesis_dir=gen_dir,
             eval_pool_dir=tmp_path / "pool",
             chain_client=_FakeChain(),
-            r2_publisher=_FakeR2Pub(),
+            r2_pub=_FakeR2Pub(),
+            site_pub=None,
+            keypair=None,
             run_id="run-0010",
-            scale="35b",
+            genesis_checkpoint_prefix="checkpoints/mech1/epoch_0000",
+            submission_window_blocks=150,
+            num_gpus=2,
             enable_live_weights=False,
         )
-    v.model_config = _tiny_cfg()
     v.gpu_pool = gpu_pool
     v._upload_checkpoint_dir = lambda local_dir, prefix: "deadbeef" * 8
     return v
@@ -451,18 +454,14 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
             }
 
         def eval_subsets_parallel(self, jobs, alpha, seqs_a):
-            out = []
-            for mask, _wp in jobs:
-                if mask == 3:
-                    vec = [3.85] * len(seqs_a)
-                elif mask == 2:  # without uid 10 -> higher loss (+0.08)
-                    vec = [3.93] * len(seqs_a)
-                elif mask == 1:  # without uid 20 -> higher loss (+0.02)
-                    vec = [3.87] * len(seqs_a)
-                else:
-                    raise AssertionError(f"unexpected mask {mask}")
-                out.append((mask, {"mean_loss": float(np.mean(vec)), "per_seq": vec}))
-            return out
+            assert alpha == 1.0
+            assert len(jobs) == 3
+            # jobs[0] = full (u10, u20), jobs[1] = without u10 (u20 only), jobs[2] = without u20 (u10 only)
+            return [
+                [3.85] * len(seqs_a),
+                [3.93] * len(seqs_a),
+                [3.87] * len(seqs_a),
+            ]
 
         def eval_merged_trials_parallel(self, weighted_paths, alphas, seqs_b):
             vec = [3.95] * len(seqs_b)
@@ -564,7 +563,7 @@ def test_run10_validator_nonfinite_coalition_advances_epoch(tmp_path: Path):
             }
 
         def eval_subsets_parallel(self, jobs, alpha, seqs_a):
-            return [(jobs[0][0], {"mean_loss": float("nan"), "per_seq": [float("nan")] * len(seqs_a)})]
+            return [[float("nan")] * len(seqs_a)]
 
     v = _make_run10_validator(tmp_path, _NaNGpuPool())
     ep = v.db.open_epoch(
