@@ -58,6 +58,7 @@ from teutonic_m1.stream.r2_stream import (
 STREAM_RUNS_INDEX_KEY = "stream/runs/index.json"
 from teutonic_m1.stream.teu2 import prune_decompressed_teu2_cache
 from teutonic_m1.sync import banzhaf, loo
+from teutonic_m1.sync.early_manifests import EarlyManifestPublisher
 from teutonic_m1.sync.fisher import DEFAULT_FISHER_REL_RIDGE, solve_fisher_merge
 from teutonic_m1.sync.updates import (
     RUN8_MAX_LORA_RANK,
@@ -256,6 +257,8 @@ class SyncResidualValidator:
         self._last_weights_block = 0
         self._eval_status: dict[str, Any] = {"phase": "idle"}
         self.gpu_pool: Optional[SyncGpuPool] = None
+        self._early: Optional[EarlyManifestPublisher] = None
+        self._early_latest_args: Optional[tuple[dict[str, Any], int]] = None
 
     @property
     def _run_id(self) -> str:
@@ -494,6 +497,7 @@ class SyncResidualValidator:
             logger.warning("Presigned manifest refresh failed: %s", exc)
 
     def _publish_latest_manifest(self, current_epoch: dict[str, Any], current_block: int) -> None:
+        self._early_latest_args = (current_epoch, int(current_block))
         if self.r2_pub.public_store is None:
             return
         prefix = str(current_epoch["base_checkpoint_prefix"]).strip("/")
@@ -516,6 +520,7 @@ class SyncResidualValidator:
             "presigned_manifest_url": f"{self.public_base_url}/{STREAM_PRESIGNED_MANIFEST_KEY}",
             "sync_presigned_manifest_url": f"{self.public_base_url}/{self._sync_presigned_key}",
             "epochs_jsonl_url": f"{self.public_base_url}/{self._sync_epochs_jsonl_key}",
+            **self._early_manifest_pointers(),
             "commit_prefix": "m1s:1:",
             "channel": DEFAULT_CHANNEL,
             "netuid": DEFAULT_NETUID,
@@ -591,6 +596,74 @@ class SyncResidualValidator:
         }
         self.r2_pub.publish_json(self._sync_latest_key, payload)
         self.r2_pub.publish_json(SYNC_TOP_LATEST_KEY, payload)
+
+    def _early_manifest_pointers(self) -> dict[str, Any]:
+        if not self._is_run10 or getattr(self, "db", None) is None:
+            return {}
+        try:
+            raw = self.db.get_meta("run10_early_manifests")
+            cur = json.loads(raw) if raw else {}
+        except Exception:
+            cur = {}
+        if not isinstance(cur, dict) or "epoch" not in cur:
+            return {}
+        out: dict[str, Any] = {"early_manifests_epoch": int(cur["epoch"])}
+        for field in ("provisional_manifest_url", "weights_manifest_url"):
+            if cur.get(field):
+                out[field] = str(cur[field])
+        return out
+
+    def _early_publisher(self) -> EarlyManifestPublisher:
+        pub = getattr(self, "_early", None)
+        if pub is None:
+            pub = EarlyManifestPublisher(
+                run_id=self._run_id,
+                work_dir=self.work_dir,
+                r2_pub=self.r2_pub,
+                db=self.db,
+                refresh_latest=self._refresh_latest_for_early,
+            )
+            self._early = pub
+        return pub
+
+    def _refresh_latest_for_early(self) -> None:
+        args = getattr(self, "_early_latest_args", None)
+        if args is None:
+            return
+        try:
+            ep = self.db.get_latest_epoch() or args[0]
+            self._publish_latest_manifest(ep, int(args[1]))
+        except Exception as exc:
+            logger.warning("latest.json refresh for early manifests failed (continuing): %s", exc)
+
+    def _early_weights(
+        self,
+        epoch_id: int,
+        close_block: int,
+        ep: Mapping[str, Any],
+        active_subs: Sequence[Mapping[str, Any]],
+        weights: Optional[Sequence[float]],
+        hold_reason: Optional[str],
+    ) -> None:
+        """Publish epoch_XXXX_weights.json in the background right after LOO. Never raises."""
+        try:
+            wmap: dict[tuple[int, int], float] = {}
+            if weights is not None:
+                for sub, w in zip(active_subs, weights):
+                    wmap[(int(sub["block_number"]), int(sub["extrinsic_index"]))] = float(w)
+            else:
+                for sub in active_subs:
+                    wmap[(int(sub["block_number"]), int(sub["extrinsic_index"]))] = 0.0
+            self._early_publisher().publish_weights(
+                epoch=epoch_id,
+                close_block=close_block,
+                base_checkpoint_prefix=str(ep["base_checkpoint_prefix"]),
+                all_subs=self.db.list_submissions(epoch=epoch_id),
+                weights_by_key=wmap,
+                hold_reason=hold_reason,
+            )
+        except Exception as exc:
+            logger.warning("Epoch %d weights manifest not started (continuing): %s", epoch_id, exc)
 
     def _publish_epochs_jsonl(self) -> None:
         if self.r2_pub.public_store is None:
@@ -1103,6 +1176,26 @@ class SyncResidualValidator:
         L_B = L_B0
         accepted_count = 0
 
+        if self._is_run10 and not dedup_valid:
+            try:
+                early = self._early_publisher()
+                early.start_provisional(
+                    epoch=epoch_id,
+                    close_block=close_block,
+                    base_checkpoint_prefix=str(ep["base_checkpoint_prefix"]),
+                    valid_subs=[],
+                )
+                early.publish_weights(
+                    epoch=epoch_id,
+                    close_block=close_block,
+                    base_checkpoint_prefix=str(ep["base_checkpoint_prefix"]),
+                    all_subs=self.db.list_submissions(epoch=epoch_id),
+                    weights_by_key={},
+                    hold_reason="no_valid_submissions",
+                )
+            except Exception as exc:
+                logger.warning("Epoch %d early manifests not started (continuing): %s", epoch_id, exc)
+
         if dedup_valid and self._is_run10:
             t_eval_start = time.monotonic()
             shard_all = os.environ.get("TEUTONIC_RUN10_SHARD_EVAL") == "1"
@@ -1183,6 +1276,18 @@ class SyncResidualValidator:
                 else:
                     active_subs.append(s)
 
+            # Close is final (scanned through close_block) and the batch is validated and screened:
+            # copy the valid files to public storage and publish the provisional 1/N manifest in the background.
+            try:
+                self._early_publisher().start_provisional(
+                    epoch=epoch_id,
+                    close_block=close_block,
+                    base_checkpoint_prefix=str(ep["base_checkpoint_prefix"]),
+                    valid_subs=active_subs,
+                )
+            except Exception as exc:
+                logger.warning("Epoch %d provisional manifest not started (continuing): %s", epoch_id, exc)
+
             if not active_subs:
                 total_eval_s = round(time.monotonic() - t_eval_start, 2)
                 audit = {
@@ -1214,6 +1319,7 @@ class SyncResidualValidator:
                 }
                 self._set_loo_meta(epoch_id, audit)
                 logger.warning("Epoch %d Run 10: all %d submissions screened out; holding base", epoch_id, len(dedup_valid))
+                self._early_weights(epoch_id, close_block, ep, [], None, "all_screened_out")
             else:
                 self._eval_status = {
                     "phase": "loo_eval",
@@ -1408,6 +1514,7 @@ class SyncResidualValidator:
                         epoch_id,
                         nonfinite_loo_exc,
                     )
+                    self._early_weights(epoch_id, close_block, ep, active_subs, None, "nonfinite_coalition_loss")
                 else:
                     audit = dict(res10.audit)
                     audit["split_b_n_seqs"] = int(len(ell_B0))
@@ -1479,6 +1586,7 @@ class SyncResidualValidator:
                                 evaluated_at_utc=utc_now_iso(),
                             )
                         logger.warning("Epoch %d Run 10: all s_i == 0; holding base and awarding zero", epoch_id)
+                        self._early_weights(epoch_id, close_block, ep, active_subs, None, "all_s_zero")
                     else:
                         self._eval_status = {
                             "phase": "evaluating_candidate",
@@ -1489,6 +1597,10 @@ class SyncResidualValidator:
 
                         # Evaluate the ACTUAL weighted candidate on independent Split B (reporting only)
                         # and on Split A (never use average coalition as checkpoint loss).
+                        # LOO is done: publish final w_i now, before the candidate eval and checkpoint.
+                        self._early_weights(
+                            epoch_id, close_block, ep, active_subs, [float(x) for x in res10.w], None
+                        )
                         t_candidate = time.monotonic()
                         if shard_candidate:
                             candidate = self.gpu_pool.eval_candidate_parallel(weighted_paths, seqs_a, seqs_b)
@@ -1553,6 +1665,10 @@ class SyncResidualValidator:
                                     eval_seconds=total_eval_s,
                                     evaluated_at_utc=utc_now_iso(),
                                 )
+                            try:
+                                self._early_publisher().mark_hold(epoch_id, "nonfinite_candidate_loss")
+                            except Exception as exc:
+                                logger.warning("Epoch %d weights hold update failed (continuing): %s", epoch_id, exc)
                             logger.error(
                                 "Epoch %d Run 10: nonfinite candidate loss (L_A=%r, L_B=%r); holding base and awarding zero",
                                 epoch_id,
