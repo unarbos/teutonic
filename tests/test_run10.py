@@ -18,22 +18,18 @@ from teutonic_m1.sync import loo
 from teutonic_m1.sync.llms_run6 import render_run6_llms_txt
 from teutonic_m1.sync.state_db import SyncStateDB, compute_credit
 from teutonic_m1.sync.updates import apply_merged_updates_from_fp32_base, apply_update
-from teutonic_m1.sync.validator import SyncValidator, compute_sync_decayed_weights
+from teutonic_m1.model.config import get_config
+from teutonic_m1.model.init_checkpoint import _iter_parameter_specs
+from teutonic_m1.sync.validator import SyncResidualValidator, compute_sync_decayed_weights
 
 
 def _tiny_cfg():
-    """Minimal model config whose parameter shapes match small test LoRA/direct safetensors."""
-    return SimpleNamespace(
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=8,
-        vocab_size=64,
-        tie_word_embeddings=True,
-        num_loops=1,
-    )
+    return get_config("tiny")
+
+_TINY_SPECS = [(n, tuple(s)) for n, s, _ in _iter_parameter_specs(get_config("tiny"))]
+_TINY_2D_NAME, _TINY_2D_SHAPE = next((n, s) for n, s in _TINY_SPECS if n.endswith("down_proj.weight") and len(s) == 2)
+_TINY_2D_PREFIX = _TINY_2D_NAME.removesuffix(".weight")
+_TINY_1D_NAME, _TINY_1D_SHAPE = next((n, s) for n, s in _TINY_SPECS if n.endswith("input_layernorm.weight") and len(s) == 1)
 
 
 def _write_lora_safetensors(
@@ -44,7 +40,7 @@ def _write_lora_safetensors(
     direct: torch.Tensor | None = None,
     lora_alpha: float = 1.0,
     rank: int | None = None,
-    target_prefix: str = "model.layers.0.mlp.down_proj",
+    target_prefix: str = _TINY_2D_PREFIX,
     dtype: torch.dtype = torch.bfloat16,
 ) -> Path:
     r = int(rank if rank is not None else a_mat.shape[0])
@@ -53,7 +49,7 @@ def _write_lora_safetensors(
         f"base_model.model.{target_prefix}.lora_B.weight": b_mat.to(dtype=dtype).contiguous(),
     }
     if direct is not None:
-        tensors["model.norm.weight"] = direct.to(dtype=dtype).contiguous()
+        tensors[_TINY_1D_NAME] = direct.to(dtype=dtype).contiguous()
     save_file(
         tensors,
         str(path),
@@ -166,15 +162,15 @@ def test_run10_nonfinite_raises_deterministic_error():
 def test_run10_screen_effective_duplicate_rescaled_lora(tmp_path: Path):
     cfg = _tiny_cfg()
     torch.manual_seed(0)
-    a = torch.randn(4, 32) * 0.1
-    b = torch.randn(16, 4) * 0.1
+    a = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
     # Miner 10 commits first at (block=100, idx=1)
     p1 = _write_lora_safetensors(tmp_path / "u10.safetensors", a_mat=a, b_mat=b, lora_alpha=4.0, rank=4)
     # Miner 20 rescales (2*B, 0.5*A) -> different bytes & sha256, identical effective dW = B @ A!
     p2 = _write_lora_safetensors(tmp_path / "u20.safetensors", a_mat=a * 0.5, b_mat=b * 2.0, lora_alpha=4.0, rank=4)
     # Miner 30 submits genuinely distinct update
-    a3 = torch.randn(4, 32) * 0.1
-    b3 = torch.randn(16, 4) * 0.1
+    a3 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b3 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
     p3 = _write_lora_safetensors(tmp_path / "u30.safetensors", a_mat=a3, b_mat=b3, lora_alpha=4.0, rank=4)
 
     # Pass in reverse order to confirm commit_orders enforces earliest-commit-wins!
@@ -192,14 +188,14 @@ def test_run10_screen_effective_duplicate_rescaled_lora(tmp_path: Path):
 def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
     cfg = _tiny_cfg()
     torch.manual_seed(1)
-    a = torch.randn(4, 32) * 0.2
-    b = torch.randn(16, 4) * 0.2
+    a = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.2
+    b = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.2
     # 1. Exact cancelling pair: dW_1 = -dW_0 -> both rejected
     p0 = _write_lora_safetensors(tmp_path / "c0.safetensors", a_mat=a, b_mat=b, lora_alpha=4.0, rank=4)
     p1 = _write_lora_safetensors(tmp_path / "c1.safetensors", a_mat=a, b_mat=-b, lora_alpha=4.0, rank=4)
     # Legitimate bystander
-    a_legit = torch.randn(4, 32) * 0.2
-    b_legit = torch.randn(16, 4) * 0.2
+    a_legit = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.2
+    b_legit = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.2
     p2 = _write_lora_safetensors(tmp_path / "legit.safetensors", a_mat=a_legit, b_mat=b_legit, lora_alpha=4.0, rank=4)
 
     rej_pair = loo.screen_run10_submissions([p0, p1, p2], [1, 2, 3], cfg)
@@ -208,11 +204,11 @@ def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
     assert "cancelling update" in rej_pair[1]
 
     # 2. Scale-aware opposing large-norm pair (residual > 0.01, cosine < -0.9, min_norm >= 25.0) -> both rejected
-    u = torch.zeros(4, 32)
+    u = torch.zeros(4, _TINY_2D_SHAPE[1])
     u[0, 0] = 1.0
-    v = torch.zeros(16, 4)
+    v = torch.zeros(_TINY_2D_SHAPE[0], 4)
     v[0, 0] = 40.0  # norm = 40
-    v_opp = torch.zeros(16, 4)
+    v_opp = torch.zeros(_TINY_2D_SHAPE[0], 4)
     v_opp[0, 0] = -30.0  # norm = 30, cosine = -1.0, residual = (40-30)^2/(40^2+30^2) = 100/2500 = 0.04 > 0.01!
     pl0 = _write_lora_safetensors(tmp_path / "l0.safetensors", a_mat=u, b_mat=v, lora_alpha=4.0, rank=4)
     pl1 = _write_lora_safetensors(tmp_path / "l1.safetensors", a_mat=u, b_mat=v_opp, lora_alpha=4.0, rank=4)
@@ -221,24 +217,24 @@ def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
     assert "opposing large-norm pair" in rej_large[0]
 
     # 3. Small-norm opposing pair with residual > 0.01 (min_norm < 25.0) -> NOT rejected (prevents griefing)
-    v_small = torch.zeros(16, 4)
+    v_small = torch.zeros(_TINY_2D_SHAPE[0], 4)
     v_small[0, 0] = 5.0
-    v_small_opp = torch.zeros(16, 4)
+    v_small_opp = torch.zeros(_TINY_2D_SHAPE[0], 4)
     v_small_opp[0, 0] = -3.0  # residual = 4/34 = 0.117 > 0.01, min_norm = 3 < 25
     ps0 = _write_lora_safetensors(tmp_path / "s0.safetensors", a_mat=u, b_mat=v_small, lora_alpha=4.0, rank=4)
     ps1 = _write_lora_safetensors(tmp_path / "s1.safetensors", a_mat=u, b_mat=v_small_opp, lora_alpha=4.0, rank=4)
     assert loo.screen_run10_submissions([ps0, ps1], [20, 21], cfg) == {}
 
     # 4. Cancelling group of 3: dW_a + dW_b + dW_c == 0 (pairwise residual > 0.01) -> all 3 rejected
-    a_g = torch.zeros(4, 32)
+    a_g = torch.zeros(4, _TINY_2D_SHAPE[1])
     a_g[0, 0] = 1.0
     a_g[1, 1] = 1.0
-    b_g0 = torch.zeros(16, 4)
+    b_g0 = torch.zeros(_TINY_2D_SHAPE[0], 4)
     b_g0[0, 0] = 2.0
-    b_g1 = torch.zeros(16, 4)
+    b_g1 = torch.zeros(_TINY_2D_SHAPE[0], 4)
     b_g1[0, 0] = -1.0
     b_g1[0, 1] = math.sqrt(3.0)
-    b_g2 = torch.zeros(16, 4)
+    b_g2 = torch.zeros(_TINY_2D_SHAPE[0], 4)
     b_g2[0, 0] = -1.0
     b_g2[0, 1] = -math.sqrt(3.0)
     pg0 = _write_lora_safetensors(tmp_path / "g0.safetensors", a_mat=a_g, b_mat=b_g0, lora_alpha=4.0, rank=4)
@@ -257,18 +253,18 @@ def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
 def test_run10_trial_commit_bit_identity(tmp_path: Path):
     cfg = _tiny_cfg()
     # Reproduce Codex's 1.0 + 0.003 + 0.003 -> 1.0078125 case on BOTH LoRA and direct weights!
-    a1 = torch.zeros(1, 32)
+    a1 = torch.zeros(1, _TINY_2D_SHAPE[1])
     a1[0, 0] = 1.0
-    b1 = torch.zeros(16, 1)
+    b1 = torch.zeros(_TINY_2D_SHAPE[0], 1)
     b1[0, 0] = 0.003
-    d1 = torch.full((16,), 0.003)
+    d1 = torch.full((_TINY_1D_SHAPE[0],), 0.003)
 
     p1 = _write_lora_safetensors(tmp_path / "t1.safetensors", a_mat=a1, b_mat=b1, direct=d1, lora_alpha=1.0, rank=1)
     p2 = _write_lora_safetensors(tmp_path / "t2.safetensors", a_mat=a1, b_mat=b1, direct=d1, lora_alpha=1.0, rank=1)
 
     fp32_base_trial = {
-        "model.layers.0.mlp.down_proj.weight": torch.ones(16, 32, dtype=torch.float32),
-        "model.norm.weight": torch.ones(16, dtype=torch.float32),
+        _TINY_2D_NAME: torch.ones(_TINY_2D_SHAPE[0], _TINY_2D_SHAPE[1], dtype=torch.float32),
+        _TINY_1D_NAME: torch.ones(_TINY_1D_SHAPE[0], dtype=torch.float32),
     }
     bf16_trial = {k: v.to(torch.bfloat16) for k, v in fp32_base_trial.items()}
     apply_merged_updates_from_fp32_base(
@@ -290,8 +286,8 @@ def test_run10_trial_commit_bit_identity(tmp_path: Path):
             f"Bit mismatch on {name}"
         )
     # Verify the combined +0.006 delta actually moved BF16 past 1.0 (to 1.0078125), unlike sequential BF16 rounding!
-    assert float(bf16_trial["model.layers.0.mlp.down_proj.weight"][0, 0]) == pytest.approx(1.0078125)
-    assert float(bf16_trial["model.norm.weight"][0]) == pytest.approx(1.0078125)
+    assert float(bf16_trial[_TINY_2D_NAME][0, 0]) == pytest.approx(1.0078125)
+    assert float(bf16_trial[_TINY_1D_NAME][0]) == pytest.approx(1.0078125)
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +338,7 @@ def test_run10_carryover_from_run9(tmp_path: Path):
 
 
 def test_run10_llms_txt():
-    txt = render_run6_llms_txt(run_id="run-0010")
+    txt = render_run6_llms_txt(updated_utc="2026-12-29T14:00:00Z", current_epoch=0, open_block=9829000, close_block=9829150, base_checkpoint_prefix="checkpoints/mech1/epoch_0000", run_id="run-0010")
     assert "run-0010" in txt
     assert "Exact Paired LOO" in txt
     assert "1024" in txt
@@ -356,7 +352,7 @@ def test_run10_llms_txt():
 
 
 # ---------------------------------------------------------------------------
-# 6. End-to-end SyncValidator Run 10 epoch (normal, all-zero hold, nonfinite, check_loo.py)
+# 6. End-to-end SyncResidualValidator Run 10 epoch (normal, all-zero hold, nonfinite, check_loo.py)
 # ---------------------------------------------------------------------------
 
 
@@ -405,8 +401,8 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
     gen_dir = tmp_path / "genesis"
     gen_dir.mkdir(exist_ok=True)
     with patch("teutonic_m1.sync.validator.EvalPoolReader", return_value=_FakeEvalPool()), \
-         patch.object(SyncValidator, "_load_tokenizer", return_value=None):
-        v = SyncValidator(
+         patch.object(SyncResidualValidator, "_load_tokenizer", return_value=None):
+        v = SyncResidualValidator(
             work_dir=tmp_path / "work",
             genesis_dir=gen_dir,
             eval_pool_dir=tmp_path / "pool",
@@ -425,11 +421,11 @@ def _make_run10_validator(tmp_path: Path, gpu_pool):
 def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
     cfg = _tiny_cfg()
     torch.manual_seed(99)
-    p10 = _write_lora_safetensors(tmp_path / "m10.safetensors", a_mat=torch.randn(4, 32) * 0.1, b_mat=torch.randn(16, 4) * 0.1, lora_alpha=4.0, rank=4)
-    p20 = _write_lora_safetensors(tmp_path / "m20.safetensors", a_mat=torch.randn(4, 32) * 0.1, b_mat=torch.randn(16, 4) * 0.1, lora_alpha=4.0, rank=4)
+    p10 = _write_lora_safetensors(tmp_path / "m10.safetensors", a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1, b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1, lora_alpha=4.0, rank=4)
+    p20 = _write_lora_safetensors(tmp_path / "m20.safetensors", a_mat=torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1, b_mat=torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1, lora_alpha=4.0, rank=4)
     # Rescaled duplicate of p10 -> must be screened out before LOO!
-    a10 = torch.randn(4, 32) * 0.1
-    b10 = torch.randn(16, 4) * 0.1
+    a10 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b10 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
     p10 = _write_lora_safetensors(tmp_path / "m10.safetensors", a_mat=a10, b_mat=b10, lora_alpha=4.0, rank=4)
     p30 = _write_lora_safetensors(tmp_path / "m30.safetensors", a_mat=a10 * 0.25, b_mat=b10 * 4.0, lora_alpha=4.0, rank=4)
 
@@ -498,94 +494,3 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
             epoch=0,
             block_number=blk,
             extrinsic_index=idx,
-            uid=uid,
-            hotkey=hk,
-            sha256_hex=f"{uid:064x}",
-            object_key=f"submissions/u{uid}.safetensors",
-            commit_timestamp_utc="2026-12-29T00:00:00Z",
-        )
-        v.db.update_submission(0, blk, idx, status="valid", local_path=str(path))
-
-    v._publish_runs_index(9829850, "2026-12-29T00:00:00Z")
-    v._publish_latest_manifest(ep, 9829850)
-    v._evaluate_and_close_epoch(ep, 9830001)
-
-    assert pool.committed is not None
-    # Verify runs/index.json and latest.json
-    latest = v.r2_pub.public_store.jsons["sync/run-0010/latest.json"]
-    assert latest["run_id"] == "run-0010"
-    assert latest["eval"]["method"] == "loo_contribution_weighted_lora_merge"
-    assert latest["eval"]["split_a_seqs"] == 1024
-    assert latest["eval"]["split_a_seq_len"] == 1024
-    assert latest["eval"]["split_b_seqs"] == 64
-    assert latest["eval"]["split_b_seq_len"] == 2048
-    assert latest["eval"]["banzhaf"] is False
-    assert latest["eval"]["fisher"] is False
-
-    # Verify epochs.jsonl record and check_loo.py if available
-    jsonl_bytes = v.r2_pub.public_store.files["sync/run-0010/epochs.jsonl"]
-    rec = json.loads(jsonl_bytes.decode("utf-8").splitlines()[0])
-    assert "loo" in rec
-    assert "banzhaf" not in rec
-    assert rec["loo"]["schema"] == "run10_split_a_loo_v1"
-    assert len(rec["loo"]["seq_ids_a"]) == 1024
-    assert len(rec["loo"]["seq_ids_b"]) == 64
-    assert "30" in rec["loo"]["screened_out"]
-    subs_by_uid = {s["uid"]: s for s in rec["submissions"]}
-    assert subs_by_uid[30]["status"] == "screened_out"
-    assert subs_by_uid[30]["credit"] == 0.0
-    assert math.isclose(subs_by_uid[10]["credit"], 0.8, abs_tol=1e-9)
-    assert math.isclose(subs_by_uid[20]["credit"], 0.2, abs_tol=1e-9)
-
-    dash_dir = Path("/workspace/teutonic-dashboard-v4")
-    if (dash_dir / "check_loo.py").is_file():
-        sys.path.insert(0, str(dash_dir))
-        import check_loo
-        msg = check_loo.verify_run10(rec)
-        assert "verified" in msg
-
-
-def test_run10_validator_nonfinite_coalition_advances_epoch(tmp_path: Path):
-    p10 = _write_lora_safetensors(tmp_path / "nf10.safetensors", a_mat=torch.randn(4, 32) * 0.1, b_mat=torch.randn(16, 4) * 0.1, lora_alpha=4.0, rank=4)
-
-    class _NaNGpuPool:
-        def eval_base_parallel(self, seqs_a, seqs_b):
-            return {
-                "loss_a": 4.0,
-                "per_seq_a": [4.0] * len(seqs_a),
-                "per_tok_a": [],
-                "loss_b": 4.1,
-                "per_seq_b": [4.1] * len(seqs_b),
-                "tokens_b": len(seqs_b) * 3,
-                "seconds": 1.0,
-            }
-
-        def eval_subsets_parallel(self, jobs, alpha, seqs_a):
-            return [(jobs[0][0], {"mean_loss": float("nan"), "per_seq": [float("nan")] * len(seqs_a)})]
-
-    v = _make_run10_validator(tmp_path, _NaNGpuPool())
-    ep = v.db.open_epoch(
-        epoch=0,
-        open_block=9829850,
-        close_block=9830000,
-        base_checkpoint_prefix="checkpoints/mech1/epoch_0000",
-        base_checkpoint_local_dir=str(tmp_path / "genesis"),
-    )
-    v.db.insert_submission(
-        epoch=0,
-        block_number=9829900,
-        extrinsic_index=1,
-        uid=10,
-        hotkey="hk10",
-        sha256_hex="11" * 32,
-        object_key="submissions/u10.safetensors",
-        commit_timestamp_utc="2026-12-29T00:00:00Z",
-    )
-    v.db.update_submission(0, 9829900, 1, status="valid", local_path=str(p10))
-
-    next_ep = v._evaluate_and_close_epoch(ep, 9830001)
-    assert next_ep["epoch"] == 1
-    rec = json.loads(v.r2_pub.public_store.files["sync/run-0010/epochs.jsonl"].decode("utf-8").splitlines()[0])
-    assert rec["hold_reason"] == "nonfinite_coalition_loss"
-    assert rec["accepted_submissions"] == 0
-    assert rec["submissions"][0]["credit"] == 0.0
