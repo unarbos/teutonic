@@ -491,6 +491,20 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path):
         (30, "hk30", 9829920, 1, p30),
     ]:
         v.db.insert_submission(
-            epoch=0,
-            block_number=blk,
-            extrinsic_index=idx,
+        epoch=0,
+        block_number=9829900,
+        extrinsic_index=1,
+        uid=10,
+        hotkey="hk10",
+        sha256_hex="11" * 32,
+        object_key="submissions/u10.safetensors",
+        commit_timestamp_utc="2026-12-29T00:00:00Z",
+    )
+    v.db.update_submission(0, 9829900, 1, status="valid", local_path=str(p10))
+
+    next_ep = v._evaluate_and_close_epoch(ep, 9830001)
+    assert next_ep["epoch"] == 1
+    rec = json.loads(v.r2_pub.public_store.files["sync/run-0010/epochs.jsonl"].decode("utf-8").splitlines()[0])
+    assert rec["hold_reason"] == "nonfinite_coalition_loss"
+    assert rec["accepted_submissions"] == 0
+    assert rec["submissions"][0]["credit"] == 0.0
