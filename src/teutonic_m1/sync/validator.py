@@ -1652,13 +1652,17 @@ class SyncResidualValidator:
                             and bool(np.isfinite(ell_A_new).all())
                         )
                         total_eval_s = round(time.monotonic() - t_eval_start, 2)
+                        # Commit gate: hold the base unless the weighted candidate lowers Split-B loss.
+                        candidate_hold = None if candidate_valid else "nonfinite_candidate_loss"
+                        if candidate_valid and not new_lb < L_B0:
+                            candidate_hold = "candidate_regressed_split_b"
 
-                        if not candidate_valid:
+                        if candidate_hold is not None:
                             audit["candidate_split_b"] = {
                                 "committed": False,
-                                "reason": "nonfinite_candidate_loss",
+                                "reason": candidate_hold,
                                 "base_mean_loss": L_B0,
-                                "candidate_mean_loss": None,
+                                "candidate_mean_loss": new_lb if candidate_valid else None,
                                 "delta_loss_b": 0.0,
                                 "se_b": 0.0,
                             }
@@ -1688,14 +1692,16 @@ class SyncResidualValidator:
                                     evaluated_at_utc=utc_now_iso(),
                                 )
                             try:
-                                self._early_publisher().mark_hold(epoch_id, "nonfinite_candidate_loss")
+                                self._early_publisher().mark_hold(epoch_id, candidate_hold)
                             except Exception as exc:
                                 logger.warning("Epoch %d weights hold update failed (continuing): %s", epoch_id, exc)
                             logger.error(
-                                "Epoch %d Run 10: nonfinite candidate loss (L_A=%r, L_B=%r); holding base and awarding zero",
+                                "Epoch %d Run 10: %s (L_A=%r, L_B=%r, base L_B=%r); holding base and awarding zero",
                                 epoch_id,
+                                candidate_hold,
                                 new_la,
                                 new_lb,
+                                L_B0,
                             )
                         else:
                             d_b = ell_B0 - ell_B_new
