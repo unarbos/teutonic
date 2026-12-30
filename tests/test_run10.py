@@ -185,6 +185,28 @@ def test_run10_screen_effective_duplicate_rescaled_lora(tmp_path: Path):
     assert "uid=10" in rejected[0]
 
 
+def test_run10_screen_scaled_copy_is_duplicate(tmp_path: Path):
+    cfg = _tiny_cfg()
+    torch.manual_seed(3)
+    a = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
+    p1 = _write_lora_safetensors(tmp_path / "s10.safetensors", a_mat=a, b_mat=b, lora_alpha=4.0, rank=4)
+    # 0.93x and 0.5x copies of the same dW: far apart in L2, identical direction.
+    p2 = _write_lora_safetensors(tmp_path / "s20.safetensors", a_mat=a, b_mat=b * 0.93, lora_alpha=4.0, rank=4)
+    p3 = _write_lora_safetensors(tmp_path / "s30.safetensors", a_mat=a * 0.5, b_mat=b, lora_alpha=4.0, rank=4)
+    a4 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b4 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
+    p4 = _write_lora_safetensors(tmp_path / "s40.safetensors", a_mat=a4, b_mat=b4, lora_alpha=4.0, rank=4)
+    rejected = loo.screen_run10_submissions(
+        [p3, p2, p1, p4],
+        [30, 20, 10, 40],
+        cfg,
+        commit_orders=[(100, 9), (100, 5), (100, 1), (100, 12)],
+    )
+    assert set(rejected.keys()) == {0, 1}
+    assert all("duplicate_effective_update" in r and "uid=10" in r for r in rejected.values())
+
+
 def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
     cfg = _tiny_cfg()
     torch.manual_seed(1)

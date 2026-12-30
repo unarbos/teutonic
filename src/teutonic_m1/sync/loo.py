@@ -276,7 +276,8 @@ def screen_run10_submissions(
             reasons[i] = "invalid_adapter: non-finite effective update norm"
 
     # 2. Effective-update duplicates (earliest commit wins).
-    #    Catches LoRA factor rescaling (c*B, A/c) and 1-byte metadata re-uploads.
+    #    Catches LoRA factor rescaling (c*B, A/c), 1-byte metadata re-uploads, and
+    #    scaled copies c*dW (cosine >= 1 - MAX_RESIDUAL_FRACTION).
     if commit_orders is not None:
         if len(commit_orders) != n:
             raise ValueError(f"commit_orders length {len(commit_orders)} != paths length {n}")
@@ -301,6 +302,13 @@ def screen_run10_submissions(
             if diff_frac <= MAX_DUPLICATE_DIFF_FRACTION:
                 dup_of = i
                 break
+            # Scaled copies (c * dW, any c > 0) pass the difference test but are the same
+            # direction. Reuse the cancelling-pair tolerance: cosine >= 1 - MAX_RESIDUAL_FRACTION.
+            if norm_sq_i > 0.0 and norm_sq_j > 0.0:
+                cosine = float(gram[i, j]) / math.sqrt(norm_sq_i * norm_sq_j)
+                if math.isfinite(cosine) and cosine >= 1.0 - MAX_RESIDUAL_FRACTION:
+                    dup_of = i
+                    break
         if dup_of is not None:
             reasons[j] = f"duplicate_effective_update: matches uid={int(uids[dup_of])}"
         else:
