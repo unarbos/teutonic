@@ -1,10 +1,10 @@
-"""SN3 Run 8 update loader: BF16 LoRA (rank <= 64) .safetensors + small-param direct deltas.
+"""SN3 Run 8 update loader: BF16 LoRA (rank <= 128) .safetensors + small-param direct deltas.
 
-Large 2D matrices may only be submitted as BF16 LoRA pairs (rank <= 64; lower ranks and subsets
+Large 2D matrices may only be submitted as BF16 LoRA pairs (rank <= 128; lower ranks and subsets
 allowed). Direct BF16 deltas are permitted only for the small normalization, loop-modulation, and
 prelude-reinjection parameters. TEU2 and dense large-matrix deltas are rejected.
 
-Weighted products B_i A_i are merged as dense deltas without truncating the aggregate to rank 64.
+Weighted products B_i A_i are merged as dense deltas without truncating the aggregate to the submission rank cap.
 """
 
 from __future__ import annotations
@@ -35,10 +35,10 @@ from teutonic_m1.stream.teu2 import (
 FORMAT_TEU2 = "teu2"
 FORMAT_LORA = "lora_safetensors"
 
-RUN8_MAX_LORA_RANK = 64
-# Full rank-64 BF16 LoRA across all 240 large 2D matrices + all 141 small params on 35B
-# is 400,474,112 elements * 2 bytes = 800,948,224 bytes (~763.84 MiB) + ~100 KiB header.
-RUN8_MAX_UPDATE_BYTES = 800 * 1024 * 1024  # 800 MiB (838,860,800 bytes)
+RUN8_MAX_LORA_RANK = 128
+# Full rank-128 BF16 LoRA across all 240 large 2D matrices + all 141 small params on 35B
+# is (6,240,256 * 128 + 1,179,648) * 2 bytes = 1,599,864,832 bytes (1525.75 MiB) + ~100 KiB header.
+RUN8_MAX_UPDATE_BYTES = 1600 * 1024 * 1024  # 1600 MiB (1,677,721,600 bytes)
 
 _LORA_PLAIN_SUFFIXES = ((".lora_A", "A"), (".lora_B", "B"))
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -337,7 +337,7 @@ def validate_sync_update(
     bf16_only: bool = True,
     small_params_only_for_direct_deltas: bool = True,
 ) -> tuple[bool, Optional[str], dict[str, Any]]:
-    """Validate a Run 8 BF16 LoRA (rank <= 64) + small-param direct-delta safetensors file."""
+    """Validate a Run 8 BF16 LoRA (rank <= 128) + small-param direct-delta safetensors file."""
     p = Path(path)
     fmt = detect_update_format(p)
     if fmt == FORMAT_TEU2:

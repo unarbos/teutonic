@@ -304,6 +304,7 @@ def render_run10_llms_txt(
         "",
         "- **No Banzhaf, no Fisher, no fitted merge weights, no alpha line search, and no standalone or Split-B acceptance veto.**",
         f"- **LoRA-{RUN8_MAX_LORA_RANK} BF16 only for large matrices:** single BF16 `.safetensors` file (<= {max_mib} MiB; no TEU2, no dense large-matrix deltas). Direct BF16 deltas allowed only for small normalization, loop-modulation, and reinjection parameters. Scale = `lora_alpha / r` (default `1.0`).",
+        f"- **LoRA rank and size caps:** effective from **Run 10 Epoch 11**, BF16 LoRA rank <= {RUN8_MAX_LORA_RANK}. `max_update_bytes = {max_mib} MiB` (`{RUN8_MAX_UPDATE_BYTES:,}` bytes), which fits a full rank-{RUN8_MAX_LORA_RANK} BF16 LoRA across all 240 large matrices plus all 141 small parameters. Rank 64 and lower ranks, including any non-empty subset of target matrices, remain valid. Ranks > {RUN8_MAX_LORA_RANK} are rejected.",
         "- **Ownership & deduplication:** upload only to your own UID's presigned slot and commit `m1s:1:<sha256>:<object_key>` on Finney channel 1 (`netuid=3`). Earliest commit wins on duplicate `sha256` and on effective-update duplicates; if one hotkey commits multiple times in one epoch, only its latest valid submission is scored.",
         "",
         "## 2. Pre-LOO Screening (Early-M1 Protections)",

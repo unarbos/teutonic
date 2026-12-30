@@ -529,7 +529,7 @@ class SyncResidualValidator:
                 "dtype": "bf16",
                 "max_lora_rank": self._max_lora_rank,
                 "update_policy": "lora_r64_bf16_v1",
-                "lora_safetensors": "BF16 safetensors only: rank <= 64 LoRA pairs for large 2D matrices (no TEU2, no dense large-matrix deltas); direct BF16 deltas allowed only for small normalization, loop-modulation, and reinjection parameters; scale = lora_alpha/r from metadata, else 1.0",
+                "lora_safetensors": f"BF16 safetensors only: rank <= {self._max_lora_rank} LoRA pairs for large 2D matrices (no TEU2, no dense large-matrix deltas); direct BF16 deltas allowed only for small normalization, loop-modulation, and reinjection parameters; scale = lora_alpha/r from metadata, else 1.0",
                 "norm_cap_ratio": None,
                 "max_update_bytes": self._max_update_bytes,
             },

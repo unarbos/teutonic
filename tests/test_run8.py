@@ -34,7 +34,7 @@ def _q(suffix: str) -> str:
     return next(n for n, s in SPECS if n.endswith(suffix) and len(s) == 2)
 
 
-def test_run8_byte_cap_fits_full_35b_rank64_bf16():
+def test_run8_byte_cap_fits_full_35b_max_rank_bf16():
     cfg35 = get_config("35b")
     total_elems = 0
     large_count = 0
@@ -51,11 +51,11 @@ def test_run8_byte_cap_fits_full_35b_rank64_bf16():
     assert large_count == 240
     assert small_count == 141
     bf16_bytes = total_elems * 2
-    # Must fit comfortably under 800 MiB cap with header headroom.
+    # Must fit comfortably under the byte cap with header headroom.
     assert bf16_bytes + 5 * 1024 * 1024 < RUN8_MAX_UPDATE_BYTES
 
 
-def test_lora_rank64_accepted_and_rank65_rejected(tmp_path):
+def test_lora_ranks_through_128_accepted_and_rank129_rejected(tmp_path):
     q = _q("q_proj.weight")
     out_f, in_f = SPECS_MAP[q]
     mod = q[: -len(".weight")]
@@ -85,18 +85,22 @@ def test_lora_rank64_accepted_and_rank65_rejected(tmp_path):
     ok8, reason8, _ = validate_sync_update(p8, CFG)
     assert ok8, reason8
 
-    # Rank 65 rejected
-    p65 = tmp_path / "r65.safetensors"
-    save_file(
-        {
-            f"base_model.model.{mod}.lora_A.weight": torch.ones(65, in_f, dtype=torch.bfloat16) * 0.01,
-            f"base_model.model.{mod}.lora_B.weight": torch.ones(out_f, 65, dtype=torch.bfloat16) * 0.01,
-        },
-        str(p65),
-    )
-    ok65, reason65, _ = validate_sync_update(p65, CFG)
-    assert not ok65
-    assert "lora_rank_exceeds_max" in (reason65 or "")
+    # Ranks 65 and 128 accepted; rank 129 rejected.
+    for rank in (65, 128, 129):
+        p = tmp_path / f"r{rank}.safetensors"
+        save_file(
+            {
+                f"base_model.model.{mod}.lora_A.weight": torch.ones(rank, in_f, dtype=torch.bfloat16) * 0.01,
+                f"base_model.model.{mod}.lora_B.weight": torch.ones(out_f, rank, dtype=torch.bfloat16) * 0.01,
+            },
+            str(p),
+        )
+        accepted, reason, _ = validate_sync_update(p, CFG)
+        if rank <= 128:
+            assert accepted, reason
+        else:
+            assert not accepted
+            assert "lora_rank_exceeds_max" in (reason or "")
 
 
 def test_teu2_dense_large_and_non_bf16_rejected(tmp_path):
