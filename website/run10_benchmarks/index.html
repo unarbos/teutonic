@@ -2259,6 +2259,7 @@
         }, 60000);
       })();
 
+const el = (id) => document.getElementById(id);
 function finiteNum(v) { if (v == null || v === "") return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
 // Holdout benchmarks strip (top of page, monitoring-only, 2x/day).
 const BENCHMARKS_URL = "/run10-benchmarks.json";

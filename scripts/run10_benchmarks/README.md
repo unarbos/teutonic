@@ -10,3 +10,6 @@ Runs on a separate Lium benchmark pod (1x RTX PRO 6000 96 GB, eager-eagle-ef), n
 - `build_payload.py` (shared box) builds `run10-benchmarks.json`; `publish_site.py` uploads it and the dashboard `index.html` to the teutonic-site bucket.
 
 Published: https://teutonic.ai/ (strip at the top) and https://teutonic.ai/run10-benchmarks.json. The dashboard source as published is `website/run10_benchmarks/index.html`.
+
+## Automatic publishing
+The pod keeps no credentials. PM2 app `teutonic-run10-benchmarks-publisher` on the shared box runs `/workspace/teu109-holdout/sync_publish.py --loop`, pulls results every 2 minutes and republishes `run10-benchmarks.json` when they change. The dashboard reads that JSON, so new epochs appear without changing index.html.

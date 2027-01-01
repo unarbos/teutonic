@@ -67,7 +67,7 @@
   }
  },
  "bpb_script": "teutonic_m1.benchmarks (December holdout harness: private holdout BPB + UncheatableEval BPB); the shared config's BPB script is still TBD",
- "generated_at": "2027-01-01T19:45:24.617674+00:00",
+ "generated_at": "2027-01-01T20:34:27.401432+00:00",
  "history": [
   {
    "checkpoint": "epoch_0000",
@@ -116,53 +116,103 @@
      "ppl": 5082.541205
     }
    }
+  },
+  {
+   "checkpoint": "epoch_0029",
+   "checkpoint_prefix": "checkpoints/run-0010/epoch_0029",
+   "checkpoint_sha256": "021f49272a3b821b7901f685b45d271550a917bcc961b99c90919d868dda2611",
+   "deltas_vs_baseline": {
+    "arc_challenge": -0.041808999999999985,
+    "hellaswag": 0.05399999999999999,
+    "mmlu_5shot": 0.01491199999999998,
+    "private_ppl": -1.267873,
+    "uncheatable_bpb": null
+   },
+   "duration_s": 1876.2,
+   "epoch": 30,
+   "is_baseline": false,
+   "note": "epoch 30 was held; epoch_0029 is the model after epoch 30",
+   "scored_at": "2027-01-01T20:03:26.501508+00:00",
+   "scorer": "vllm_1x_rtxpro6000",
+   "scores": {
+    "arc_challenge": {
+     "acc": 0.187713,
+     "acc_norm": 0.230375,
+     "correct": 220,
+     "correct_norm": 270,
+     "n": 1172
+    },
+    "hellaswag": {
+     "acc": 0.307,
+     "acc_norm": 0.315,
+     "correct": 307,
+     "correct_norm": 315,
+     "n": 1000
+    },
+    "mmlu_5shot": {
+     "acc": 0.251754,
+     "acc_norm": 0.251754,
+     "correct": 287,
+     "correct_norm": 287,
+     "n": 1140
+    },
+    "private_ppl": {
+     "bpb": 1.312057,
+     "mean_nll": 4.339857,
+     "n_bytes": 1250331,
+     "n_sequences": 128,
+     "n_tokens": 262016,
+     "ppl": 76.696593
+    }
+   }
   }
  ],
  "latest": {
-  "checkpoint": "epoch_0000",
-  "checkpoint_prefix": "checkpoints/run-0010/epoch_0000",
-  "checkpoint_sha256": "181fab33fa9ba8f1b6ca80ffa8236371ef53062e3c0a797291c6a7429cc3d25f",
+  "checkpoint": "epoch_0029",
+  "checkpoint_prefix": "checkpoints/run-0010/epoch_0029",
+  "checkpoint_sha256": "021f49272a3b821b7901f685b45d271550a917bcc961b99c90919d868dda2611",
   "deltas_vs_baseline": {
-   "arc_challenge": 0.0,
-   "hellaswag": 0.0,
-   "mmlu_5shot": 0.0,
-   "private_ppl": 0.0,
+   "arc_challenge": -0.041808999999999985,
+   "hellaswag": 0.05399999999999999,
+   "mmlu_5shot": 0.01491199999999998,
+   "private_ppl": -1.267873,
    "uncheatable_bpb": null
   },
-  "duration_s": 1863.7,
-  "epoch": 0,
-  "is_baseline": true,
-  "scored_at": "2027-01-01T19:22:56.728947+00:00",
+  "duration_s": 1876.2,
+  "epoch": 30,
+  "is_baseline": false,
+  "note": "epoch 30 was held; epoch_0029 is the model after epoch 30",
+  "scored_at": "2027-01-01T20:03:26.501508+00:00",
   "scorer": "vllm_1x_rtxpro6000",
   "scores": {
    "arc_challenge": {
-    "acc": 0.209044,
-    "acc_norm": 0.272184,
-    "correct": 245,
-    "correct_norm": 319,
+    "acc": 0.187713,
+    "acc_norm": 0.230375,
+    "correct": 220,
+    "correct_norm": 270,
     "n": 1172
    },
    "hellaswag": {
-    "acc": 0.264,
-    "acc_norm": 0.261,
-    "correct": 264,
-    "correct_norm": 261,
+    "acc": 0.307,
+    "acc_norm": 0.315,
+    "correct": 307,
+    "correct_norm": 315,
     "n": 1000
    },
    "mmlu_5shot": {
-    "acc": 0.236842,
-    "acc_norm": 0.236842,
-    "correct": 270,
-    "correct_norm": 270,
+    "acc": 0.251754,
+    "acc_norm": 0.251754,
+    "correct": 287,
+    "correct_norm": 287,
     "n": 1140
    },
    "private_ppl": {
-    "bpb": 2.57993,
-    "mean_nll": 8.533567,
+    "bpb": 1.312057,
+    "mean_nll": 4.339857,
     "n_bytes": 1250331,
     "n_sequences": 128,
     "n_tokens": 262016,
-    "ppl": 5082.541205
+    "ppl": 76.696593
    }
   }
  },
