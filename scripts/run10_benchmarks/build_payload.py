@@ -73,7 +73,7 @@ payload = {
     },
     "lmeval_config": "docs/benchmark_eval_config.yaml (lm-eval v0.4.13 @ ddd67220, batch_size 8, seeds 0,1234,1234,1234)",
     "bpb_script": "teutonic_m1.benchmarks (December holdout harness: private holdout BPB + UncheatableEval BPB); the shared config's BPB script is still TBD",
-    "notes": "Monitoring only, never used for rewards. Holdout checks reuse the December harness and frozen sets (hashes match the published mech1 values). Epoch 30 was held, so E30 is checkpoint epoch_0029. Scored on one RTX PRO 6000 with vLLM, bf16.",
+    "notes": "Monitoring only, never used for rewards. Holdout checks reuse the December harness and frozen sets (hashes match the published mech1 values). E30 was held, so E30 uses checkpoint epoch_0029. Scored on one RTX PRO 6000 with vLLM, bf16.",
 }
 out.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
 print("wrote", out, "epochs", [h["epoch"] for h in hist])
