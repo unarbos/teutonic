@@ -1,0 +1,176 @@
+{
+ "baseline": {
+  "checkpoint": "epoch_0000",
+  "checkpoint_prefix": "checkpoints/run-0010/epoch_0000",
+  "checkpoint_sha256": "181fab33fa9ba8f1b6ca80ffa8236371ef53062e3c0a797291c6a7429cc3d25f",
+  "duration_s": 1863.7,
+  "epoch": 0,
+  "scored_at": "2027-01-01T19:22:56.728947+00:00",
+  "scorer": "vllm_1x_rtxpro6000",
+  "scores": {
+   "arc_challenge": {
+    "acc": 0.209044,
+    "acc_norm": 0.272184,
+    "correct": 245,
+    "correct_norm": 319,
+    "n": 1172
+   },
+   "hellaswag": {
+    "acc": 0.264,
+    "acc_norm": 0.261,
+    "correct": 264,
+    "correct_norm": 261,
+    "n": 1000
+   },
+   "mmlu_5shot": {
+    "acc": 0.236842,
+    "acc_norm": 0.236842,
+    "correct": 270,
+    "correct_norm": 270,
+    "n": 1140
+   },
+   "private_ppl": {
+    "bpb": 2.57993,
+    "mean_nll": 8.533567,
+    "n_bytes": 1250331,
+    "n_sequences": 128,
+    "n_tokens": 262016,
+    "ppl": 5082.541205
+   }
+  }
+ },
+ "benchmarks": {
+  "arc_challenge": {
+   "metric": "acc_norm",
+   "name": "ARC-Challenge",
+   "sha256": "87b47a1184a2bda2da5b718d2d67c948291cf8bbf84806aaee7b320f4c6aab63"
+  },
+  "hellaswag": {
+   "metric": "acc_norm",
+   "name": "HellaSwag",
+   "sha256": "8b86fadefb928d3680b4905c56528c60423b0929369171f672fc61bf27e6b5a7"
+  },
+  "mmlu_5shot": {
+   "metric": "acc",
+   "name": "MMLU (5-shot)",
+   "sha256": "489f412dce29bdc2038b387d7edcacb7aaed74c626a3bc95abe0745c5911775e"
+  },
+  "private_ppl": {
+   "metric": "bpb",
+   "name": "Private Holdout BPB",
+   "sha256": "00c696da960795a88c8e8727bfbea989f4e1fc02b52f68660d6165336c085b04"
+  },
+  "uncheatable_bpb": {
+   "metric": "bpb",
+   "name": "UncheatableEval BPB",
+   "source_dataset": "Jellyfish042/UncheatableEval-2026-10"
+  }
+ },
+ "bpb_script": "teutonic_m1.benchmarks (December holdout harness: private holdout BPB + UncheatableEval BPB); the shared config's BPB script is still TBD",
+ "generated_at": "2027-01-01T19:45:24.617674+00:00",
+ "history": [
+  {
+   "checkpoint": "epoch_0000",
+   "checkpoint_prefix": "checkpoints/run-0010/epoch_0000",
+   "checkpoint_sha256": "181fab33fa9ba8f1b6ca80ffa8236371ef53062e3c0a797291c6a7429cc3d25f",
+   "deltas_vs_baseline": {
+    "arc_challenge": 0.0,
+    "hellaswag": 0.0,
+    "mmlu_5shot": 0.0,
+    "private_ppl": 0.0,
+    "uncheatable_bpb": null
+   },
+   "duration_s": 1863.7,
+   "epoch": 0,
+   "is_baseline": true,
+   "scored_at": "2027-01-01T19:22:56.728947+00:00",
+   "scorer": "vllm_1x_rtxpro6000",
+   "scores": {
+    "arc_challenge": {
+     "acc": 0.209044,
+     "acc_norm": 0.272184,
+     "correct": 245,
+     "correct_norm": 319,
+     "n": 1172
+    },
+    "hellaswag": {
+     "acc": 0.264,
+     "acc_norm": 0.261,
+     "correct": 264,
+     "correct_norm": 261,
+     "n": 1000
+    },
+    "mmlu_5shot": {
+     "acc": 0.236842,
+     "acc_norm": 0.236842,
+     "correct": 270,
+     "correct_norm": 270,
+     "n": 1140
+    },
+    "private_ppl": {
+     "bpb": 2.57993,
+     "mean_nll": 8.533567,
+     "n_bytes": 1250331,
+     "n_sequences": 128,
+     "n_tokens": 262016,
+     "ppl": 5082.541205
+    }
+   }
+  }
+ ],
+ "latest": {
+  "checkpoint": "epoch_0000",
+  "checkpoint_prefix": "checkpoints/run-0010/epoch_0000",
+  "checkpoint_sha256": "181fab33fa9ba8f1b6ca80ffa8236371ef53062e3c0a797291c6a7429cc3d25f",
+  "deltas_vs_baseline": {
+   "arc_challenge": 0.0,
+   "hellaswag": 0.0,
+   "mmlu_5shot": 0.0,
+   "private_ppl": 0.0,
+   "uncheatable_bpb": null
+  },
+  "duration_s": 1863.7,
+  "epoch": 0,
+  "is_baseline": true,
+  "scored_at": "2027-01-01T19:22:56.728947+00:00",
+  "scorer": "vllm_1x_rtxpro6000",
+  "scores": {
+   "arc_challenge": {
+    "acc": 0.209044,
+    "acc_norm": 0.272184,
+    "correct": 245,
+    "correct_norm": 319,
+    "n": 1172
+   },
+   "hellaswag": {
+    "acc": 0.264,
+    "acc_norm": 0.261,
+    "correct": 264,
+    "correct_norm": 261,
+    "n": 1000
+   },
+   "mmlu_5shot": {
+    "acc": 0.236842,
+    "acc_norm": 0.236842,
+    "correct": 270,
+    "correct_norm": 270,
+    "n": 1140
+   },
+   "private_ppl": {
+    "bpb": 2.57993,
+    "mean_nll": 8.533567,
+    "n_bytes": 1250331,
+    "n_sequences": 128,
+    "n_tokens": 262016,
+    "ppl": 5082.541205
+   }
+  }
+ },
+ "lmeval_config": "docs/benchmark_eval_config.yaml (lm-eval v0.4.13 @ ddd67220, batch_size 8, seeds 0,1234,1234,1234)",
+ "monitoring_only": true,
+ "notes": "Monitoring only, never used for rewards. Holdout checks reuse the December harness and frozen sets (hashes match the published mech1 values). Epoch 30 was held, so E30 is checkpoint epoch_0029. Scored on one RTX PRO 6000 with vLLM, bf16.",
+ "run": "run-0010",
+ "schedule": "2x/day (00:00 and 12:00 UTC) on the latest published Run 10 checkpoint",
+ "schema_version": 1,
+ "used_for_rewards": false
+}

@@ -1,0 +1,2558 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="/favicon.png" />
+    <title>Teutonic · SN3</title>
+    <style>
+      @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap");
+      :root {
+        --paper: #fff;
+        --ink: #070707;
+        --muted: #7e7e7e;
+        --faint: rgba(0, 0, 0, 0.13);
+        --wash: #f5f5f2;
+        --detail-bg: #fcfcfc;
+        --good: #16814b;
+        --warn: #b76f00;
+        --bad: #bd3030;
+        --border: 1px dashed var(--ink);
+        --font: Inter, system-ui, sans-serif;
+        --mono: "Space Mono", monospace;
+      }
+      [data-theme="dark"] {
+        --paper: #101010;
+        --ink: #e8e8e3;
+        --muted: #8b8b86;
+        --faint: rgba(255, 255, 255, 0.14);
+        --wash: #181818;
+        --detail-bg: #181818;
+        --good: #50ba7b;
+        --warn: #e8a13b;
+        --bad: #e46868;
+      }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      :root {
+        background: var(--paper);
+        color: var(--ink);
+      }
+      :root {
+        background: var(--paper);
+        color: var(--ink);
+        min-width: 0;
+        font: 13px/1.5 var(--font);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        text-rendering: optimizeLegibility;
+      }
+      button {
+        font: inherit;
+      }
+      .page {
+        width: 100%;
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 32px 48px;
+        display: flex;
+        flex-direction: column;
+        gap: 24px;
+      }
+      .utility-bar {
+        position: relative;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: var(--border);
+        padding: 6px 0;
+        font-size: 12px;
+        text-transform: uppercase;
+      }
+      .utility-bar b {
+        font-weight: 700;
+      }
+      .utility-bar #tao-change {
+        font-size: 10px;
+      }
+      #llms-link {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        background: none;
+        border: var(--border);
+        color: var(--ink);
+        font: 600 11px/1 var(--font);
+        text-transform: uppercase;
+        text-decoration: none;
+        padding: 3px 8px;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      #llms-link:hover {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      #theme-toggle {
+        background: none;
+        border: var(--border);
+        color: var(--ink);
+        font: 600 11px/1 var(--font);
+        text-transform: uppercase;
+        padding: 3px 8px;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      #theme-toggle:hover {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .hero {
+        text-align: center;
+        margin-bottom: 8px;
+      }
+      .logo {
+        width: 80px;
+        height: 80px;
+        object-fit: contain;
+        margin-bottom: 8px;
+      }
+      [data-theme="dark"] .logo {
+        filter: invert(1);
+      }
+      h1 {
+        font: 700 20px/1.15 var(--font);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+      .hero-links {
+        margin-top: 4px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 4px;
+        font-size: 11px;
+        text-transform: uppercase;
+      }
+      .hero-links > span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+      }
+      .hero-links a {
+        color: var(--ink);
+        text-decoration: none;
+        border-bottom: var(--border);
+      }
+      .model-revision {
+        opacity: 0.6;
+      }
+      .section-heading {
+        font-weight: 700;
+        font-size: 11px;
+        padding-bottom: 4px;
+        margin-bottom: 8px;
+        border-bottom: var(--border);
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 16px;
+        text-transform: uppercase;
+      }
+      .section-heading h2 {
+        font-size: 11px;
+      }
+      .section-heading > span {
+        color: var(--muted);
+        font-size: 11px;
+        text-align: right;
+      }
+      .mono {
+        font-family: var(--mono);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      dt {
+        color: var(--muted);
+        font: 9px var(--mono);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+      }
+      dd {
+        margin: 3px 0 0;
+        overflow-wrap: anywhere;
+      }
+      .table-wrap {
+        max-height: 380px;
+        overflow: auto;
+        scrollbar-width: thin;
+      }
+      .reigns-wrap {
+        max-height: 240px;
+      }
+      .history-wrap {
+        max-height: 420px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        font-size: 12px;
+      }
+      th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--paper);
+        font-weight: 600;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        text-align: left;
+        text-transform: uppercase;
+        padding: 4px 0;
+        border-bottom: var(--border);
+        white-space: nowrap;
+      }
+      td {
+        padding: 3px 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      tr {
+        border-bottom: 1px dotted var(--faint);
+      }
+      td a {
+        color: var(--ink);
+        text-decoration: none;
+        border-bottom: var(--border);
+      }
+      tbody tr:hover td {
+        color: var(--paper);
+        background: var(--ink);
+        cursor: crosshair;
+      }
+      tbody tr:where(:not(.history-shards-row)):hover td a {
+        color: var(--paper);
+      }
+      th:last-child,
+      td:last-child {
+        text-align: right;
+      }
+      .empty-cell {
+        padding: 16px;
+        color: var(--muted);
+        text-align: center;
+        font-size: 11px;
+      }
+      .verdict {
+        font-weight: 700;
+        text-transform: uppercase;
+      }
+      .verdict.accepted {
+        color: var(--good);
+      }
+      .verdict.error {
+        color: var(--bad);
+      }
+      .run-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        margin-top: 10px;
+      }
+      .run-tabs[hidden] {
+        display: none;
+      }
+      .run-tabs button {
+        border: var(--border);
+        background: var(--paper);
+        color: var(--ink);
+        padding: 3px 8px;
+        font: 600 11px/1 var(--font);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+      .run-tabs button:hover,
+      .run-tabs button[aria-selected="true"] {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .run-tabs button:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      .history-filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .history-filters button {
+        border: var(--border);
+        background: var(--paper);
+        color: var(--ink);
+        padding: 3px 8px;
+        font: 600 10px/1 var(--font);
+        letter-spacing: 0.05em;
+        cursor: pointer;
+      }
+      .history-filters button:hover,
+      .history-filters button[aria-pressed="true"] {
+        background: var(--ink);
+        color: var(--paper);
+      }
+      .history-filters button:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      table {
+        table-layout: auto;
+        min-width: 700px;
+      }
+      td {
+        font-family: var(--mono);
+      }
+      td.empty-cell {
+        text-align: center;
+        font-family: var(--font);
+      }
+      .verdict {
+        font: 700 11px var(--font);
+      }
+      .good {
+        color: var(--good);
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      .utility-bar {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      #llms-link {
+        position: static;
+        transform: none;
+      }
+      small,
+      .read {
+        font: 10px var(--mono);
+        color: var(--muted);
+      }
+      .read {
+        min-height: 20px;
+        color: var(--ink);
+        margin: 5px 0;
+      }
+      .section-heading {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      svg.plot {
+        display: block;
+        width: 100%;
+        cursor: crosshair;
+        touch-action: pan-y;
+      }
+      table {
+        table-layout: auto;
+        min-width: 650px;
+      }
+      td,
+      th {
+        padding: 6px 4px;
+      }
+      .table-wrap {
+        max-height: 310px;
+      }
+      .twins {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 22px;
+      }
+      .twins > div {
+        min-width: 0;
+      }
+      .summary {
+        display: flex;
+        gap: 6px 16px;
+        align-items: baseline;
+        flex-wrap: wrap;
+        text-transform: uppercase;
+        font: 10px var(--mono);
+      }
+      .summary b {
+        text-transform: none;
+        font: 700 18px var(--mono);
+      }
+      .twins .summary {
+        justify-content: space-between;
+      }
+      .twins b {
+        font-size: 14px;
+      }
+      #now {
+        font-size: 24px;
+      }
+      .network {
+        min-width: 0;
+      }
+      .table-wrap {
+        max-height: 374px;
+      }
+      #global {
+        margin-bottom: 10px;
+      }
+      @media (max-width: 620px) {
+        .twins {
+          grid-template-columns: 1fr;
+        }
+      }
+      .hero {
+        margin: 0;
+      }
+      .logo {
+        width: 62px;
+        height: 62px;
+        margin: 0;
+      }
+      :root .table-wrap :is(table, thead, tbody, tr, th, td) {
+        color: var(--ink) !important;
+        background-color: var(--paper) !important;
+        opacity: 1;
+        -webkit-text-fill-color: currentColor;
+      }
+      :root .table-wrap td.good {
+        color: var(--good) !important;
+      }
+      :root .table-wrap td.bad {
+        color: var(--bad) !important;
+      }
+      :root .table-wrap td.warn {
+        color: var(--warn) !important;
+      }
+      :root .table-wrap td.muted {
+        color: var(--muted) !important;
+      }
+      :root .table-wrap tbody tr:hover td {
+        background: var(--row-hover) !important;
+      }
+      .page {
+        gap: 16px;
+      }
+      .table-wrap {
+        max-height: 386px;
+      }
+      .table-wrap table {
+        min-width: 430px;
+      }
+      .read:empty {
+        visibility: hidden;
+      }
+      .read {
+        margin: 0;
+        min-height: 16px;
+      }
+      .summary {
+        gap: 5px 10px;
+      }
+      .table-wrap td {
+        font-size: 11px;
+      }
+      .meter {
+        width: 48px;
+      }
+      @media (max-width: 550px) {
+        .meter {
+          display: none;
+        }
+        .table-wrap table {
+          min-width: 400px;
+        }
+      }
+      :root[data-theme="light"] {
+        --paper: #fff;
+        --ink: #070707;
+        --muted: #535353;
+        --faint: rgba(0, 0, 0, 0.13);
+        --wash: #f6f6f6;
+        --row-hover: #eee;
+        --good: #346849;
+        --bad: #914343;
+        --warn: #755715;
+        color-scheme: light;
+      }
+      :root[data-theme="dark"] {
+        --paper: #000;
+        --ink: #f5f5f5;
+        --muted: #bcbcbc;
+        --faint: rgba(255, 255, 255, 0.16);
+        --wash: #181818;
+        --row-hover: #222;
+        --good: #dfc8a2;
+        --bad: #dca98c;
+        --warn: #d4b58c;
+        color-scheme: dark;
+      }
+      :root button:focus-visible {
+        outline: 2px solid var(--fee);
+        outline-offset: 2px;
+      }
+      :root ::selection {
+        color: var(--paper);
+        background: var(--ink);
+      }
+      :root .table-wrap {
+        scrollbar-color: var(--bar) var(--wash);
+      }
+      :root[data-theme="light"] {
+        --fee: #31684e;
+        --volume: #42628a;
+        --inflow: #906b1c;
+        --bar: #6682a1;
+        --reward: #984e4e;
+      }
+      :root[data-theme="dark"] {
+        --good: #96bea3;
+        --bad: #d49a97;
+        --warn: #d1ba7c;
+        --positive: #7ca58c;
+        --negative: #be8581;
+        --fee: #8eb69b;
+        --volume: #8ba7c6;
+        --inflow: #cbb174;
+        --bar: #7895b4;
+        --reward: #d19a96;
+      }
+      .network .summary {
+        display: flex;
+        gap: 10px 22px;
+      }
+      .network .summary > span {
+        display: grid;
+        gap: 2px;
+      }
+      .network .summary b {
+        font-size: 16px;
+      }
+      .network .inflow {
+        color: var(--inflow);
+      }
+      .network .reward {
+        color: var(--reward);
+      }
+      .network .summary .muted {
+        font-size: 10px;
+      }
+      @media (max-width: 660px) {
+        .network .summary {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 10px 4px;
+        }
+        .network .summary b {
+          font-size: 13px;
+        }
+      }
+      :root .table-wrap {
+        scrollbar-gutter: stable;
+      }
+      :root .table-wrap table {
+        width: 100%;
+        min-width: 740px;
+        table-layout: fixed;
+      }
+      :root .table-wrap :is(td, th):nth-child(3) {
+        text-align: right;
+        padding-right: 10px;
+      }
+      :root .table-wrap :is(td, th):nth-child(4) {
+        text-align: right;
+      }
+      :root .table-wrap :is(td, th) {
+        font-variant-numeric: tabular-nums;
+      }
+      #feed td.samples {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      #feed td.samples[title] {
+        cursor: help;
+      }
+      .timestamps {
+        display: flex;
+        align-items: baseline;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        column-gap: 14px;
+      }
+      .timestamps time {
+        color: var(--muted);
+        font-size: 10px;
+      }
+      .timestamps span {
+        font-family: var(--font);
+        font-weight: 500;
+      }
+      :root .table-wrap td a.teu-file {
+        color: var(--volume);
+        border-bottom: 1px dotted currentColor;
+        font-weight: 700;
+      }
+      #global {
+        user-select: none;
+        touch-action: pan-y;
+      }
+      #reset-zoom[hidden] {
+        display: none;
+      }
+      @media (max-width: 1050px) {
+        #top-bar {
+          display: grid;
+          grid-template-columns: repeat(5, minmax(0, 1fr));
+          gap: 8px 4px;
+        }
+        #top-bar #llms-link {
+          grid-area: 1/1 / 2/3;
+          justify-self: start;
+          margin: 0;
+          order: 0;
+        }
+        #top-bar #theme-toggle {
+          grid-area: 1/4 / 2/6;
+          justify-self: end;
+          width: auto;
+        }
+        #top-bar > span {
+          grid-row: 2;
+          width: auto;
+          text-align: center;
+          font-size: 10px;
+        }
+        #top-bar > span b {
+          display: block;
+        }
+      }
+      :root .table-wrap :is(td, th):nth-child(n + 4) {
+        text-align: right;
+      }
+      :root .table-wrap table.stream-table th.magnitude {
+        text-align: center;
+      }
+      .delta-track {
+        position: relative;
+        display: block;
+        height: 8px;
+        background: var(--wash);
+      }
+      .delta-track::after {
+        content: "";
+        position: absolute;
+        inset: -2px auto -2px 50%;
+        width: 1px;
+        background: var(--muted);
+      }
+      .delta-track > span {
+        position: absolute;
+        height: 100%;
+        left: 50%;
+        background: var(--good);
+      }
+      .delta-track > .negative {
+        left: auto;
+        right: 50%;
+        background: var(--bad);
+      }
+      :root .table-wrap table.stream-table,
+      :root .table-wrap table.miner-table {
+        min-width: 940px;
+      }
+      .weight-track {
+        display: block;
+        background: var(--wash);
+        height: 8px;
+      }
+      #loss-note {
+        font: 11px var(--mono);
+        color: var(--muted);
+      }
+      .sync-empty {
+        font: 12px var(--mono);
+        fill: var(--muted);
+      }
+      :root .table-wrap table.miner-table td.hk {
+        text-align: left;
+        color: var(--muted);
+      }
+      .weight-track > span {
+        display: block;
+        height: 100%;
+        background: var(--volume);
+      }
+      #miner-heading th:last-child {
+        font: 600 10px var(--font);
+        letter-spacing: 0;
+      }
+      :root .table-wrap table {
+        min-width: 808px;
+      }
+      :root .table-wrap #miner-heading button {
+        font: 600 10px var(--font);
+        text-transform: uppercase;
+        letter-spacing: 0;
+        background: transparent;
+        color: inherit;
+        border: none;
+        cursor: pointer;
+        padding: 4px 0;
+      }
+      #miner-heading button:hover {
+        text-decoration: underline;
+      }
+      #miner-heading [aria-sort] button:after {
+        content: " ↓";
+      }
+      #miner-heading [aria-sort="ascending"] button:after {
+        content: " ↑";
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(n + 2) {
+        text-align: right;
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(3) {
+        padding-right: 8px;
+      }
+      :root .table-wrap table.miner-table :is(th, td):nth-child(4) {
+        padding-right: 10px;
+      }
+      :root .table-wrap table.miner-table td:nth-child(6) {
+        font-weight: 700;
+      }
+      @media (max-width: 750px) {
+        .meter {
+          display: none;
+        }
+      }
+      .network .fee {
+        color: var(--fee);
+      }
+      .network .volume {
+        color: var(--volume);
+      }
+      body,
+      .page > * {
+        min-width: 0;
+      }
+      body {
+        width: 100%;
+      }
+      .page {
+        padding: 18px 26px;
+      }
+      @media (max-width: 780px) {
+        .page {
+          padding: 14px 8px;
+        }
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        cursor: default;
+      }
+      #status {
+        font: 11px var(--mono);
+        text-align: center;
+        color: var(--warn);
+      }
+      #status:empty {
+        display: none;
+      }
+      footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        justify-content: space-between;
+        font: 10px var(--mono);
+        color: var(--muted);
+        border-top: var(--border);
+        padding: 10px 0;
+        text-transform: uppercase;
+      }
+      footer a {
+        color: inherit;
+        text-underline-offset: 3px;
+      }
+      #top-bar b {
+        text-transform: none;
+        font-variant-numeric: tabular-nums;
+      }
+      .table-wrap td {
+        padding-top: 6px;
+        padding-bottom: 6px;
+      }
+      #top-bar > span {
+        white-space: nowrap;
+      }
+      #tao-price {
+        color: var(--volume);
+      }
+      #sn3-alpha {
+        color: #715381;
+      }
+      :root[data-theme="dark"] #sn3-alpha {
+        color: #bda5ce;
+      }
+      #sn3-commit {
+        color: var(--fee);
+      }
+      #sn3-emission {
+        color: var(--reward);
+        text-transform: none;
+      }
+      #sn3-burn {
+        color: var(--inflow);
+        text-transform: none;
+      }
+      @media (max-width: 595px) {
+        #top-bar {
+          grid-template-columns: repeat(6, minmax(0, 1fr));
+        }
+        #top-bar #theme-toggle {
+          grid-area: 1/5/2/7;
+        }
+        #top-bar > span {
+          grid-row: auto;
+          grid-column: span 2;
+        }
+        #top-bar > span:nth-last-of-type(-n + 2) {
+          grid-column: span 3;
+        }
+      }
+
+      /* Run 10 holdout benchmarks strip (monitoring only, twice a day, never used for rewards) */
+      #holdout-benchmarks{display:flex;flex-direction:column;gap:8px}
+      .bench-grid{display:grid;grid-template-columns:repeat(5,1fr);border:var(--border)}
+      .bench-domains{display:grid;grid-template-columns:repeat(3,1fr);gap:1px 8px;font:9px var(--mono);color:var(--muted)}
+      .bench-domains span b{color:var(--ink);font-weight:700}
+      .bench-domains span i{font-style:normal;opacity:.8}
+      .bench-card{padding:12px 14px;border-right:1px dotted var(--faint);display:flex;flex-direction:column;gap:6px;min-width:0}
+      .bench-card:last-child{border-right:0}
+      .bench-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+      .bench-name{color:var(--muted);font:700 9px var(--mono);letter-spacing:.05em;text-transform:uppercase}
+      .bench-metric{color:var(--muted);font:9px var(--mono);opacity:.75}
+      .bench-val-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+      .bench-val{font:700 18px/1.1 var(--mono)}
+      .bench-delta{font:700 11px/1 var(--mono)}
+      .bench-delta.is-good{color:var(--good)}
+      .bench-delta.is-bad{color:var(--bad)}
+      .bench-delta.is-flat{color:var(--muted)}
+      .bench-sub{display:flex;justify-content:space-between;align-items:center;font:9px var(--mono);color:var(--muted)}
+      .bench-spark-wrap{position:relative;height:46px;width:100%;margin-top:2px}
+      .bench-spark{width:100%;height:46px;display:block;overflow:visible}
+      .bench-spark-tip{position:absolute;top:0;right:0;font:9px var(--mono);background:var(--paper);border:1px dotted var(--faint);padding:1px 4px;pointer-events:none;white-space:nowrap}
+      .bench-tables{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+      .bench-tables h3{font:700 10px var(--mono);color:var(--muted);margin:0 0 4px;letter-spacing:.05em}
+      .bench-table{width:100%;border-collapse:collapse;font:11px var(--mono)}
+      .bench-table th,.bench-table td{padding:3px 6px;text-align:right;border-bottom:1px dotted var(--faint);white-space:nowrap}
+      .bench-table th:first-child,.bench-table td:first-child{text-align:left}
+      .bench-table th{color:var(--muted);font-weight:700}
+      .bench-table td small{color:var(--muted);font-size:9px}
+      .bench-foot{font:9px var(--mono);color:var(--muted)}
+      .bench-foot a{color:inherit}
+      @media (max-width:1200px) and (min-width:961px){
+        .bench-grid{grid-template-columns:repeat(3,1fr)}
+        .bench-card{border-bottom:1px dotted var(--faint)}
+        .bench-card:nth-child(3){border-right:0}
+      }
+      @media (max-width:960px){
+        .bench-grid{grid-template-columns:repeat(2,1fr)}
+        .bench-card:nth-child(2){border-right:0}
+        .bench-card:nth-child(-n+2){border-bottom:1px dotted var(--faint)}
+        .bench-tables{grid-template-columns:1fr}
+      }
+      @media (max-width:600px){
+        .bench-grid{grid-template-columns:1fr}
+        .bench-card{border-right:0;border-bottom:1px dotted var(--faint)}
+        .bench-card:last-child{border-bottom:0}
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header id="top-bar" class="utility-bar" aria-label="Network summary">
+        <a
+          id="llms-link"
+          href="https://teutonic.ai/llms.txt"
+          title="Agent-readable guide: zero to mining on SN3"
+          >LLMS.TXT</a
+        >
+        <span>TAO: <b id="tao-price">—</b> <span id="tao-change"></span></span>
+        <span>ALPHA: <b id="sn3-alpha">—</b></span>
+        <span title="Current cost of one commitment">COST: <b id="sn3-commit">—</b></span>
+        <span
+          title="Estimated miner incentive per block, averaged over the last hour"
+          >INCENTIVE: <b id="sn3-emission">—</b></span
+        >
+        <span
+          title="Total commitment fees paid in the last hour divided by all blocks in that hour"
+          >BURN: <b id="sn3-burn">—</b></span
+        >
+        <button id="theme-toggle" type="button">DARK</button>
+      </header>
+
+      <section class="hero">
+        <img alt="Teuton" class="logo" src="/favicon.png" />
+        <h1>Teutonic</h1>
+        <nav id="run-tabs" class="run-tabs" aria-label="Runs" hidden></nav>
+        <div id="run-spec" style="font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:6px;text-align:center;" hidden></div>
+        <div id="status" role="status">Loading validator data…</div>
+      </section>
+      <section id="holdout-benchmarks" aria-label="Run 10 benchmarks">
+        <div class="section-heading">
+          <h2>RUN 10 BENCHMARKS <span style="font-weight:400;color:var(--muted)">(MONITORING ONLY · NOT USED FOR REWARDS · VS EPOCH 0)</span></h2>
+          <span id="bench-meta" class="mono">LOADING…</span>
+        </div>
+        <div class="bench-grid" id="bench-grid">
+        <div class="bench-card" data-bench="private_ppl">
+          <div class="bench-head"><span class="bench-name">PRIVATE HOLDOUT BPB</span><span class="bench-metric">BITS/BYTE ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-private_ppl">--</span><span class="bench-delta is-flat" id="bdel-private_ppl">--</span></div>
+          <div class="bench-sub"><span id="bbase-private_ppl">E0: --</span><span id="bnote-private_ppl">PPL -- · 262K TOK · PRIVATE</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-private_ppl" role="img" aria-label="PRIVATE HOLDOUT BPB across epochs"></svg><div class="bench-spark-tip" id="btip-private_ppl" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="hellaswag">
+          <div class="bench-head"><span class="bench-name">HELLASWAG</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-hellaswag">--</span><span class="bench-delta is-flat" id="bdel-hellaswag">--</span></div>
+          <div class="bench-sub"><span id="bbase-hellaswag">E0: --</span><span id="bnote-hellaswag">N=1,000 VAL</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-hellaswag" role="img" aria-label="HELLASWAG across epochs"></svg><div class="bench-spark-tip" id="btip-hellaswag" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="arc_challenge">
+          <div class="bench-head"><span class="bench-name">ARC-CHALLENGE</span><span class="bench-metric">ACC_NORM ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-arc_challenge">--</span><span class="bench-delta is-flat" id="bdel-arc_challenge">--</span></div>
+          <div class="bench-sub"><span id="bbase-arc_challenge">E0: --</span><span id="bnote-arc_challenge">N=1,172 TEST</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-arc_challenge" role="img" aria-label="ARC-CHALLENGE across epochs"></svg><div class="bench-spark-tip" id="btip-arc_challenge" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="mmlu_5shot">
+          <div class="bench-head"><span class="bench-name">MMLU (5-SHOT)</span><span class="bench-metric">ACC ↑</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-mmlu_5shot">--</span><span class="bench-delta is-flat" id="bdel-mmlu_5shot">--</span></div>
+          <div class="bench-sub"><span id="bbase-mmlu_5shot">E0: --</span><span id="bnote-mmlu_5shot">N=1,140 · 57 SUBJ</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-mmlu_5shot" role="img" aria-label="MMLU (5-SHOT) across epochs"></svg><div class="bench-spark-tip" id="btip-mmlu_5shot" hidden></div></div>
+        </div>
+        <div class="bench-card" data-bench="uncheatable_bpb">
+          <div class="bench-head"><span class="bench-name">UNCHEATABLEEVAL</span><span class="bench-metric">BITS/BYTE ↓</span></div>
+          <div class="bench-val-row"><span class="bench-val" id="bval-uncheatable_bpb">--</span><span class="bench-delta is-flat" id="bdel-uncheatable_bpb">--</span></div>
+          <div class="bench-sub"><span id="bbase-uncheatable_bpb">E0: --</span><span id="bnote-uncheatable_bpb">2026-10 · 7,500 DOCS</span></div>
+          <div class="bench-spark-wrap"><svg class="bench-spark" id="bchart-uncheatable_bpb" role="img" aria-label="UNCHEATABLEEVAL across epochs"></svg><div class="bench-spark-tip" id="btip-uncheatable_bpb" hidden></div></div>
+          <div class="bench-domains" id="bdom-uncheatable_bpb" title="Bits per byte by domain (current vs Epoch 0)"></div>
+        </div>
+        </div>
+        <div class="bench-tables">
+          <div>
+            <h3>HOLDOUT CHECKS BY EPOCH</h3>
+            <div class="table-wrap"><table class="bench-table" id="bench-holdout-table"></table></div>
+          </div>
+          <div>
+            <h3>SHARED LM-EVAL SUITE (LM-EVAL 0.4.13 · ± STDERR)</h3>
+            <div class="table-wrap"><table class="bench-table" id="bench-lmeval-table"></table></div>
+          </div>
+        </div>
+        <div class="bench-foot" id="bench-foot"></div>
+      </section>
+      <section id="mini-loss">
+        <div class="section-heading">
+          <h2 id="loss-title">Global loss</h2>
+          <div class="history-filters">
+            <button id="reset-zoom" hidden>Reset zoom</button>
+          </div>
+        </div>
+        <div class="summary">
+          <b title="Mean of up to 16 most recent scored updates" id="now"></b
+          ><span id="loss-unit">nats/token</span
+          ><span id="loss-note" hidden></span>
+        </div>
+        <svg
+          id="global"
+          class="plot"
+          height="282"
+          role="img"
+          aria-label="Sampled global model loss after each update and trailing mean"
+        ></svg>
+        <div class="read" id="detail"></div>
+      </section>
+      <section class="network">
+        <div class="section-heading">
+          <h2>Commitments</h2>
+          <span id="block-time"></span>
+        </div>
+        <div class="summary">
+          <span class="fee"><b id="cost"></b>Cost</span>
+          <span class="inflow"><b id="paid"></b>Burn</span>
+          <span class="reward"><b id="perblock"></b>Incentive</span>
+          <span class="volume"><b id="rate"></b>Rate</span>
+        </div>
+        <svg
+          class="plot"
+          id="activity"
+          height="224"
+          role="img"
+          aria-label="Three lines on the left logarithmic TAO axis show Cost (current cost per commitment), Burn (average fees paid per block) and Incentive (average miner payout per block). Blue shading shows commitments per hour on the linear right axis. Zero TAO is shown separately at the baseline."
+        ></svg>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2>History</h2>
+          <span id="stream-counts"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="stream-table">
+            <colgroup>
+              <col style="width: 6%" />
+              <col style="width: 12%" />
+              <col style="width: 9%" />
+              <col style="width: 14%" />
+              <col style="width: 17%" />
+              <col style="width: 10%" />
+              <col style="width: 10%" />
+              <col style="width: 22%" />
+            </colgroup>
+            <thead>
+              <tr id="history-heading">
+                <th>UID</th>
+                <th>Status</th>
+                <th title="Loss after this update, in nats per token">Loss</th>
+                <th>Loss reduction</th>
+                <th class="magnitude" title="Square-root scale to show smaller changes. Exact values are in Loss Reduction.">Magnitude</th>
+                <th>Eval tokens</th>
+                <th>Link</th>
+                <th colspan="1">Time</th>
+              </tr>
+            </thead>
+            <tbody id="feed"></tbody>
+          </table>
+        </div>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2>Miners</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="miner-table">
+            <colgroup>
+              <col style="width: 6%" />
+              <col style="width: 9%" />
+              <col style="width: 10%" />
+              <col style="width: 12%" />
+              <col style="width: 13%" />
+              <col style="width: 10%" />
+              <col style="width: 9%" />
+              <col style="width: 9%" />
+              <col style="width: 9%" />
+              <col style="width: 13%" />
+            </colgroup>
+            <thead>
+              <tr id="miner-heading"></tr>
+            </thead>
+            <tbody id="miners"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer>
+        <span id="updated"></span
+        ><a href="/dashboard-v4/data.html">Public data &amp; source ↗</a>
+      </footer>
+    </main>
+    <script>
+      "use strict";
+      (() => {
+        const site = document.documentElement;
+        const el = (id) => site.querySelector("#" + id);
+        function theme(value) {
+          site.dataset.theme = value;
+          el("theme-toggle").textContent = value === "dark" ? "LIGHT" : "DARK";
+        }
+        theme(
+          localStorage.getItem("teutonic-theme") ||
+            (matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light"),
+        );
+        el("theme-toggle").onclick = () => {
+          const next = site.dataset.theme === "dark" ? "light" : "dark";
+          theme(next);
+          localStorage.setItem("teutonic-theme", next);
+        };
+        const asyncColumns = [
+          ["uid", "UID"],
+          ["total", "Commits"],
+          ["win", "Win rate"],
+          ["avg", "Avg Δ loss"],
+          ["d", "Total Δ loss"],
+          ["s", "Score"],
+          ["pct", "Weight"],
+          ["tao", "TAO/hr"],
+          ["usd", "USD/hr"],
+        ];
+        const syncColumns = [
+          ["uid", "UID", ""],
+          ["hk", "Hotkey", "Miner hotkey"],
+          ["acc", "Accepted", "Accepted merges / evaluated submissions in this run"],
+          ["win", "Accept %", "Share of this miner's evaluated submissions that were merged into W"],
+          ["avg", "Avg credit", "Mean residual credit per evaluated submission"],
+          ["d", "Total credit", "Sum of residual credit, max(0, μ − 2·SE) on held-out Split B, over this run"],
+          ["s", "3h Decayed", "Credit decayed by block height with a 3h (900-block) half-life, including Run 5 credit carried over"],
+          ["pct", "Weight %", "Share of miner weight = 3h decayed credit / total"],
+        ];
+        let columns = asyncColumns,
+          minerSync = false,
+          heads = [];
+        let sortKey = "s",
+          direction = -1;
+        const heading = el("miner-heading");
+        function buildMinerHeading(sync) {
+          if (sync === minerSync && heads.length) return;
+          minerSync = sync;
+          columns = sync ? syncColumns : asyncColumns;
+          sortKey = "s";
+          direction = -1;
+          heading.replaceChildren();
+          heads = columns.map(([key, label, hint]) => {
+            const th = document.createElement("th"),
+              btn = document.createElement("button");
+            th.scope = "col";
+            if (hint) th.title = hint;
+            btn.type = "button";
+            btn.textContent = label;
+            btn.onclick = () => {
+              direction = sortKey === key ? -direction : key === "uid" ? 1 : -1;
+              sortKey = key;
+              renderMiners();
+            };
+            th.append(btn);
+            heading.append(th);
+            return th;
+          });
+          const share = document.createElement("th");
+          share.scope = "col";
+          share.textContent = "Weight share";
+          heading.append(share);
+        }
+        buildMinerHeading(false);
+        function renderMiners() {
+          heads.forEach((th, i) => {
+            const active = columns[i][0] === sortKey;
+            if (active)
+              th.setAttribute(
+                "aria-sort",
+                direction === 1 ? "ascending" : "descending",
+              );
+            else th.removeAttribute("aria-sort");
+          });
+          const ordered = [...miners].sort((a, b) =>
+            typeof a[sortKey] === "string" || typeof b[sortKey] === "string"
+              ? direction * String(a[sortKey] || "").localeCompare(String(b[sortKey] || "")) || a.uid - b.uid
+              : a[sortKey] == null
+              ? b[sortKey] == null
+                ? a.uid - b.uid
+                : 1
+              : b[sortKey] == null
+                ? -1
+                : direction * (a[sortKey] - b[sortKey]) || a.uid - b.uid,
+          );
+          const body = el("miners"),
+            parent = body.closest(".table-wrap"),
+            position = parent.scrollTop;
+          body.innerHTML =
+            ordered
+              .map((r) =>
+                minerSync
+                  ? "<tr><td>" +
+                    r.uid +
+                    '</td><td class="hk" title="' +
+                    esc(r.hk) +
+                    '">' +
+                    esc(shortKey(r.hk)) +
+                    "</td><td>" +
+                    r.acc +
+                    " / " +
+                    r.sub +
+                    "</td><td>" +
+                    fmt(r.win, 1, "%") +
+                    "</td><td>" +
+                    fmt(r.avg, 4) +
+                    '</td><td class="' +
+                    tone(r.d) +
+                    '">' +
+                    fmt(r.d, 4) +
+                    "</td><td>" +
+                    fmt(r.s, 6) +
+                    "</td><td>" +
+                    fmt(r.pct, 2, "%") +
+                    '</td><td><span class="weight-track" aria-hidden="true"><span style="width:' +
+                    Math.min(100, Math.max(0, r.pct || 0)) +
+                    '%"></span></span></td></tr>'
+                  : "<tr><td>" +
+                  r.uid +
+                  "</td><td>" +
+                  r.total +
+                  "</td><td>" +
+                  fmt(r.win, 1, "%") +
+                  "</td><td>" +
+                  signed(r.avg) +
+                  '</td><td class="' +
+                  tone(r.d) +
+                  '">' +
+                  signed(r.d) +
+                  "</td><td>" +
+                  fmt(r.s, 6) +
+                  "</td><td>" +
+                  fmt(r.pct, 2, "%") +
+                  "</td><td>" +
+                  fmt(r.tao, 4) +
+                  "</td><td>" +
+                  (r.usd == null ? "—" : "$" + fmt(r.usd, 2)) +
+                  '</td><td><span class="weight-track" aria-hidden="true"><span style="width:' +
+                  Math.min(100, Math.max(0, r.pct || 0)) +
+                  '%"></span></span></td></tr>',
+              )
+              .join("") || empty(minerSync ? 9 : 10, "Waiting for submissions");
+          parent.scrollTop = position;
+        }
+        const esc = (t) =>
+          String(t == null ? "" : t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+        const shortKey = (k) => (k && k.length > 12 ? k.slice(0, 6) + "…" + k.slice(-4) : k || "—");
+        let syncView = false,
+          syncCurve = [],
+          syncInfo = {};
+        const fmt = (n, k, unit = "") =>
+          Number.isFinite(n) ? n.toFixed(k) + unit : "—";
+        const signed = (n) =>
+          Number.isFinite(n) ? (n > 0 ? "+" : "") + n.toFixed(6) : "—";
+        const tone = (n) => (n > 0 ? "good" : n < 0 ? "bad" : "muted");
+        const empty = (n, text) =>
+          '<tr><td class="empty-cell" colspan="' +
+          n +
+          '">' +
+          text +
+          "</td></tr>";
+        const utc = (t) =>
+          new Date(t).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+        let miners = [],
+          net = [],
+          scores = [],
+          start = 0,
+          end = 0,
+          last = null;
+        function relative(seconds) {
+          if (seconds < 60)
+            return seconds + " second" + (seconds === 1 ? "" : "s") + " ago";
+          if (seconds < 3600) return Math.floor(seconds / 60) + " min ago";
+          const hours = seconds < 86400,
+            amount = hours
+              ? Math.floor(seconds / 360) / 10
+              : Math.floor(seconds / 86400);
+          return (
+            amount +
+            " " +
+            (hours ? "hour" : "day") +
+            (amount === 1 ? "" : "s") +
+            " ago"
+          );
+        }
+        const tables = [el("feed"), el("miners")].map((t) =>
+          t.closest(".table-wrap"),
+        );
+        tables.forEach((t, i) =>
+          t.addEventListener("scroll", () => {
+            if (tables[1 - i].scrollLeft !== t.scrollLeft)
+              tables[1 - i].scrollLeft = t.scrollLeft;
+          }),
+        );
+        const line = (x, y, a, b, c = "faint") =>
+          '<line x1="' +
+          x +
+          '" y1="' +
+          y +
+          '" x2="' +
+          a +
+          '" y2="' +
+          b +
+          '" stroke="var(--' +
+          c +
+          ')"/>';
+        const txt = (x, y, t, anchor = "start") =>
+          '<text x="' +
+          x +
+          '" y="' +
+          y +
+          '" fill="var(--ink)" font-size="10" font-family="var(--mono)" text-anchor="' +
+          anchor +
+          '">' +
+          t +
+          "</text>";
+        const path = (pts, c) =>
+          '<polyline points="' +
+          pts.join(" ") +
+          '" stroke="var(--' +
+          c +
+          ')" stroke-width="1.8" fill="none"/>';
+        function timestamps() {
+          for (const t of el("feed").querySelectorAll("time")) {
+            t.previousElementSibling.textContent = relative(
+              Math.max(
+                0,
+                Math.floor((Date.now() - Date.parse(t.dateTime)) / 1000),
+              ),
+            );
+          }
+        }
+        function evalCell(update) {
+          const {
+            eval_samples: seqs,
+            eval_batches: batches,
+            eval_tokens: tokens,
+          } = update || {};
+          const valid = (n) => Number.isSafeInteger(n) && n >= 0;
+          const detail =
+            valid(seqs) && valid(batches)
+              ? seqs.toLocaleString("en-US") +
+                (seqs === 1 ? " seq" : " seqs") +
+                " · " +
+                batches.toLocaleString("en-US") +
+                (batches === 1 ? " batch" : " batches")
+              : "";
+          const hint = detail && valid(tokens) ? ' title="' + detail + '"' : "";
+          const label = valid(tokens)
+            ? tokens.toLocaleString("en-US")
+            : detail || "–";
+          return '<td class="samples"' + hint + ">" + label + "</td>";
+        }
+        const asyncHistoryHead =
+          '<th>UID</th>' +
+          "<th>Status</th>" +
+          '<th title="Loss after this update, in nats per token">Loss</th>' +
+          "<th>Loss reduction</th>" +
+          '<th class="magnitude" title="Square-root scale to show smaller changes. Exact values are in Loss Reduction.">Magnitude</th>' +
+          "<th>Eval tokens</th>" +
+          "<th>Link</th>" +
+          '<th colspan="1">Time</th>';
+        const syncHistoryHead =
+          '<th title="Epoch the submission was committed in">Epoch</th>' +
+          "<th>UID</th>" +
+          "<th>Result</th>" +
+          '<th title="Step α*: optimal line-search scale chosen on Split A for an accepted merge">Step (α*)</th>' +
+          '<th title="Split-B loss of the global model W after this merge">Loss after</th>' +
+          '<th title="Residual credit = max(0, μ − 2·SE) on held-out Split B: the unbiased loss drop this merge added on top of earlier merges">Credit (μ−2SE)</th>' +
+          '<th class="magnitude" title="Bar length scaled to residual credit">Magnitude</th>' +
+          "<th>Update</th>" +
+          '<th colspan="1">Time</th>';
+        function setHistoryHead(sync) {
+          const tr = el("history-heading");
+          if (tr.dataset.sync === String(sync)) return;
+          tr.dataset.sync = String(sync);
+          tr.innerHTML = sync ? syncHistoryHead : asyncHistoryHead;
+        }
+        const syncResult = {
+          accepted: ["Accepted", "good", "Merged into W"],
+          discarded: ["Discarded", "muted", "Not merged: no Split-A gain or Split-B credit did not clear 2·SE"],
+          screened_out: ["Discarded", "muted", "Screened out: no standalone gain on Split A"],
+          valid: ["Staged", "warn", "Valid upload, waiting for the epoch to close"],
+          pending: ["Pending", "warn", "Committed, upload not yet checked"],
+          rejected: ["Rejected", "bad", "Rejected before evaluation"],
+        };
+        function syncRow(r, magnitude, link, stamp) {
+          const res = r.sync_status
+            ? syncResult[r.sync_status] || [r.sync_status, "muted", ""]
+            : r.status === "observed"
+              ? ["Pending", "warn", "Seen on chain, not yet registered by the validator"]
+              : [r.status, "muted", ""];
+          const accepted = r.sync_status === "accepted";
+          const evaluated = ["accepted", "discarded", "screened_out"].includes(r.sync_status);
+          const credit = evaluated ? Number(r.residual_credit ?? r.credit ?? 0) : null;
+          const why =
+            r.sync_status === "rejected" && r.reject_reason ? "Rejected: " + r.reject_reason : res[2];
+          const mu = r.split_b_mu ?? r.delta_loss,
+            se = r.split_b_se ?? r.se;
+          const creditHint =
+            evaluated && Number.isFinite(mu)
+              ? "μ " + signed(mu) + (Number.isFinite(se) ? " · SE " + se.toFixed(6) : "") + " · credit = max(0, μ − 2·SE)"
+              : "max(0, μ − 2·SE) on held-out Split B";
+          return (
+            "<tr><td>" +
+            (r.epoch == null ? "—" : "Ep " + Number(r.epoch)) +
+            "</td><td>" +
+            (r.uid == null ? "—" : Number(r.uid)) +
+            '</td><td class="verdict ' +
+            res[1] +
+            '" title="' +
+            esc(why) +
+            '">' +
+            esc(res[0]) +
+            "</td><td>" +
+            (accepted && Number.isFinite(r.alpha) ? r.alpha.toFixed(2) : "—") +
+            "</td><td>" +
+            (accepted ? fmt(r.loss_after, 6) : "—") +
+            '</td><td class="' +
+            (credit > 0 ? "good" : "muted") +
+            '" title="' +
+            esc(creditHint) +
+            '">' +
+            (credit == null ? "—" : credit > 0 ? "+" + credit.toFixed(4) : "0") +
+            "</td>" +
+            magnitude(credit > 0 ? credit : null) +
+            "<td>" +
+            link +
+            "</td><td>" +
+            stamp +
+            "</td></tr>"
+          );
+        }
+        function feed(data) {
+          const evaluations = new Map(
+            (data.validator.recent_updates || [])
+              .filter((u) => Number.isSafeInteger(u.seq))
+              .map((u) => [u.seq, u]),
+          );
+          const v = data.validator,
+            s = v.stream,
+            q = s.queue_depth,
+            rejected = s.updates_rejected;
+          const scoringNow = Number.isSafeInteger(s.scoring_count)
+            ? s.scoring_count
+            : Math.max(0, s.updates_applied - s.updates_scored);
+          if (v.mode === "sync_residual" && v.sync) {
+            const sy = v.sync;
+            const mins = Math.max(0, Math.round((sy.blocks_remaining || 0) * 12 / 60));
+            const phase = sy.status === "evaluating" && sy.eval_progress && sy.eval_progress.phase
+              ? "EVALUATING (" + sy.eval_progress.phase + ")"
+              : String(sy.status || "open").toUpperCase();
+            el("stream-counts").textContent =
+              "Epoch " + sy.epoch + " · " + phase + " · " +
+              (sy.blocks_remaining || 0) + " blk (~" + mins + "m) · " +
+              (sy.valid_submissions_staged || 0) + " staged · " +
+              (sy.total_epochs_completed || 0) + " epochs done";
+          } else {
+            el("stream-counts").textContent =
+              q +
+              " queued · " +
+              scoringNow +
+              " scoring · " +
+              (s.updates_applied + q + rejected).toLocaleString("en-US") +
+              " total";
+          }
+          const sync = v.mode === "sync_residual";
+          setHistoryHead(sync);
+          const rows = [...data.updates.slice(-128), ...data.unmatched]
+            .sort(
+              (a, b) =>
+                b.block_number - a.block_number ||
+                b.extrinsic_index - a.extrinsic_index,
+            )
+            .slice(0, 128);
+          const delta = (r) =>
+            r.status === "scored" && Number.isFinite(r.delta_loss) ? r.delta_loss : null;
+          const peak = sync
+            ? Math.max(0, ...rows.map((r) => (r.sync_status === "accepted" ? Number(r.residual_credit ?? r.credit ?? 0) : 0)))
+            : Math.max(0, ...rows.map((r) => Math.abs(delta(r) ?? 0)));
+          function magnitude(value) {
+            if (value == null) return "<td></td>";
+            const width = peak ? Math.sqrt(Math.abs(value) / peak) * 50 : 0;
+            const sign = value < 0 ? "negative" : "positive";
+            return (
+              '<td><span class="delta-track" aria-hidden="true"><span class="' +
+              sign +
+              '" style="width:' +
+              width +
+              '%"></span></span></td>'
+            );
+          }
+          const table = el("feed"),
+            parent = table.closest(".table-wrap"),
+            pos = parent.scrollTop;
+          table.innerHTML =
+            rows
+              .map((r) => {
+                if (sync) {
+                  const bytes = r.update_bytes;
+                  const link = bytes != null ? (bytes / 1e6).toFixed(2) + " MB" : "—";
+                  const t = Date.parse(r.commit_timestamp_utc);
+                  const stamp =
+                    '<span class="timestamps"><span></span><time datetime="' +
+                    new Date(t).toISOString() +
+                    '">' +
+                    utc(t) +
+                    "</time></span>";
+                  return syncRow(r, magnitude, link, stamp);
+                }
+                const st = r.sync_status
+                  ? ({
+                      accepted: "Ep" + r.epoch + " Accepted" + (r.alpha != null ? " · α=" + r.alpha : ""),
+                      discarded: "Ep" + r.epoch + " Discarded",
+                      screened_out: "Ep" + r.epoch + " Screened",
+                      valid: "Ep" + r.epoch + " Staged",
+                      pending: "Ep" + r.epoch + " Pending",
+                      rejected: "Ep" + r.epoch + " Rejected",
+                    }[r.sync_status] || r.sync_status)
+                  : ({
+                      scored: "Scored",
+                      scoring: "Scoring",
+                      queued: "Queued",
+                      observed: "Observed",
+                    }[r.status] || r.status);
+                const bytes = r.update_bytes;
+                const link =
+                  r.public_key &&
+                  /^stream[/]updates[/][0-9]+_[0-9a-f]{16}[.]teu$/.test(
+                    r.public_key,
+                  )
+                    ? '<a class="teu-file" rel="noopener" href="https://pub-fbd87559ca60418a9c49e9fc1c66d7fc.r2.dev/' +
+                      r.public_key +
+                      '" title="' +
+                      (bytes == null
+                        ? ""
+                        : bytes.toLocaleString("en-US") + ' bytes') +
+                      '">' +
+                      (bytes == null ? "download" : (bytes / 1e6).toFixed(2) + " MB") +
+                      "</a>"
+                    : (bytes != null ? (bytes / 1e6).toFixed(2) + " MB" : "—");
+                const t = Date.parse(r.commit_timestamp_utc);
+                const stamp =
+                  '<span class="timestamps"><span></span><time datetime="' +
+                  new Date(t).toISOString() +
+                  '">' +
+                  utc(t) +
+                  "</time></span>";
+                return (
+                  "<tr><td>" +
+                  (r.uid == null ? "—" : Number(r.uid)) +
+                  '</td><td class="verdict ' +
+                  (st === "Scored" || st.includes("Accepted")
+                    ? "good"
+                    : st === "Scoring" || st.includes("Staged") || st.includes("Pending")
+                      ? "warn"
+                      : "muted") +
+                  '">' +
+                  st +
+                  (r.norm_capped_count ? " · capped" : "") +
+                  "</td><td>" +
+                  (r.status === "scored" ? fmt(r.loss_after, 6) : "—") +
+                  '</td><td class="' +
+                  tone(r.delta_loss) +
+                  '">' +
+                  signed(r.delta_loss) +
+                  "</td>" +
+                  magnitude(delta(r)) +
+                  evalCell({ ...r, ...evaluations.get(r.seq) }) +
+                  "<td>" +
+                  link +
+                  "</td><td>" +
+                  stamp +
+                  "</td></tr>"
+                );
+              })
+              .join("") || empty(8, "Waiting for commitments");
+          parent.scrollTop = pos;
+          timestamps();
+        }
+        function activity() {
+          if (!net.length) return;
+          const svg = el("activity"),
+            w = svg.clientWidth,
+            L = 56,
+            R = w - 38,
+            b = 193,
+            h = 177;
+          const first = net[0].ms,
+            last = net.at(-1).ms,
+            span = Math.max(1, last - first);
+          const series = [
+            ["fee", "cost"],
+            ["inflow", "paid"],
+            ["reward", "reward"],
+          ];
+          // Only positive TAO amounts belong to the logarithmic domain.
+          const amounts = net.flatMap((r) => series.map(([, key]) => r[key]));
+          const positive = amounts.filter((v) => Number.isFinite(v) && v > 0);
+          const hasZero = amounts.includes(0);
+          const low = positive.length ? Math.log10(Math.min(...positive)) : -3;
+          const high = positive.length ? Math.log10(Math.max(...positive)) : -1;
+          const padding = Math.max(0.09, (1.5 - (high - low)) / 2);
+          const floor = low - padding, ceiling = high + padding;
+          const logHeight = h - (hasZero ? 20 : 0);
+          const fee = (v) =>
+            v === 0 ? b : b - h + logHeight * (ceiling - Math.log10(v)) / (ceiling - floor);
+          const validAmount = (v) => Number.isFinite(v) && v >= 0;
+          const right = Math.max(
+            4,
+            Math.ceil(Math.max(...net.map((r) => r.count)) / 4) * 4,
+          );
+          const x = (i) => L + ((R - L) * (net[i].ms - first)) / span,
+            vol = (v) => b - (h * v) / right;
+          let markup =
+            '<defs><linearGradient id="hourShade" x2="0" y2="1"><stop stop-color="var(--volume)" stop-opacity=".35"/><stop offset="1" stop-color="var(--volume)" stop-opacity=".09"/></linearGradient></defs>';
+          // Label 1 and 3 per decade, thinning ticks for very wide ranges.
+          const grid = (v) => {
+            const y = fee(v);
+            const label = v > 0 && v < 1e-6 ? v.toExponential(0) : String(+v.toPrecision(2));
+            markup += line(L, y, R, y) + txt(L - 6, y + 4, label, "end");
+          };
+          if (hasZero) grid(0);
+          const decades = ceiling - floor;
+          const stepSize = Math.ceil((decades * 18) / logHeight);
+          const factors = decades < 4 ? [1, 3] : [1];
+          if (positive.length) {
+            for (let e = Math.floor(floor); e <= ceiling; e += stepSize) {
+              for (const factor of factors) {
+                const tick = factor * 10 ** e;
+                if (Math.log10(tick) >= floor && Math.log10(tick) <= ceiling) grid(tick);
+              }
+            }
+          }
+          for (let j = 0; j <= 4; j++) {
+            markup += txt(R + 6, b - (h * j) / 4 + 4, (right * j) / 4)
+              .replace("--ink", "--volume");
+          }
+          const ticks = w < 550 ? 2 : 5;
+          for (let j = 0; j <= ticks; j++) {
+            const t = first + (span * j) / ticks;
+            markup += txt(
+              L + ((R - L) * j) / ticks,
+              215,
+              new Date(t).toISOString().slice(11, 16) +
+                (j === ticks ? " UTC" : ""),
+              j === 0 ? "start" : j === ticks ? "end" : "middle",
+            );
+          }
+          let step = "M" + L + " " + vol(net[0].count);
+          net
+            .slice(1)
+            .forEach((r, i) => (step += " H" + x(i + 1) + " V" + vol(r.count)));
+          markup +=
+            '<path d="' +
+            step +
+            " V" +
+            b +
+            " H" +
+            L +
+            ' Z" fill="url(#hourShade)"/>';
+          for (const [color, key] of series) {
+            const segments = [];
+            let points = [];
+            net.forEach((r, i) => {
+              if (validAmount(r[key])) points.push(x(i) + "," + fee(r[key]));
+              else if (points.length) {
+                segments.push(points);
+                points = [];
+              }
+            });
+            for (const segment of [...segments, points])
+              if (segment.length) markup += path(segment, color);
+          }
+          svg.innerHTML = markup + "<g></g>";
+          function show(i, active) {
+            const r = net[i];
+            svg.querySelector("g").innerHTML =
+              (active ? line(x(i), 14, x(i), b, "muted") : "") +
+              series
+                .filter(([, k]) => validAmount(r[k]))
+                .map(
+                  ([color, k]) =>
+                    '<circle cx="' +
+                    x(i) +
+                    '" cy="' +
+                    fee(r[k]) +
+                    '" r="4" stroke="var(--paper)" stroke-width="1.5" fill="var(--' +
+                    color +
+                    ')"/>',
+                )
+                .join("");
+            el("perblock").textContent = fmt(r.reward, 6, " τ/block");
+            el("paid").textContent = fmt(r.paid, 6, " τ/block");
+            el("cost").textContent = fmt(r.cost, 6, " τ");
+            el("rate").textContent =
+              r.count + (r.complete ? " / hr" : " so far");
+            el("block-time").textContent = active ? utc(r.ms) : "";
+          }
+          svg.onpointermove = (e) => {
+            const target =
+              first +
+              (span * (e.clientX - svg.getBoundingClientRect().left - L)) /
+                (R - L);
+            let i = net.findIndex((r) => r.ms >= target);
+            if (i < 0) i = net.length - 1;
+            if (i > 0 && target - net[i - 1].ms < net[i].ms - target) i--;
+            show(i, true);
+          };
+          svg.onpointerleave = () => show(net.length - 1, false);
+          svg.onpointerleave();
+        }
+        function buildSyncCurve(d) {
+          const v = d.validator;
+          const epochs = [...(v.epochs || [])].sort((a, b) => a.epoch - b.epoch);
+          const accepted = d.updates
+            .filter((u) => u.sync_status === "accepted" && Number.isFinite(u.loss_after))
+            .sort(
+              (a, b) =>
+                a.epoch - b.epoch ||
+                (a.rank_order ?? 1e9) - (b.rank_order ?? 1e9) ||
+                a.seq - b.seq,
+            );
+          const pts = [];
+          const ids = new Set([...epochs.map((e) => e.epoch), ...accepted.map((u) => u.epoch)]);
+          for (const ep of [...ids].sort((a, b) => a - b)) {
+            const e = epochs.find((x) => x.epoch === ep) || {};
+            const merges = accepted.filter((u) => u.epoch === ep);
+            if (Number.isFinite(e.baseline_loss_b))
+              pts.push({ ep, kind: "start", loss: e.baseline_loss_b, bpb: e.baseline_bpb_b });
+            for (const u of merges)
+              pts.push({
+                ep,
+                kind: "merge",
+                loss: u.loss_after,
+                uid: u.uid,
+                alpha: u.alpha,
+                credit: Number(u.residual_credit ?? u.credit ?? 0),
+              });
+            if (
+              Number.isFinite(e.final_loss_b) &&
+              (!merges.length || Math.abs(merges.at(-1).loss_after - e.final_loss_b) > 1e-12)
+            )
+              pts.push({ ep, kind: "end", loss: e.final_loss_b, bpb: e.final_bpb_b });
+            else if (Number.isFinite(e.final_loss_b) && merges.length)
+              merges.length, (pts.at(-1).bpb = e.final_bpb_b);
+          }
+          return pts;
+        }
+        function syncLoss() {
+          const svg = el("global"),
+            w = svg.clientWidth || 600,
+            pts = syncCurve,
+            sy = syncInfo;
+          el("loss-title").textContent = "Global model loss (Split B)";
+          el("loss-note").hidden = false;
+          el("loss-note").textContent =
+            "Split-B loss of W after each accepted merge · discarded updates never modify W · Split B is redrawn each epoch";
+          el("now").title = "Split-B loss of the global model W after the latest accepted merge (or epoch baseline)";
+          const merges = pts.filter((p) => p.kind === "merge").length;
+          const cur = Number.isFinite(sy.latest_loss_b) ? sy.latest_loss_b : pts.length ? pts.at(-1).loss : null;
+          if (!pts.length) {
+            const ep = sy.epoch ?? 0;
+            el("now").textContent = "—";
+            el("loss-unit").textContent = "";
+            svg.innerHTML =
+              '<text class="sync-empty" x="' + w / 2 + '" y="140" text-anchor="middle">Waiting for Epoch ' +
+              ep +
+              " evaluation" +
+              (sy.status === "open" && sy.blocks_remaining != null
+                ? " · epoch closes in " + sy.blocks_remaining + " blocks"
+                : "") +
+              "</text>";
+            el("detail").textContent = "";
+            el("reset-zoom").hidden = true;
+            return;
+          }
+          el("now").textContent = cur == null ? "—" : cur.toFixed(5);
+          el("loss-unit").textContent =
+            "nats/token" +
+            (Number.isFinite(sy.latest_bpb_b) ? " · " + sy.latest_bpb_b.toFixed(4) + " BPB" : "") +
+            " · " +
+            merges +
+            (merges === 1 ? " merge" : " merges");
+          const L = 55,
+            R = w - 8,
+            size = pts.length,
+            dx = (R - L) / Math.max(1, size - 1),
+            x = (i) => (size === 1 ? (L + R) / 2 : L + dx * i);
+          let hi = Math.max(...pts.map((p) => p.loss)),
+            lo = Math.min(...pts.map((p) => p.loss));
+          const pad = Math.max(0.0001, (hi - lo) * 0.08);
+          hi += pad;
+          lo -= pad;
+          const y = (v) => 253 - (240 * (v - lo)) / (hi - lo);
+          let h = "";
+          for (let i = 0; i <= 4; i++) {
+            const m = lo + ((hi - lo) * i) / 4;
+            h += line(L, y(m), R, y(m)) + txt(L - 6, y(m) + 3, m.toFixed(4), "end");
+          }
+          // One segment per epoch: Split B is re-drawn every epoch, so lines never cross epochs.
+          let seg = [];
+          const flush = () => {
+            if (seg.length > 1) h += path(seg, "volume");
+            seg = [];
+          };
+          pts.forEach((p, i) => {
+            if (i && p.ep !== pts[i - 1].ep) flush();
+            seg.push(x(i) + "," + y(p.loss));
+          });
+          flush();
+          pts.forEach((p, i) => {
+            h +=
+              p.kind === "merge"
+                ? '<circle cx="' + x(i) + '" cy="' + y(p.loss) + '" r="3.5" fill="var(--volume)"/>'
+                : '<circle cx="' + x(i) + '" cy="' + y(p.loss) + '" r="3.5" fill="var(--paper)" stroke="var(--volume)" stroke-width="1.5"/>';
+          });
+          const seen = new Set();
+          pts.forEach((p, i) => {
+            if (seen.has(p.ep)) return;
+            seen.add(p.ep);
+            h += txt(x(i), 274, "Ep " + p.ep, i === 0 ? "start" : "middle");
+          });
+          svg.innerHTML = h + '<g class="cursor"></g>';
+          const label = (p) =>
+            "Ep " +
+            p.ep +
+            (p.kind === "merge"
+              ? " · UID " + p.uid + " accepted" + (Number.isFinite(p.alpha) ? " · α* " + p.alpha.toFixed(2) : "") +
+                " · credit +" + p.credit.toFixed(4)
+              : p.kind === "start"
+                ? " · epoch start (W before merges)"
+                : " · epoch end") +
+            " · Split-B loss " +
+            p.loss.toFixed(6) +
+            (Number.isFinite(p.bpb) ? " · " + p.bpb.toFixed(4) + " BPB" : "");
+          svg.onpointermove = (e) => {
+            const i = Math.max(0, Math.min(size - 1, Math.round((e.clientX - svg.getBoundingClientRect().left - L) / (dx || 1))));
+            const p = pts[i];
+            svg.querySelector(".cursor").innerHTML =
+              line(x(i), 10, x(i), 253, "muted") +
+              '<circle cx="' + x(i) + '" cy="' + y(p.loss) + '" r="4.5" fill="var(--volume)"/>';
+            el("detail").textContent = label(p);
+          };
+          svg.onpointerleave = () => {
+            svg.querySelector(".cursor").replaceChildren();
+            el("detail").textContent = merges ? label(pts.at(-1)) : label(pts.at(-1));
+          };
+          svg.onpointerdown = null;
+          svg.onpointerup = null;
+          svg.ondblclick = null;
+          svg.onpointerleave();
+        }
+        function loss() {
+          if (syncView) return syncLoss();
+          el("loss-title").textContent = "Global loss";
+          el("loss-note").hidden = true;
+          el("loss-unit").textContent = "nats/token";
+          el("now").title = "Mean of up to 16 most recent scored updates";
+          if (!scores.length) {
+            el("global").replaceChildren();
+            el("now").textContent = "—";
+            return;
+          }
+          const svg = el("global"),
+            w = svg.clientWidth,
+            L = 55,
+            R = w - 8,
+            a = scores.slice(start, end),
+            size = a.length,
+            dx = (R - L) / Math.max(1, size - 1),
+            x = (i) => (size === 1 ? (L + R) / 2 : L + dx * i);
+          let hi = -Infinity,
+            lo = Infinity;
+          for (const r of a) {
+            hi = Math.max(hi, r.after, r.mean);
+            lo = Math.min(lo, r.after, r.mean);
+          }
+          const pad = Math.max(0.0001, (hi - lo) * 0.08);
+          hi += pad;
+          lo -= pad;
+          const y = (v) => 253 - (240 * (v - lo)) / (hi - lo);
+          el("now").textContent = scores.at(-1).mean.toFixed(5);
+          let h = "";
+          for (let i = 0; i <= 4; i++) {
+            const m = lo + ((hi - lo) * i) / 4;
+            h +=
+              line(L, y(m), R, y(m)) +
+              txt(L - 6, y(m) + 3, m.toFixed(4), "end");
+          }
+          const ticks = Math.min(size - 1, w < 540 ? 2 : 4);
+          for (let j = 0; j <= ticks; j++) {
+            const i = Math.round(((size - 1) * j) / Math.max(1, ticks)),
+              anchor = j === 0 ? "start" : j === ticks ? "end" : "middle";
+            h +=
+              line(x(i), 13, x(i), 253) + txt(x(i), 274, "#" + a[i].n, anchor);
+          }
+          h +=
+            '<g opacity=".35" class="raw">' +
+            path(
+              a.map((r, i) => x(i) + "," + y(r.after)),
+              "muted",
+            ) +
+            "</g>" +
+            path(
+              a.map((r, i) => x(i) + "," + y(r.mean)),
+              "volume",
+            );
+          if (size < 20)
+            h += a
+              .map(
+                (r, i) =>
+                  '<circle cx="' +
+                  x(i) +
+                  '" cy="' +
+                  y(r.mean) +
+                  '" r="3" fill="var(--volume)"/>',
+              )
+              .join("");
+          svg.innerHTML = h + '<g class="cursor"></g>';
+          function show(i) {
+            const r = a[i];
+            svg.querySelector(".cursor").innerHTML =
+              line(x(i), 10, x(i), 253, "muted") +
+              '<circle cx="' +
+              x(i) +
+              '" cy="' +
+              y(r.mean) +
+              '" r="4" fill="var(--volume)"/>';
+            el("detail").textContent =
+              "#" +
+              r.n +
+              " · UID " +
+              r.uid +
+              " · " +
+              r.b.toFixed(6) +
+              " → " +
+              r.after.toFixed(6) +
+              " · Δ " +
+              signed(r.d) +
+              " · Mean " +
+              r.mean.toFixed(5);
+          }
+          let drag = null;
+          const indexAt = (e) =>
+            Math.max(
+              0,
+              Math.min(
+                size - 1,
+                Math.round(
+                  (e.clientX - svg.getBoundingClientRect().left - L) / dx,
+                ),
+              ),
+            );
+          const reset = el("reset-zoom");
+          reset.hidden = start === 0 && end === scores.length;
+          function clear() {
+            drag = null;
+            svg.querySelector(".cursor").replaceChildren();
+            el("detail").textContent = "";
+          }
+          clear();
+          reset.onclick = () => {
+            start = 0;
+            end = scores.length;
+            loss();
+          };
+          svg.onpointerdown = (e) => {
+            if (e.button !== 0 || !e.isPrimary) return;
+            svg.setPointerCapture(e.pointerId);
+            drag = { id: e.pointerId, from: indexAt(e), px: e.clientX };
+            show(drag.from);
+          };
+          svg.onpointermove = (e) => {
+            if (!drag) {
+              show(indexAt(e));
+              return;
+            }
+            if (e.pointerId !== drag.id) return;
+            const i = indexAt(e),
+              l = Math.min(i, drag.from),
+              r = Math.max(i, drag.from);
+            svg.querySelector(".cursor").innerHTML =
+              '<rect x="' +
+              (x(l) - dx / 2) +
+              '" y="10" width="' +
+              (r - l + 1) * dx +
+              '" height="243" fill="var(--volume)" opacity=".22"/>';
+            el("detail").textContent = "#" + a[l].n + " – #" + a[r].n;
+          };
+          svg.onpointerup = (e) => {
+            if (!drag || e.pointerId !== drag.id) return;
+            const i = indexAt(e),
+              l = Math.min(i, drag.from),
+              r = Math.max(i, drag.from),
+              moved = Math.abs(e.clientX - drag.px);
+            clear();
+            if (moved >= 6 && r - l >= 1) {
+              end = start + r + 1;
+              start += l;
+              loss();
+            } else show(i);
+          };
+          svg.onpointercancel = clear;
+          svg.onpointerleave = () => {
+            if (!drag) clear();
+          };
+          svg.ondblclick = () => reset.click();
+        }
+        function render(d) {
+          const s = d.validator.stream,
+            latest = d.network.at(-1);
+          const usd =
+            Date.now() / 1000 - d.market.usd.as_of < 600
+              ? d.market.usd.tao_usd
+              : null;
+          el("tao-price").textContent = "1 τ";
+          el("sn3-alpha").textContent = fmt(d.market.alpha_tao, 6, " τ");
+          el("sn3-commit").textContent = fmt(latest.cost, 6, " τ");
+          el("sn3-emission").textContent = fmt(latest.reward, 6, " τ/block");
+          el("sn3-burn").textContent = fmt(latest.paid, 6, " τ/block");
+          el("updated").textContent =
+            "Validator · " + utc(d.validator.updated_at_utc);
+          net = d.network.filter((r) => r.ms >= latest.ms - 21600000);
+          const full = !start && end === scores.length;
+          const wasSync = syncView;
+          syncView = d.validator.mode === "sync_residual";
+          if (syncView !== wasSync) {
+            start = 0;
+            end = 0;
+          }
+          syncCurve = syncView ? buildSyncCurve(d) : [];
+          syncInfo = syncView ? d.validator.sync || {} : {};
+          buildMinerHeading(syncView);
+          let sum = 0;
+          scores = syncView
+            ? syncCurve.map((p, i) => ({ n: i, after: p.loss, mean: p.loss }))
+            : d.updates
+            .filter((u) => u.status === "scored")
+            .map((u, i) => ({
+              uid: Number(u.uid),
+              n: Number(u.seq),
+              b: u.loss_before,
+              d: u.delta_loss,
+              after: u.loss_after,
+            }));
+          scores.forEach((r, i) => {
+            sum += r.after;
+            if (i >= 16) sum -= scores[i - 16].after;
+            r.mean = sum / Math.min(i + 1, 16);
+          });
+          if (full || end > scores.length) {
+            start = 0;
+            end = scores.length;
+          }
+          const payout = latest.complete ? latest.hourly : null;
+          miners = d.miners.map((m) => {
+            const tao = payout == null ? null : payout * m.weight;
+            if (syncView) {
+              const sub = m.submitted || 0,
+                acc = m.accepted || 0,
+                tot = m.total_credit || 0;
+              return {
+                uid: Number(m.uid),
+                hk: m.hotkey,
+                acc,
+                sub,
+                win: sub ? (100 * acc) / sub : null,
+                avg: sub ? tot / sub : null,
+                d: sub ? tot : null,
+                s: m.decayed_score,
+                pct: m.weight * 100,
+              };
+            }
+            return {
+              uid: Number(m.uid),
+              total: m.commits,
+              win: m.scored ? (100 * m.wins) / m.scored : null,
+              avg: m.scored ? m.total_loss / m.scored : null,
+              d: m.scored ? m.total_loss : null,
+              s: m.decayed_score,
+              pct: m.weight * 100,
+              tao,
+              usd: usd && tao != null ? tao * usd : null,
+            };
+          });
+          renderMiners();
+          feed(d);
+          activity();
+          loss();
+        }
+        let offline = false;
+        // Run tabs: runs/index.json lists every run; archived runs are frozen
+        // snapshots with the same schema as live.json.
+        const tabs = el("run-tabs"),
+          archive = new Map();
+        let runs = [],
+          currentRun = null,
+          selected = null,
+          shownRun = null,
+          timer = null;
+        const runNumber = (id) => String(Number(String(id).replace(/\D+/g, "")));
+        const isArchived = () =>
+          selected !== null && currentRun !== null && selected !== currentRun;
+        function drawTabs() {
+          tabs.replaceChildren(
+            ...runs.map((r) => {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.textContent = "Run " + runNumber(r.id);
+              b.dataset.run = r.id;
+              b.setAttribute("role", "tab");
+              b.setAttribute("aria-selected", String(r.id === selected));
+              b.title =
+                r.id === currentRun ? "Live run" : "Archived run (frozen)";
+              b.onclick = () => selectRun(r.id);
+              return b;
+            }),
+          );
+          tabs.hidden = runs.length === 0;
+          const specEl = el("run-spec");
+          const active = runs.find((r) => r.id === selected);
+          const cfg = active && active.config ? active.config : null;
+          if (specEl && cfg) {
+            const parts = [];
+            if (cfg.format === "teu2-sparse-10pct") {
+              const k = cfg.max_k_per_chunk || 408;
+              const cs = cfg.chunk_size || 4096;
+              const cov = Math.round((cfg.min_tensor_coverage || 0.95) * 100);
+              parts.push("Full-model 10% sparse (k=" + k + "/" + cs + ", ≥" + cov + "% tensors)");
+              if (cfg.norm_cap_ratio != null) parts.push("c=" + cfg.norm_cap_ratio);
+              if (cfg.eval_seqs && cfg.eval_seq_len) parts.push("eval " + cfg.eval_seqs + "×" + cfg.eval_seq_len);
+              parts.push("0.08 τ flat burn");
+            } else if (cfg.format === "teu2-fragment-only") {
+              parts.push("Single-fragment dense (" + (cfg.fragments_version || "fragments_v1") + ")");
+              if (cfg.fragment_norm_cap_ratio != null) parts.push("c_f=" + cfg.fragment_norm_cap_ratio);
+            } else if (cfg.format) {
+              parts.push(String(cfg.format));
+              if (cfg.norm_cap_ratio != null) parts.push("c=" + cfg.norm_cap_ratio);
+            }
+            specEl.textContent = parts.join(" · ");
+            specEl.hidden = parts.length === 0;
+          } else if (specEl) {
+            specEl.hidden = true;
+          }
+        }
+        async function loadRuns() {
+          try {
+            const res = await fetch("/dashboard-v4/runs/index.json", {
+              cache: "no-cache",
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw Error(res.status);
+            const idx = await res.json();
+            if (!Array.isArray(idx.runs) || !idx.runs.length) return;
+            runs = idx.runs;
+            currentRun = idx.current || runs.at(-1).id;
+            if (selected === null || !runs.some((r) => r.id === selected)) {
+              const want = new URLSearchParams(location.search).get("run");
+              selected = runs.some((r) => r.id === want) ? want : currentRun;
+            }
+            drawTabs();
+          } catch (e) {
+            console.warn("Run index", e);
+          }
+        }
+        function selectRun(id) {
+          if (id === selected) return;
+          selected = id;
+          last = null;
+          start = 0;
+          end = 0;
+          scores = [];
+          offline = false;
+          drawTabs();
+          const url = new URL(location.href);
+          if (id === currentRun) url.searchParams.delete("run");
+          else url.searchParams.set("run", id);
+          history.replaceState(null, "", url);
+          clearTimeout(timer);
+          refresh();
+        }
+        function valid(d) {
+          return (
+            d.schema === 4 &&
+            (d.validator.mode === "async_stream" ||
+              d.validator.mode === "sync_residual") &&
+            d.network.length
+          );
+        }
+        function health() {
+          if (isArchived() && shownRun === selected && last) {
+            el("status").textContent =
+              "Run " + runNumber(selected) + " · archived";
+            return;
+          }
+          el("status").textContent = !offline
+            ? ""
+            : last
+              ? "Refresh delayed · showing last snapshot"
+              : "Data unavailable · retrying";
+        }
+        async function refresh() {
+          clearTimeout(timer);
+          const run = selected;
+          try {
+            if (isArchived()) {
+              let d = archive.get(run);
+              if (!d) {
+                const res = await fetch(
+                  "/dashboard-v4/runs/" + encodeURIComponent(run) + "/live.json",
+                  { cache: "no-cache", signal: AbortSignal.timeout(15000) },
+                );
+                if (!res.ok) throw Error(res.status);
+                d = await res.json();
+                if (!valid(d)) throw Error("Unsupported snapshot");
+                archive.set(run, d);
+              }
+              if (run !== selected) return;
+              if (last !== d) {
+                render(d);
+                last = d;
+              }
+              shownRun = run;
+              offline = false;
+              health();
+              return; // frozen: no live polling while viewing an archived run
+            }
+            const res = await fetch("/dashboard-v4/live.json", {
+              cache: "no-cache",
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw Error(res.status);
+            const d = await res.json();
+            if (!valid(d)) throw Error("Unsupported snapshot");
+            if (isArchived() || run !== selected) return;
+            if (
+              !last ||
+              d.block_tip !== last.block_tip ||
+              d.validator.updated_at_utc !== last.validator.updated_at_utc ||
+              d.market.usd.as_of !== last.market.usd.as_of
+            ) {
+              render(d);
+              last = d;
+            }
+            shownRun = currentRun;
+            offline = false;
+          } catch (e) {
+            console.warn("Dashboard refresh", e);
+            if (run === selected) offline = true;
+          }
+          health();
+          if (!isArchived()) timer = setTimeout(refresh, 15000);
+          else if (offline) timer = setTimeout(refresh, 15000);
+        }
+        new ResizeObserver(() => {
+          if (last) {
+            activity();
+            loss();
+          }
+        }).observe(el("activity"));
+        setInterval(() => {
+          timestamps();
+          health();
+        }, 10000);
+        loadRuns().then(refresh);
+        setInterval(async () => {
+          const before = currentRun;
+          await loadRuns();
+          if (before !== null && currentRun !== before && selected === before) {
+            // A new run went live: follow it unless an archive is open.
+            selected = currentRun;
+            drawTabs();
+          }
+          if (isArchived() && shownRun !== selected) refresh();
+        }, 60000);
+      })();
+
+function finiteNum(v) { if (v == null || v === "") return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
+// Holdout benchmarks strip (top of page, monitoring-only, 2x/day).
+const BENCHMARKS_URL = "/run10-benchmarks.json";
+const BENCH_KEYS = [
+  {key: "private_ppl", metric: "bpb", unit: "bpb", higherIsBetter: false},
+  {key: "hellaswag", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "arc_challenge", metric: "acc_norm", unit: "pct", higherIsBetter: true},
+  {key: "mmlu_5shot", metric: "acc", unit: "pct", higherIsBetter: true},
+  {key: "uncheatable_bpb", metric: "bpb", unit: "bpb", higherIsBetter: false},
+];
+let benchData = null;
+
+function fmtCompactPpl(v) {
+  const a = Math.abs(v);
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  if (a >= 1e3) return (v / 1e3).toFixed(2) + "k";
+  return v.toFixed(2);
+}
+function fmtBenchVal(val, unit) {
+  if (val == null || !Number.isFinite(val)) return "--";
+  if (unit === "pct") return (val * 100).toFixed(1) + "%";
+  if (unit === "bpb") return val.toFixed(4);
+  return fmtCompactPpl(val);
+}
+function fmtBenchDelta(delta, unit) {
+  if (delta == null || !Number.isFinite(delta)) return "--";
+  if (unit === "pct") {
+    const pp = delta * 100;
+    return (pp > 0 ? "+" : "") + pp.toFixed(2) + " pp";
+  }
+  if (unit === "bpb") return (delta > 0 ? "+" : delta < 0 ? "−" : "") + Math.abs(delta).toFixed(4);
+  return (delta > 0 ? "+" : "") + fmtCompactPpl(delta);
+}
+function drawBenchSpark(spec, history, baseVal) {
+  const svgEl = el("bchart-" + spec.key);
+  const tipEl = el("btip-" + spec.key);
+  if (!svgEl) return;
+  svgEl.replaceChildren();
+  const pts = [];
+  for (const row of (history || [])) {
+    const sc = row && row.scores && row.scores[spec.key];
+    const v = sc ? finiteNum(sc[spec.metric]) : null;
+    if (v != null) pts.push({epoch: row.epoch, val: v, isBase: !!row.is_baseline});
+  }
+  if (!pts.length) return;
+  const W = 260, H = 46, padX = 6, padY = 6;
+  svgEl.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const useLog = spec.unit === "ppl";
+  const tx = v => (useLog ? Math.log10(Math.max(1e-6, v)) : v);
+  const vals = pts.map(p => tx(p.val));
+  if (baseVal != null) vals.push(tx(baseVal));
+  let minV = Math.min(...vals), maxV = Math.max(...vals);
+  if (Math.abs(maxV - minV) < 1e-6) { minV -= 0.01; maxV += 0.01; }
+  const spanV = maxV - minV;
+  const minE = pts[0].epoch, maxE = pts[pts.length - 1].epoch;
+  const spanE = Math.max(1, maxE - minE);
+  const xOf = e => pts.length === 1 ? W / 2 : padX + ((e - minE) / spanE) * (W - 2 * padX);
+  const yOf = v => padY + (1 - (tx(v) - minV) / spanV) * (H - 2 * padY);
+  const NS = "http://www.w3.org/2000/svg";
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svgEl.appendChild(node);
+    return node;
+  };
+  if (baseVal != null) {
+    const by = yOf(baseVal);
+    add("line", {x1: padX, y1: by, x2: W - padX, y2: by, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "3,3", opacity: 0.65});
+  }
+  if (pts.length > 1) {
+    const d = pts.map((p, i) => (i === 0 ? "M" : "L") + xOf(p.epoch).toFixed(1) + "," + yOf(p.val).toFixed(1)).join(" ");
+    add("path", {d, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6});
+  }
+  for (const p of pts) {
+    const cx = xOf(p.epoch), cy = yOf(p.val);
+    const dot = add("circle", {
+      cx: cx.toFixed(1), cy: cy.toFixed(1), r: p.isBase ? 2.6 : 3.1,
+      fill: p.isBase ? "var(--muted)" : "var(--ink)", stroke: "var(--paper)", "stroke-width": 1,
+      style: "cursor:pointer",
+    });
+    const showTip = () => {
+      if (!tipEl) return;
+      const d = baseVal != null ? p.val - baseVal : null;
+      tipEl.textContent = "E" + p.epoch + ": " + fmtBenchVal(p.val, spec.unit) + (d != null && !p.isBase ? " (" + fmtBenchDelta(d, spec.unit) + ")" : "");
+      tipEl.hidden = false;
+    };
+    const hideTip = () => { if (tipEl) tipEl.hidden = true; };
+    dot.addEventListener("mouseenter", showTip);
+    dot.addEventListener("mouseleave", hideTip);
+  }
+}
+function renderBenchmarks(b) {
+  if (!b) return;
+  renderBenchTables(b);
+  const metaEl = el("bench-meta");
+  const latest = b.latest || b.baseline;
+  const base = b.baseline;
+  if (metaEl) {
+    const parts = [];
+    if (latest && latest.epoch != null) parts.push("LATEST: E" + latest.epoch);
+    if (base && base.epoch != null) parts.push("BASE: E" + base.epoch);
+    if (latest && latest.scored_at) parts.push(String(latest.scored_at).slice(0, 16).replace("T", " ") + " UTC");
+    parts.push("2×/DAY");
+    metaEl.textContent = parts.join(" · ");
+  }
+  for (const spec of BENCH_KEYS) {
+    const curObj = latest && latest.scores && latest.scores[spec.key];
+    const baseObj = base && base.scores && base.scores[spec.key];
+    const curVal = curObj ? finiteNum(curObj[spec.metric]) : null;
+    const baseVal = baseObj ? finiteNum(baseObj[spec.metric]) : null;
+    const delta = (curVal != null && baseVal != null) ? (curVal - baseVal) : null;
+    const valEl = el("bval-" + spec.key);
+    const delEl = el("bdel-" + spec.key);
+    const baseEl = el("bbase-" + spec.key);
+    if (valEl) valEl.textContent = fmtBenchVal(curVal, spec.unit);
+    if (baseEl) baseEl.textContent = "E" + (base ? base.epoch : 0) + ": " + fmtBenchVal(baseVal, spec.unit);
+    if (delEl) {
+      if (delta == null || (latest && latest.is_baseline)) {
+        delEl.textContent = latest && latest.is_baseline ? "BASELINE" : "--";
+        delEl.className = "bench-delta is-flat";
+      } else {
+        delEl.textContent = fmtBenchDelta(delta, spec.unit) + " vs E0";
+        const improved = spec.higherIsBetter ? delta > 1e-6 : delta < -1e-6;
+        const regressed = spec.higherIsBetter ? delta < -1e-6 : delta > 1e-6;
+        delEl.className = "bench-delta " + (improved ? "is-good" : (regressed ? "is-bad" : "is-flat"));
+      }
+    }
+    if (spec.key === "private_ppl") {
+      const noteEl = el("bnote-private_ppl");
+      const pv = curObj ? finiteNum(curObj.ppl) : null;
+      if (noteEl) noteEl.textContent = "PPL " + (pv != null ? fmtCompactPpl(pv) : "--") + " · 262K TOK · PRIVATE";
+    }
+    if (spec.key === "uncheatable_bpb") renderUncheatableDomains(curObj, baseObj);
+    drawBenchSpark(spec, b.history || [], baseVal);
+  }
+}
+const UE_DOMAINS = ["code", "papers", "fiction", "wikipedia", "news", "markdown"];
+function renderUncheatableDomains(curObj, baseObj) {
+  const box = el("bdom-uncheatable_bpb");
+  if (!box) return;
+  box.replaceChildren();
+  const cd = (curObj && curObj.domains) || {};
+  const bd = (baseObj && baseObj.domains) || {};
+  for (const d of UE_DOMAINS) {
+    const c = cd[d] ? finiteNum(cd[d].bpb) : null;
+    const b0 = bd[d] ? finiteNum(bd[d].bpb) : null;
+    if (c == null && b0 == null) continue;
+    const span = document.createElement("span");
+    const name = document.createTextNode(d.toUpperCase() + " ");
+    const val = document.createElement("b");
+    val.textContent = c != null ? c.toFixed(3) : (b0 != null ? b0.toFixed(3) : "--");
+    span.append(name, val);
+    if (c != null && b0 != null && curObj !== baseObj) {
+      const dd = document.createElement("i");
+      const diff = c - b0;
+      dd.textContent = " " + (diff > 0 ? "+" : diff < 0 ? "−" : "") + Math.abs(diff).toFixed(3);
+      span.append(dd);
+    } else if (b0 != null) {
+      const dd = document.createElement("i");
+      dd.textContent = " E0";
+      span.append(dd);
+    }
+    span.title = d + ": " + (c != null ? c.toFixed(4) : "--") + " BPB, Epoch 0 " + (b0 != null ? b0.toFixed(4) : "--");
+    box.append(span);
+  }
+}
+async function refreshBenchmarks() {
+  if (!BENCHMARKS_URL) return;
+  try {
+    const res = await fetch(BENCHMARKS_URL + "?t=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw Error(res.status);
+    const snap = await res.json();
+    if (!benchData || snap.generated_at !== benchData.generated_at) {
+      benchData = snap;
+      renderBenchmarks(benchData);
+    }
+  } catch (error) {
+    const metaEl = el("bench-meta");
+    if (metaEl && !benchData) metaEl.textContent = "AWAITING FIRST RUN · 2×/DAY";
+  } finally {
+    setTimeout(refreshBenchmarks, 60000);
+  }
+}
+refreshBenchmarks();
+
+
+// Run 10 tables: holdout checks per epoch and the shared lm-eval suite (with stderr).
+const HOLDOUT_COLS = [
+  {key: "private_ppl", metric: "bpb", unit: "bpb", label: "HOLD-OUT BPB ↓"},
+  {key: "private_ppl", metric: "ppl", unit: "ppl", label: "HOLD-OUT PPL ↓"},
+  {key: "hellaswag", metric: "acc_norm", unit: "pct", label: "HELLASWAG ↑"},
+  {key: "arc_challenge", metric: "acc_norm", unit: "pct", label: "ARC-C ↑"},
+  {key: "mmlu_5shot", metric: "acc", unit: "pct", label: "MMLU 5-SHOT ↑"},
+  {key: "uncheatable_bpb", metric: "bpb", unit: "bpb", label: "UE BPB ↓"},
+];
+const LMEVAL_ROWS = [
+  {task: "hellaswag", metric: "acc_norm,none", label: "HellaSwag acc_norm"},
+  {task: "hellaswag", metric: "acc,none", label: "HellaSwag acc"},
+  {task: "arc_easy", metric: "acc_norm,none", label: "ARC-Easy acc_norm"},
+  {task: "arc_challenge", metric: "acc_norm,none", label: "ARC-Challenge acc_norm"},
+  {task: "piqa", metric: "acc_norm,none", label: "PIQA acc_norm"},
+  {task: "winogrande", metric: "acc,none", label: "WinoGrande acc"},
+  {task: "mmlu", metric: "acc,none", label: "MMLU 5-shot acc"},
+  {task: "mmlu_continuation", metric: "acc,none", label: "MMLU-continuation acc"},
+  {task: "lambada_openai", metric: "acc,none", label: "LAMBADA acc"},
+  {task: "lambada_openai", metric: "perplexity,none", label: "LAMBADA ppl ↓"},
+  {task: "wikitext", metric: "bits_per_byte,none", label: "WikiText BPB ↓"},
+  {task: "wikitext", metric: "word_perplexity,none", label: "WikiText word ppl ↓"},
+];
+function benchCell(v, unit) {
+  if (v == null || !Number.isFinite(v)) return "--";
+  if (unit === "pct") return (v * 100).toFixed(2) + "%";
+  if (unit === "bpb") return v.toFixed(4);
+  return fmtCompactPpl(v);
+}
+function mkCell(tag, text) {
+  const c = document.createElement(tag);
+  c.textContent = text;
+  return c;
+}
+function renderBenchTables(b) {
+  const rows = (b.history || []).slice().sort((x, y) => x.epoch - y.epoch);
+  const ht = document.getElementById("bench-holdout-table");
+  if (ht) {
+    ht.replaceChildren();
+    const hr = document.createElement("tr");
+    hr.append(mkCell("th", "EPOCH"));
+    for (const c of HOLDOUT_COLS) hr.append(mkCell("th", c.label));
+    const thead = document.createElement("thead");
+    thead.append(hr);
+    ht.append(thead);
+    const tb = document.createElement("tbody");
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      const ep = mkCell("td", "E" + r.epoch + (r.checkpoint && r.checkpoint !== "epoch_" + String(r.epoch).padStart(4, "0") ? " (" + r.checkpoint.replace("epoch_", "ckpt ") + ")" : ""));
+      if (r.note) ep.title = r.note;
+      tr.append(ep);
+      for (const c of HOLDOUT_COLS) {
+        const sc = r.scores && r.scores[c.key];
+        tr.append(mkCell("td", benchCell(sc ? finiteNum(sc[c.metric]) : null, c.unit)));
+      }
+      tb.append(tr);
+    }
+    ht.append(tb);
+  }
+  const lt = document.getElementById("bench-lmeval-table");
+  if (lt) {
+    lt.replaceChildren();
+    const cols = rows.filter(r => r.lmeval && r.lmeval.results);
+    const hr = document.createElement("tr");
+    hr.append(mkCell("th", "TASK"));
+    for (const r of cols) hr.append(mkCell("th", "E" + r.epoch));
+    const thead = document.createElement("thead");
+    thead.append(hr);
+    lt.append(thead);
+    const tb = document.createElement("tbody");
+    if (!cols.length) {
+      const tr = document.createElement("tr");
+      const td = mkCell("td", "Pending first lm-eval run");
+      td.colSpan = 2;
+      tr.append(td);
+      tb.append(tr);
+    }
+    for (const spec of LMEVAL_ROWS) {
+      if (!cols.length) break;
+      const tr = document.createElement("tr");
+      tr.append(mkCell("td", spec.label));
+      for (const r of cols) {
+        const res = (r.lmeval.results || {})[spec.task] || {};
+        const v = finiteNum(res[spec.metric]);
+        const seKey = spec.metric.replace(",", "_stderr,");
+        const se = finiteNum(res[seKey]);
+        const td = document.createElement("td");
+        if (v == null) td.textContent = "--";
+        else {
+          const pct = !/perplexity|bits_per_byte/.test(spec.metric);
+          td.textContent = pct ? (v * 100).toFixed(2) : (spec.metric.startsWith("bits") ? v.toFixed(4) : v.toFixed(2));
+          if (se != null) {
+            const s = document.createElement("small");
+            s.textContent = " ±" + (pct ? (se * 100).toFixed(2) : se.toFixed(se < 0.01 ? 4 : 2));
+            td.append(s);
+          }
+        }
+        tr.append(td);
+      }
+      tb.append(tr);
+    }
+    lt.append(tb);
+  }
+  const foot = document.getElementById("bench-foot");
+  if (foot) foot.textContent = b.notes || "";
+}
+
+    </script>
+  </body>
+</html>
