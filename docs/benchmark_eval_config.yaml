@@ -1,0 +1,42 @@
+# SN3 benchmark eval config (shared with Dendrite, agreed in Discord #3 on 2027-01-01)
+# Purpose: check whether SN3 loss reduction tracks downstream benchmark gains.
+# Runs OFF the live eval pod. Both sides run this exact config so numbers line up per example.
+# Status: config frozen; results not yet produced.
+
+harness:
+  repo: https://github.com/EleutherAI/lm-evaluation-harness
+  version: v0.4.13
+  commit: ddd67220430a2470529f25fd5c05a576ca1057a0
+
+run:
+  dtype: bfloat16
+  batch_size: 8            # fixed, never "auto"
+  seed: "0,1234,1234,1234" # python, numpy, torch, fewshot sampler
+  log_samples: true        # per-example outputs published for diffing
+  report_stderr: true
+
+tasks:
+  zero_shot:               # acc and acc_norm reported; acc_norm is the headline
+    num_fewshot: 0
+    names: [hellaswag, arc_easy, arc_challenge, piqa, winogrande]
+  mmlu:
+    num_fewshot: 5
+    names: [mmlu, mmlu_continuation]
+  lambada:
+    num_fewshot: 0
+    names: [lambada_openai]  # acc and perplexity
+  wikitext:
+    names: [wikitext]        # word_perplexity, byte_perplexity, bits_per_byte
+
+bpb:
+  # Bits-per-byte on fixed text, tokenizer-independent (total NLL in bits / UTF-8 byte count).
+  # One shared script, pinned by commit; the script and exact data files get added here when published.
+  sets: [paloma, gsm8k_solutions, humaneval_mbpp_code]
+  script: TBD
+  data_files: TBD
+
+checkpoints:
+  sn3: [genesis, E30, E60, latest]  # from published checkpoint prefixes
+  reference:
+    main: allenai/OLMo-2-0325-32B     # compare at matched training tokens using its intermediate checkpoints
+    upper_bound_optional: Qwen/Qwen2.5-32B
