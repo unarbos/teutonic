@@ -597,6 +597,12 @@ def test_run10_validator_end_to_end_and_checker(tmp_path: Path, monkeypatch, fla
     assert math.isclose(subs_by_uid[10]["credit"], 0.8, abs_tol=1e-9)
     assert math.isclose(subs_by_uid[20]["credit"], 0.2, abs_tol=1e-9)
 
+    assert p10.is_file() and p20.is_file()
+    assert not p30.exists()
+    assert {(u, path) for _, u, path in v._previous_duplicate_references(1)} == {
+        (10, str(p10)), (20, str(p20))
+    }
+
     dash_dir = Path("/workspace/teutonic-dashboard-v4")
     if (dash_dir / "check_loo.py").is_file():
         sys.path.insert(0, str(dash_dir))

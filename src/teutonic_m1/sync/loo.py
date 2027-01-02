@@ -70,6 +70,7 @@ MIN_LARGE_OPPOSING_NORM = 25.0
 MAX_SEARCH_NODES = 131_072
 # Effective-update duplicate threshold (catches LoRA factor rescaling / 1-byte metadata edits).
 MAX_DUPLICATE_DIFF_FRACTION = 1e-6
+DUPLICATE_LOOKBACK_EPOCHS = 5
 
 
 class NonFiniteLooLossError(ValueError):
@@ -168,6 +169,8 @@ def _cancelling_groups(indices: list[int], uids: list[int], gram: np.ndarray) ->
 def compute_effective_gram(
     paths: Sequence[Union[str, Path]],
     model_config: Any,
+    *,
+    previous_start: Optional[int] = None,
 ) -> np.ndarray:
     """Compute exact float64 Gram matrix G[i, j] = <dW_i, dW_j>_F without dense materialization."""
     n = len(paths)
@@ -209,6 +212,9 @@ def compute_effective_gram(
 
             active_idxs = sorted(factors.keys())
             for i, j in combinations_with_replacement(active_idxs, 2):
+                # Historical submissions only need comparisons with the current epoch.
+                if previous_start is not None and i != j and i >= previous_start:
+                    continue
                 ai, bi, si, ei = factors[i]
                 aj, bj, sj, ej = factors[j]
                 if ei == ej and ai.shape[1] == aj.shape[1] and bi.shape[0] == bj.shape[0]:
@@ -240,6 +246,9 @@ def compute_effective_gram(
                     vals[idx] = plans[idx]["tensors"][key].to(dtype=torch.float64)
             active_idxs = sorted(vals.keys())
             for i, j in combinations_with_replacement(active_idxs, 2):
+                # Historical submissions only need comparisons with the current epoch.
+                if previous_start is not None and i != j and i >= previous_start:
+                    continue
                 if vals[i].shape != vals[j].shape:
                     continue
                 dot = float((vals[i] * vals[j]).sum().item())
@@ -250,12 +259,31 @@ def compute_effective_gram(
     return gram
 
 
+def _is_effective_duplicate(gram: np.ndarray, i: int, j: int) -> bool:
+    norm_sq_i = float(gram[i, i])
+    norm_sq_j = float(gram[j, j])
+    energy = norm_sq_i + norm_sq_j
+    if energy <= 0.0:
+        return True
+    diff_frac = max(0.0, 1.0 - 2.0 * float(gram[i, j]) / energy)
+    if diff_frac <= MAX_DUPLICATE_DIFF_FRACTION:
+        return True
+    # Scaled copies (c * dW, any c > 0) pass the difference test but are the same
+    # direction. Reuse the cancelling-pair tolerance: cosine >= 1 - MAX_RESIDUAL_FRACTION.
+    if norm_sq_i > 0.0 and norm_sq_j > 0.0:
+        cosine = float(gram[i, j]) / math.sqrt(norm_sq_i * norm_sq_j)
+        if math.isfinite(cosine) and cosine >= 1.0 - MAX_RESIDUAL_FRACTION:
+            return True
+    return False
+
+
 def screen_run10_submissions(
     paths: Sequence[Union[str, Path]],
     uids: Sequence[int],
     model_config: Any,
     *,
     commit_orders: Optional[Sequence[tuple[int, int]]] = None,
+    previous: Sequence[tuple[int, int, Union[str, Path]]] = (),
 ) -> dict[int, str]:
     """Screen Run 10 submissions before LOO for non-finite norms, effective duplicates, and opposing/cancelling updates.
 
@@ -267,7 +295,12 @@ def screen_run10_submissions(
     if len(uids) != n:
         raise ValueError(f"uids length {len(uids)} != paths length {n}")
 
-    gram = compute_effective_gram(paths, model_config)
+    previous = sorted(previous, key=lambda item: int(item[0]))
+    historical = (
+        compute_effective_gram([*paths, *(item[2] for item in previous)], model_config, previous_start=n)
+        if previous else None
+    )
+    gram = historical[:n, :n] if historical is not None else compute_effective_gram(paths, model_config)
     reasons: dict[int, str] = {}
 
     # 1. Non-finite effective update norm.
@@ -288,27 +321,33 @@ def screen_run10_submissions(
     else:
         chronological = [i for i in range(n) if i not in reasons]
 
+    # Remove cross-epoch copies before same-epoch duplicate selection, so a copy
+    # cannot displace the original miner. The earliest matching prior submission
+    # determines ownership, preserving the original UID's carryover.
+    if historical is not None:
+        for j in chronological:
+            for k, (prev_epoch, prev_uid, _) in enumerate(previous):
+                i = n + k
+                prev_norm = float(historical[i, i])
+                if not math.isfinite(prev_norm) or prev_norm <= 0.0 or float(gram[j, j]) <= 0.0:
+                    continue
+                if _is_effective_duplicate(historical, i, j):
+                    if int(prev_uid) != int(uids[j]):
+                        reasons[j] = (
+                            f"duplicate_effective_update: matches uid={int(prev_uid)} "
+                            f"from epoch={int(prev_epoch)}"
+                        )
+                    break
+
     kept_chron: list[int] = []
     for j in chronological:
-        norm_sq_j = float(gram[j, j])
+        if j in reasons:
+            continue
         dup_of: Optional[int] = None
         for i in kept_chron:
-            norm_sq_i = float(gram[i, i])
-            energy = norm_sq_i + norm_sq_j
-            if energy <= 0.0:
+            if _is_effective_duplicate(gram, i, j):
                 dup_of = i
                 break
-            diff_frac = max(0.0, 1.0 - 2.0 * float(gram[i, j]) / energy)
-            if diff_frac <= MAX_DUPLICATE_DIFF_FRACTION:
-                dup_of = i
-                break
-            # Scaled copies (c * dW, any c > 0) pass the difference test but are the same
-            # direction. Reuse the cancelling-pair tolerance: cosine >= 1 - MAX_RESIDUAL_FRACTION.
-            if norm_sq_i > 0.0 and norm_sq_j > 0.0:
-                cosine = float(gram[i, j]) / math.sqrt(norm_sq_i * norm_sq_j)
-                if math.isfinite(cosine) and cosine >= 1.0 - MAX_RESIDUAL_FRACTION:
-                    dup_of = i
-                    break
         if dup_of is not None:
             reasons[j] = f"duplicate_effective_update: matches uid={int(uids[dup_of])}"
         else:

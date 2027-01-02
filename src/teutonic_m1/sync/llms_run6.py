@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from teutonic_m1.sync.loo import (
+    DUPLICATE_LOOKBACK_EPOCHS,
     MAX_OPPOSING_COSINE,
     MAX_RESIDUAL_FRACTION,
     MIN_LARGE_OPPOSING_NORM,
@@ -313,6 +314,7 @@ def render_run10_llms_txt(
         "- **Non-finite effective norms.**",
         "- **FP32 overflow & nonfinite contribution** (`invalid_lora:fp32_overflow:<module>`, `nonfinite_contribution`): a submission is rejected before LOO if any tensor is nonfinite, if any direct-delta small parameter's FP32 square overflows, or if a LoRA module's FP32 product `B.float() @ A.float()` (or scaled product) is nonfinite (checked via cheap float64 bound `rank * maxabs(B) * maxabs(A) * max(1, |scale|)`, with exact chunked FP32 check only when the bound reaches float32 max). During LOO, each scheduled coalition fails fast on its initial sequences if nonfinite (reusing those losses when finite). If the full coalition loss is still nonfinite and exactly one LOO omission restores finite loss, that sole culprit is rejected (`nonfinite_contribution`) and LOO is rerun on the remaining survivors instead of zeroing the epoch; if zero or multiple omissions restore finiteness, the epoch holds base and publishes per-omission diagnostics.",
         "- **Effective-update duplicates** (`||dW_i - dW_j||^2 <= 1e-6 * (||dW_i||^2 + ||dW_j||^2)`, catching LoRA factor rescaling `(c*B, A/c)` and 1-byte metadata re-uploads) and **scaled copies** (`cos(dW_i, dW_j) >= 0.99`, catching `c*dW` for any `c > 0`): earliest commit wins.",
+        f"- **Cross-epoch duplicates** (from Run 10 Epoch 107): the same duplicate and scaled-copy tests also compare each submission with other UIDs' previously published submissions from the preceding {DUPLICATE_LOOKBACK_EPOCHS} epochs. The earliest matching prior submission determines the owner; that UID may resubmit its own update. Only the later copy is rejected (`duplicate_effective_update`). Past credit and pay are unchanged.",
         f"- **Cancelling pairs** (`||dW_i + dW_j||^2 <= {MAX_RESIDUAL_FRACTION:.2f} * (||dW_i||^2 + ||dW_j||^2)`): both rejected.",
         f"- **Scale-aware opposing large-norm pairs** (`cosine < {MAX_OPPOSING_COSINE:.1f}` and `min(||dW_i||, ||dW_j||) >= {MIN_LARGE_OPPOSING_NORM:.1f}`): both rejected.",
         f"- **Cancelling groups of 3+** (minimal group `S` with `|S| >= 3` and `||sum(S)||^2 <= {MAX_RESIDUAL_FRACTION:.2f} * sum(||dW_k||^2)`): all members rejected.",

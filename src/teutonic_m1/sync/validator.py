@@ -1101,6 +1101,40 @@ class SyncResidualValidator:
         for old in dirs[:-keep_last]:
             shutil.rmtree(old, ignore_errors=True)
 
+    def _previous_duplicate_references(self, epoch_id: int) -> list[tuple[int, int, str]]:
+        from teutonic_m1.sync.early_manifests import public_submission_key, public_url
+        import urllib.request
+
+        refs: list[dict[str, Any]] = []
+        for prev_epoch in range(max(0, epoch_id - loo.DUPLICATE_LOOKBACK_EPOCHS), epoch_id):
+            for s in self.db.list_submissions(epoch=prev_epoch):
+                # These are the submissions that passed screening and were made public.
+                if s["status"] in ("accepted", "discarded") and s.get("local_path"):
+                    refs.append(s)
+
+        def restore(s: dict[str, Any]) -> tuple[int, int, str]:
+            path = Path(str(s["local_path"]))
+            if not path.is_file():
+                # Bootstrap from immutable public copies deleted by earlier deployments.
+                key = public_submission_key(
+                    self._run_id, int(s["epoch"]), int(s["uid"]), str(s["sha256_hex"])
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".restore")
+                try:
+                    req = urllib.request.Request(public_url(key), headers={"User-Agent": "teutonic-validator"})
+                    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+                        shutil.copyfileobj(resp, out, length=8 * 1024 * 1024)
+                    if sha256_file(tmp).lower() != str(s["sha256_hex"]).lower():
+                        raise ValueError(f"SHA-256 mismatch restoring {key}")
+                    tmp.replace(path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            return int(s["epoch"]), int(s["uid"]), str(path)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(restore, refs))
+
     def _evaluate_and_close_epoch(self, ep: dict[str, Any], current_block: int) -> dict[str, Any]:
         assert self.gpu_pool is not None
         epoch_id = int(ep["epoch"])
@@ -1265,6 +1299,7 @@ class SyncResidualValidator:
                 [int(s["uid"]) for s in dedup_valid],
                 self.model_config,
                 commit_orders=[(int(s["block_number"]), int(s["extrinsic_index"])) for s in dedup_valid],
+                previous=self._previous_duplicate_references(epoch_id) if dedup_valid else [],
             )
             screened_out_map: dict[str, str] = {}
             active_subs: list[dict[str, Any]] = []
@@ -2402,9 +2437,21 @@ class SyncResidualValidator:
             next_base_prefix = str(ep["base_checkpoint_prefix"])
             next_base_local = str(ep["base_checkpoint_local_dir"])
 
+        retained: set[str] = set()
+        if self._is_run10:
+            retained = {
+                str(s["local_path"])
+                for s in self.db.list_submissions(epoch=epoch_id)
+                if s["status"] in ("accepted", "discarded") and s.get("local_path")
+            }
+            expired_epoch = epoch_id - loo.DUPLICATE_LOOKBACK_EPOCHS
+            if expired_epoch >= 0:
+                for s in self.db.list_submissions(epoch=expired_epoch):
+                    if s.get("local_path"):
+                        Path(str(s["local_path"])).unlink(missing_ok=True)
         for s in all_subs:
             lp = s.get("local_path")
-            if lp:
+            if lp and str(lp) not in retained:
                 Path(lp).unlink(missing_ok=True)
         prune_decompressed_teu2_cache()
 
