@@ -207,6 +207,29 @@ def test_run10_screen_scaled_copy_is_duplicate(tmp_path: Path):
     assert all("duplicate_effective_update" in r and "uid=10" in r for r in rejected.values())
 
 
+def test_run10_screen_partial_copy_is_duplicate(tmp_path: Path):
+    cfg = _tiny_cfg()
+    torch.manual_seed(5)
+    a = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
+    p1 = _write_lora_safetensors(tmp_path / "c10.safetensors", a_mat=a, b_mat=b, lora_alpha=4.0, rank=4)
+    # Copy plus a smaller independent component: cosine between 0.9 and 0.99.
+    a2 = torch.cat([a, torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1], dim=0)
+    b2 = torch.cat([b, torch.randn(_TINY_2D_SHAPE[0], 4) * 0.03], dim=1)
+    p2 = _write_lora_safetensors(tmp_path / "c20.safetensors", a_mat=a2, b_mat=b2, lora_alpha=8.0, rank=8)
+    a3 = torch.randn(4, _TINY_2D_SHAPE[1]) * 0.1
+    b3 = torch.randn(_TINY_2D_SHAPE[0], 4) * 0.1
+    p3 = _write_lora_safetensors(tmp_path / "c30.safetensors", a_mat=a3, b_mat=b3, lora_alpha=4.0, rank=4)
+    gram = loo.compute_effective_gram([p1, p2, p3], cfg)
+    cos12 = gram[0, 1] / math.sqrt(gram[0, 0] * gram[1, 1])
+    assert 0.9 <= cos12 < 0.99
+    rejected = loo.screen_run10_submissions(
+        [p2, p1, p3], [20, 10, 30], cfg, commit_orders=[(100, 5), (100, 1), (100, 9)]
+    )
+    assert set(rejected.keys()) == {0}
+    assert "duplicate_effective_update" in rejected[0] and "uid=10" in rejected[0]
+
+
 def test_run10_screen_opposing_pairs_and_groups(tmp_path: Path):
     cfg = _tiny_cfg()
     torch.manual_seed(1)

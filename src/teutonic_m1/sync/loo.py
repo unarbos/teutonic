@@ -268,11 +268,12 @@ def _is_effective_duplicate(gram: np.ndarray, i: int, j: int) -> bool:
     diff_frac = max(0.0, 1.0 - 2.0 * float(gram[i, j]) / energy)
     if diff_frac <= MAX_DUPLICATE_DIFF_FRACTION:
         return True
-    # Scaled copies (c * dW, any c > 0) pass the difference test but are the same
-    # direction. Reuse the cancelling-pair tolerance: cosine >= 1 - MAX_RESIDUAL_FRACTION.
+    # Scaled and partial copies (c * dW, optionally plus noise) pass the difference
+    # test but point the same way. Mirror the opposing-pair threshold:
+    # cosine >= -MAX_OPPOSING_COSINE (0.9). Independent miners sit near |cos| ~ 0.
     if norm_sq_i > 0.0 and norm_sq_j > 0.0:
         cosine = float(gram[i, j]) / math.sqrt(norm_sq_i * norm_sq_j)
-        if math.isfinite(cosine) and cosine >= 1.0 - MAX_RESIDUAL_FRACTION:
+        if math.isfinite(cosine) and cosine >= -MAX_OPPOSING_COSINE:
             return True
     return False
 
